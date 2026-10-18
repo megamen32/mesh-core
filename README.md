@@ -15,4 +15,5 @@ cargo add mesh-core --git https://github.com/megamen32/mesh-core.git
 
 This is an extraction in progress. Fleet-wide adoption and failover are not
 accepted yet. Applications retain authentication, tool names and business state.
-See [architecture and adoption status](docs/ARCHITECTURE.md).
+See [architecture and adoption status](docs/ARCHITECTURE.md) and the
+[roadmap](docs/ROADMAP.md).

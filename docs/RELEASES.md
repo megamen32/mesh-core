@@ -11,7 +11,9 @@ covers all three archives. Fleet configuration, credentials and application
 state are never packaging inputs. The workflow needs no repository secret;
 only its final publish job uses the built-in repository token.
 
-Dispatch the workflow on `main`. Assets use a source-specific tag
-`v0.1.0-<12-character-commit>`. Verify the manifest and checksums before the
-existing platform installer promotes a binary. An asset release does not
-restart any fleet process or prove fleet-wide adoption or failover.
+Push a source-specific tag `v0.1.0-<12-character-commit>` to build and publish
+automatically. The workflow verifies that the tag matches its exact commit.
+Manual dispatch on `main` remains available and creates the same
+source-specific tag. Verify the manifest and checksums before the existing
+platform installer promotes a binary. An asset release does not restart any
+fleet process or prove fleet-wide adoption or failover.
