@@ -46,6 +46,11 @@ func TestRealCoreSingleton(t *testing.T) {
  if err!=nil{t.Fatal(err)}
  if route.RequestID!=requestID||len(route.Hosts)!=1||route.Hosts[0]!="a"{t.Fatal("nil-peer local route contract lost")}
  if _,err=client.Normalize(context.Background(),RouteInput{LocalHostID:"other",Hosts:"a"});err==nil{t.Fatal("topology leaked across calls")}
+ placement := PlaceInput{Task:TaskSpec{TaskID:"stable", Class:"embed:bge-m3", Limits:Limits{DeadlineS:30,MaxAttempts:2}},
+  Nodes:[]PlacementNode{{NodeID:"local"},{NodeID:"remote"}}, HopInfo:HopInfo{LocalHostID:"local",HopCount:1}, FailedNodes:[]string{"local"}}
+ result,err:=client.Place(context.Background(),placement)
+ if err!=nil || len(result.Ranked)!=1 || result.Next==nil || result.Next.TaskID!="stable" || result.Next.NodeID!="local"{t.Fatalf("unexpected placement %+v, %v",result,err)}
  if err=stop();err!=nil{t.Fatal(err)}
+ if _,err=client.Place(context.Background(),placement);err==nil{t.Fatal("placement succeeded without core")}
  if _,err=os.Lstat(socket);!os.IsNotExist(err){t.Fatal("owned socket not removed on stop")}
 }

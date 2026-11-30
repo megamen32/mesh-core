@@ -28,9 +28,29 @@ try {
   const repeated = await client.normalize(input);
   assert.deepEqual(repeated, first);
   await assert.rejects(client.normalize({ ...input, hosts: '*', hop_count: 1 }));
+  const whisper = 'whisper:large-v3', ocr = 'ocr:pdf:bytes:4m';
+  const gpu = (accelerator, util, vram_free_mb) => ({ accelerator, util, vram_free_mb });
+  const nodes = [
+    { node_id: 'busy', path: 'direct', queue_len: 6, accelerators: [gpu('cuda', 95, 8192)] },
+    { node_id: 'idle', path: 'direct', classes_supported: [whisper], accelerators: [gpu('cuda', 3, 12288)] },
+    { node_id: 'mac', path: 'relay', ram_free_mb: 16384, accelerators: [gpu('metal', 15)], jobs_per_second: { [ocr]: 4 } },
+    { node_id: 'stale', stale: true }
+  ];
+  const task = { task_id: 'asr-1', class: whisper, resources: { gpu_vram_mb: 6144, accelerators_allowed: ['cuda', 'metal'] },
+    limits: { deadline_s: 60, max_attempts: 2 } };
+  const placement = { task, nodes, hop_info: { local_host_id: 'mac' } };
+  const asr = await client.place(placement);
+  assert.equal(asr.next.node_id, 'idle');
+  const pdf = await client.place({ ...placement, task: { ...task, class: ocr, task_id: 'pdf-1', input_bytes: 2000000, resources: {} } });
+  assert.equal(pdf.next.node_id, 'mac');
+  const retry = await client.place({ ...placement, failed_nodes: ['idle'] });
+  assert.deepEqual(retry.next, { task_id: task.task_id, node_id: 'mac' });
+  await assert.rejects(client.place({ ...placement, hop_info: { local_host_id: 'mac', hop_count: 2 } }));
+  console.log(JSON.stringify({ whisper: asr.ranked[0], ocr: pdf.ranked[0], afterUnknown: retry.next }));
   processHandle.kill('SIGTERM');
   assert.equal((await exited)[0], 0, 'graceful SIGTERM failed');
   await assert.rejects(lstat(socket), { code: 'ENOENT' });
+  await assert.rejects(client.place(placement), /core unavailable/);
   processHandle = spawn(process.argv[2], ['--socket', socket], { stdio: ['ignore', 'ignore', 'inherit'] });
   exited = once(processHandle, 'exit');
   for (let i = 0; i < 40; i++) {
