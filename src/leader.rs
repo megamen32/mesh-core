@@ -1,4 +1,5 @@
 //! Local succession. Callers supply monotonic milliseconds and completed ping rounds.
+use crate::quality::{Policy, Reply, RoleOwner, Status, Window};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -33,6 +34,10 @@ pub enum Liveness {
 
 #[derive(Debug, Serialize)]
 pub struct Candidate {
+    pub score: Option<f64>,
+    #[serde(skip)]
+    history: Window,
+    confirmed: bool,
     pub priority: u32,
     pub status: Liveness,
     pub misses: u32,
@@ -41,6 +46,7 @@ pub struct Candidate {
 
 #[derive(Debug, Serialize)]
 pub struct Snapshot {
+    pub roles: BTreeMap<String, RoleOwner>,
     pub owner_node_id: Option<String>,
     pub epoch: u64,
     pub since_ms: u64,
@@ -51,6 +57,7 @@ pub struct Leader {
     local: String,
     settings: Settings,
     snapshot: Snapshot,
+    policy: Option<Policy>,
 }
 
 impl Leader {
@@ -68,6 +75,9 @@ impl Leader {
                 Liveness::Unknown
             };
             let entry = table.entry(id).or_insert(Candidate {
+                score: None,
+                history: Window::default(),
+                confirmed: status == Liveness::Alive,
                 priority,
                 status,
                 misses: 0,
@@ -78,7 +88,9 @@ impl Leader {
         let mut state = Self {
             local,
             settings,
+            policy: None,
             snapshot: Snapshot {
+                roles: BTreeMap::new(),
                 owner_node_id: None,
                 epoch: 0,
                 since_ms: now_ms,
@@ -86,7 +98,100 @@ impl Leader {
             },
         };
         state.select(now_ms);
-        state
+        state.with_policy(None)
+    }
+
+    pub fn with_policy(mut self, policy: Option<Policy>) -> Self {
+        self.snapshot.roles.clear();
+        if let Some(p) = &policy {
+            for role in &p.roles {
+                self.snapshot
+                    .roles
+                    .insert(role.clone(), RoleOwner::default());
+            }
+        }
+        if self.snapshot.roles.is_empty() {
+            self.snapshot
+                .roles
+                .insert("coordinator".into(), RoleOwner::default());
+        }
+        self.policy = policy;
+        self.sync_ordered();
+        self
+    }
+
+    fn sync_ordered(&mut self) {
+        let s = &mut self.snapshot;
+        for role in s.roles.values_mut() {
+            *role = RoleOwner::initial(s.owner_node_id.clone(), s.epoch, s.since_ms);
+        }
+    }
+
+    pub fn observe_round(
+        &mut self,
+        now: u64,
+        replies: &[(String, Option<Reply>)],
+        mut local: Status,
+    ) -> Status {
+        self.update_liveness(
+            now,
+            replies.iter().map(|(id, r)| (id.as_str(), r.is_some())),
+        );
+        let s = &mut self.snapshot;
+        local.reachable_count = Some(s.alive_table.values().filter(|p| p.confirmed).count());
+        let Some(p) = &self.policy else {
+            self.select(now);
+            self.sync_ordered();
+            return local;
+        };
+        if replies.is_empty() {
+            self.select(now);
+            self.sync_ordered();
+            return local;
+        }
+        for (id, reply) in replies {
+            if let Some(peer) = s.alive_table.get_mut(id) {
+                peer.history.record(*reply, p.window);
+            }
+        }
+        let min = s
+            .alive_table
+            .values()
+            .map(|x| x.priority)
+            .min()
+            .unwrap_or(0);
+        let max = s
+            .alive_table
+            .values()
+            .map(|x| x.priority)
+            .max()
+            .unwrap_or(0);
+        let count = s.alive_table.len();
+        for (id, c) in &mut s.alive_table {
+            let bias = if min == max {
+                1.
+            } else {
+                (max - c.priority) as f64 / (max - min) as f64
+            };
+            c.score = Some(p.score(
+                &c.history,
+                (id == &self.local).then_some(local),
+                count,
+                bias,
+            ));
+        }
+        let multi = s.roles.len() > 1;
+        for (name, role) in &mut s.roles {
+            role.select(name, multi, &s.alive_table, p, now);
+        }
+        let primary = s
+            .roles
+            .get("coordinator")
+            .unwrap_or_else(|| s.roles.first_key_value().unwrap().1);
+        s.owner_node_id = primary.owner_node_id.clone();
+        s.epoch = primary.epoch;
+        s.since_ms = primary.since_ms;
+        local
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -95,6 +200,16 @@ impl Leader {
 
     /// Apply at most one observation per remote candidate from this round.
     pub fn observe<'a>(&mut self, now_ms: u64, results: impl IntoIterator<Item = (&'a str, bool)>) {
+        self.update_liveness(now_ms, results);
+        self.select(now_ms);
+        self.sync_ordered();
+    }
+
+    fn update_liveness<'a>(
+        &mut self,
+        now_ms: u64,
+        results: impl IntoIterator<Item = (&'a str, bool)>,
+    ) {
         for (id, success) in results {
             if id == self.local {
                 continue;
@@ -103,6 +218,7 @@ impl Leader {
                 continue;
             };
             if success {
+                peer.confirmed = true;
                 if peer.status == Liveness::Dead {
                     peer.recovered_at_ms = Some(now_ms);
                 }
@@ -111,13 +227,13 @@ impl Leader {
             } else {
                 peer.misses = peer.misses.saturating_add(1);
                 peer.status = if peer.misses >= self.settings.missed_pings.get() {
+                    peer.confirmed = false;
                     Liveness::Dead
                 } else {
                     Liveness::Alive
                 };
             }
         }
-        self.select(now_ms);
     }
 
     fn select(&mut self, now_ms: u64) {
