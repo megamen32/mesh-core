@@ -210,6 +210,7 @@ fn load_key(path: &Path) -> Result<SecretKey> {
 }
 
 pub struct MeshTransport {
+    pub relay_usage: crate::relay_usage::RelayUsageSink,
     endpoint: Endpoint,
     config: Config,
     candidates: Option<Candidates>,
@@ -243,7 +244,9 @@ impl MeshTransport {
         } else if let Some(addr) = config.bind_addr {
             builder = builder.clear_ip_transports().bind_addr(addr)?;
         }
+        let relay_usage = crate::relay_usage::RelayUsageSink::default();
         let endpoint = builder
+            .hooks(relay_usage.clone())
             .secret_key(key)
             .alpns(vec![ALPN.to_vec()])
             .bind()
@@ -274,6 +277,7 @@ impl MeshTransport {
             started,
         ));
         Ok(Self {
+            relay_usage,
             endpoint,
             config,
             candidates,
