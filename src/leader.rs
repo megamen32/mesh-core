@@ -1,0 +1,226 @@
+//! Local succession. Callers supply monotonic milliseconds and completed ping rounds.
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroU64},
+};
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub interval_ms: NonZeroU64,
+    pub missed_pings: NonZeroU32,
+    pub return_delay_ms: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            interval_ms: NonZeroU64::new(2000).unwrap(),
+            missed_pings: NonZeroU32::new(3).unwrap(),
+            return_delay_ms: 10000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Liveness {
+    Unknown,
+    Alive,
+    Dead,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Candidate {
+    pub priority: u32,
+    pub status: Liveness,
+    pub misses: u32,
+    pub recovered_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Snapshot {
+    pub owner_node_id: Option<String>,
+    pub epoch: u64,
+    pub since_ms: u64,
+    pub alive_table: BTreeMap<String, Candidate>,
+}
+
+pub struct Leader {
+    local: String,
+    settings: Settings,
+    snapshot: Snapshot,
+}
+
+impl Leader {
+    pub fn new(
+        local: String,
+        candidates: impl IntoIterator<Item = (String, u32)>,
+        settings: Settings,
+        now_ms: u64,
+    ) -> Self {
+        let mut table = BTreeMap::new();
+        for (id, priority) in candidates {
+            let status = if id == local {
+                Liveness::Alive
+            } else {
+                Liveness::Unknown
+            };
+            let entry = table.entry(id).or_insert(Candidate {
+                priority,
+                status,
+                misses: 0,
+                recovered_at_ms: None,
+            });
+            entry.priority = entry.priority.min(priority);
+        }
+        let mut state = Self {
+            local,
+            settings,
+            snapshot: Snapshot {
+                owner_node_id: None,
+                epoch: 0,
+                since_ms: now_ms,
+                alive_table: table,
+            },
+        };
+        state.select(now_ms);
+        state
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Apply at most one observation per remote candidate from this round.
+    pub fn observe<'a>(&mut self, now_ms: u64, results: impl IntoIterator<Item = (&'a str, bool)>) {
+        for (id, success) in results {
+            if id == self.local {
+                continue;
+            }
+            let Some(peer) = self.snapshot.alive_table.get_mut(id) else {
+                continue;
+            };
+            if success {
+                if peer.status == Liveness::Dead {
+                    peer.recovered_at_ms = Some(now_ms);
+                }
+                peer.status = Liveness::Alive;
+                peer.misses = 0;
+            } else {
+                peer.misses = peer.misses.saturating_add(1);
+                peer.status = if peer.misses >= self.settings.missed_pings.get() {
+                    Liveness::Dead
+                } else {
+                    Liveness::Alive
+                };
+            }
+        }
+        self.select(now_ms);
+    }
+
+    fn select(&mut self, now_ms: u64) {
+        let state = &mut self.snapshot;
+        let incumbent = state
+            .owner_node_id
+            .as_ref()
+            .filter(|id| state.alive_table[*id].status != Liveness::Dead);
+        let best = state
+            .alive_table
+            .iter()
+            .filter(|(id, peer)| {
+                peer.status != Liveness::Dead
+                    && (incumbent.is_none()
+                        || incumbent == Some(*id)
+                        || peer.recovered_at_ms.is_none_or(|since| {
+                            now_ms.saturating_sub(since) >= self.settings.return_delay_ms
+                        }))
+            })
+            .min_by_key(|(id, peer)| (peer.priority, *id))
+            .map(|(id, _)| id);
+        if best != state.owner_node_id.as_ref() {
+            state.owner_node_id = best.cloned();
+            state.epoch += 1;
+            state.since_ms = now_ms;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn nodes(local: &str) -> Leader {
+        Leader::new(
+            local.into(),
+            [("B".into(), 2), ("A".into(), 1), ("C".into(), 3)],
+            Settings::default(),
+            0,
+        )
+    }
+    fn owner(state: &Leader) -> (Option<&str>, u64, u64) {
+        let s = state.snapshot();
+        (s.owner_node_id.as_deref(), s.epoch, s.since_ms)
+    }
+    #[test]
+    fn unknown_then_three_misses_then_stable_recovery() {
+        let mut s = nodes("B");
+        assert_eq!(owner(&s), (Some("A"), 1, 0));
+        assert_eq!(s.snapshot().alive_table["A"].status, Liveness::Unknown);
+        for t in [2000, 4000] {
+            s.observe(t, [("A", false)]);
+            assert_eq!(owner(&s), (Some("A"), 1, 0));
+        }
+        s.observe(6000, [("A", false), ("B", false)]);
+        assert_eq!(owner(&s), (Some("B"), 2, 6000));
+        s.observe(8000, [("A", true)]);
+        assert_eq!(s.snapshot().alive_table["A"].status, Liveness::Alive);
+        s.observe(17999, [("A", true)]);
+        assert_eq!(owner(&s), (Some("B"), 2, 6000));
+        s.observe(18000, [("A", true)]);
+        assert_eq!(owner(&s), (Some("A"), 3, 18000));
+    }
+    #[test]
+    fn another_death_restarts_hold_and_loss_of_incumbent_fails_open() {
+        let mut s = nodes("leaf");
+        for t in 1..=3 {
+            s.observe(t, [("A", false)]);
+        }
+        s.observe(4, [("A", true)]);
+        for t in 5..=7 {
+            s.observe(t, [("A", false)]);
+        }
+        s.observe(20000, [("A", true)]);
+        assert_eq!(owner(&s), (Some("B"), 2, 3));
+        for t in 20001..=20003 {
+            s.observe(t, [("B", false)]);
+        }
+        assert_eq!(owner(&s), (Some("A"), 3, 20003));
+    }
+    #[test]
+    fn self_stays_alive_and_ties_use_node_id() {
+        let mut s = Leader::new(
+            "A".into(),
+            [("B".into(), 1), ("A".into(), 1)],
+            Settings::default(),
+            0,
+        );
+        for t in 1..=5 {
+            s.observe(t, [("A", false), ("B", true)]);
+        }
+        assert_eq!(owner(&s), (Some("A"), 1, 0));
+        assert_eq!(s.snapshot().alive_table["A"].misses, 0);
+    }
+    #[test]
+    fn empty_and_last_candidate_transitions() {
+        let empty = Leader::new("x".into(), [], Settings::default(), 5);
+        assert_eq!(owner(&empty), (None, 0, 5));
+        let mut s = Leader::new("x".into(), [("A".into(), 0)], Settings::default(), 0);
+        for t in 1..=3 {
+            s.observe(t, [("A", false)]);
+        }
+        assert_eq!(owner(&s), (None, 2, 3));
+        s.observe(4, [("A", true)]);
+        assert_eq!(owner(&s), (Some("A"), 3, 4));
+    }
+}
