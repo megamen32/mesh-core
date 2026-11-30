@@ -44,7 +44,7 @@ The CLI reads `~/.mesh/config.json`. All fields are optional. For example:
 
 ```json
 {
-  "relays": ["https://relay.example.org"],
+  "relays": ["https://vusa.bezrabotnyi.com:7443"],
   "use_n0_public_relays": true,
   "peers": [{"node_id": "<peer public key>", "addresses": ["192.168.1.12:4444"]}]
 }
@@ -58,7 +58,10 @@ the endpoint also enables the public home relays and n0 lookup services.
 A recovered private connection or a fresh successful private relay probe
 restores the private map. With an empty relay list the default is iroh's n0
 preset. Set `use_n0_public_relays` to false to disable the public fallback;
-with an empty relay list this gives direct-only operation.
+with an empty relay list this gives direct-only operation. To verify a specific
+relay, configure only its URL, disable n0 and set `relay_only` to true on both
+endpoints. This removes the IP transports, including any configured bind address.
+See the [edge relay runbook](RELAY.md).
 
 Build with `cargo build --features transport-iroh`. Run `mesh-ping serve`
 to print the NodeId and listening sockets. On another node run

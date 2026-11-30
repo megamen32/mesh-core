@@ -1,0 +1,17 @@
+[Unit]
+Description=Fleet iroh relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+User=mesh-iroh-relay
+LoadCredential=fullchain.pem:/etc/letsencrypt/live/vusa.bezrabotnyi.com/fullchain.pem
+LoadCredential=privkey.pem:/etc/letsencrypt/live/vusa.bezrabotnyi.com/privkey.pem
+ExecStart=/opt/mesh/iroh-relay --config-path /etc/mesh/iroh-relay.toml
+Restart=always
+RestartSec=3
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

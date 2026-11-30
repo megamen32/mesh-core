@@ -41,6 +41,7 @@ pub struct Config {
     pub relays: Vec<RelayUrl>,
     pub use_n0_public_relays: bool,
     pub peers: Vec<Peer>,
+    pub relay_only: bool,
     pub bind_addr: Option<SocketAddr>,
     pub key_path: Option<PathBuf>,
 }
@@ -51,6 +52,7 @@ impl Default for Config {
             relays: vec![],
             use_n0_public_relays: true,
             peers: vec![],
+            relay_only: false,
             bind_addr: None,
             key_path: None,
         }
@@ -138,7 +140,9 @@ impl MeshTransport {
             };
             Endpoint::builder(presets::Minimal).relay_mode(mode)
         };
-        if let Some(addr) = config.bind_addr {
+        if config.relay_only {
+            builder = builder.clear_ip_transports();
+        } else if let Some(addr) = config.bind_addr {
             builder = builder.clear_ip_transports().bind_addr(addr)?;
         }
         let endpoint = builder

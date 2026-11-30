@@ -1,0 +1,12 @@
+enable_relay = true
+enable_quic_addr_discovery = true
+enable_metrics = false
+# iroh also serves an HTTP captive portal probe. Keep it off the public ports.
+http_bind_addr = "127.0.0.1:0"
+
+[tls]
+https_bind_addr = "0.0.0.0:7443"
+quic_bind_addr = "0.0.0.0:7842"
+cert_mode = "Manual"
+manual_cert_path = "/run/credentials/mesh-iroh-relay.service/fullchain.pem"
+manual_key_path = "/run/credentials/mesh-iroh-relay.service/privkey.pem"
