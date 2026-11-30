@@ -16,3 +16,7 @@ pub mod quality;
 
 #[cfg(feature = "transport-iroh")]
 mod load_sample;
+
+pub mod load;
+#[cfg(feature = "transport-iroh")]
+pub mod load_gossip;
