@@ -48,6 +48,7 @@ pub struct Config {
     pub roster_file: Option<PathBuf>,
     pub roster_cache: Option<PathBuf>,
     pub domain_pubkey: Option<String>,
+    pub load_interval_secs: std::num::NonZeroU64,
     pub leader: crate::leader::Settings,
 }
 
@@ -63,6 +64,7 @@ impl Default for Config {
             roster_file: None,
             roster_cache: None,
             domain_pubkey: None,
+            load_interval_secs: 5.try_into().unwrap(),
             leader: Default::default(),
         }
     }
@@ -185,6 +187,7 @@ pub struct MeshTransport {
     endpoint: Endpoint,
     config: Config,
     candidates: Option<Vec<(EndpointId, u32)>>,
+    pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     accept: JoinHandle<()>,
     policy: Option<JoinHandle<()>>,
 }
@@ -219,12 +222,18 @@ impl MeshTransport {
             .await?;
         let policy = (!config.relays.is_empty() && config.use_n0_public_relays)
             .then(|| tokio::spawn(relay_policy(endpoint.clone(), config.relays.clone())));
-        let accept = tokio::spawn(accept_loop(endpoint.clone()));
+        let load_gossip = std::sync::Arc::new(crate::load_gossip::LoadGossip::new(
+            endpoint.id(),
+            config.peers.iter().map(|p| p.node_id),
+            Duration::from_secs(config.load_interval_secs.get()),
+        ));
+        let accept = tokio::spawn(accept_loop(endpoint.clone(), load_gossip.clone()));
         Ok(Self {
             endpoint,
             config,
             candidates,
             policy,
+            load_gossip,
             accept,
         })
     }
@@ -449,15 +458,23 @@ async fn relay_policy(ep: Endpoint, own: Vec<RelayUrl>) {
     }
 }
 
-async fn accept_loop(ep: Endpoint) {
+async fn accept_loop(ep: Endpoint, gossip: std::sync::Arc<crate::load_gossip::LoadGossip>) {
     while let Some(incoming) = ep.accept().await {
+        let gossip = gossip.clone();
         tokio::spawn(async move {
             let conn = incoming.await?;
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let gossip = gossip.clone();
+                let conn = conn.clone();
                 tokio::spawn(async move {
                     let mut frame = [0; 9];
-                    recv.read_exact(&mut frame).await?;
+                    recv.read_exact(&mut frame[..1]).await?;
+                    if frame[0] == GOSSIP {
+                        gossip.receive(&conn, &mut recv).await?;
+                        send.finish()?;
+                    }
                     if frame[0] == PING {
+                        recv.read_exact(&mut frame[1..]).await?;
                         send.write_all(&frame[1..]).await?;
                         send.finish()?;
                     }

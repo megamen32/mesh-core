@@ -12,3 +12,7 @@ pub mod transport;
 pub mod iroh_transport;
 pub mod roster;
 pub mod leader;
+
+pub mod load;
+#[cfg(feature = "transport-iroh")]
+pub mod load_gossip;
