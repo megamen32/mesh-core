@@ -28,6 +28,8 @@ pub enum Role {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_domain_id: Option<String>,
     pub node_id: String,
     pub name: String,
     pub priority: u32,
@@ -52,6 +54,8 @@ pub struct Parent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Roster {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ordered_roles: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_policy: Option<crate::quality::Policy>,
     pub domain_id: String,

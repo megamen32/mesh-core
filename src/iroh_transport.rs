@@ -82,7 +82,15 @@ fn mesh_path(name: &str) -> Result<PathBuf> {
     )
 }
 
+fn domain_tag(id: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(id.as_bytes()).into()
+}
+
 struct Candidates {
+    domain_tag: [u8; 32],
+    ordered_roles: Vec<String>,
+    children: std::collections::BTreeMap<EndpointId, String>,
     nodes: Vec<(EndpointId, u32)>,
     policy: Option<Policy>,
 }
@@ -109,12 +117,15 @@ impl Config {
             .filter_map(|relay| parse_hint(&relay.url, "relay URL"))
             .collect();
         let mut candidates = Vec::new();
+        let mut children = std::collections::BTreeMap::new();
         self.peers = roster
             .nodes
             .into_iter()
             .filter_map(|node| {
                 let node_id = parse_hint(&node.node_id, "peer ID")?;
-                if node
+                if let Some(child) = node.child_domain_id {
+                    children.insert(node_id, child);
+                } else if node
                     .roles
                     .iter()
                     .any(|r| matches!(r, crate::roster::Role::Candidate))
@@ -132,6 +143,9 @@ impl Config {
             })
             .collect();
         Ok(Some(Candidates {
+            domain_tag: domain_tag(&roster.domain_id),
+            ordered_roles: roster.ordered_roles,
+            children,
             nodes: candidates,
             policy: roster.owner_policy,
         }))
@@ -238,6 +252,7 @@ impl MeshTransport {
             .then(|| tokio::spawn(relay_policy(endpoint.clone(), config.relays.clone())));
         let started = Instant::now();
         let (status, rx) = watch::channel(Status {
+            owned_domain: None,
             version: 1,
             reachable_count: None,
             uptime_s: 0,
@@ -245,7 +260,11 @@ impl MeshTransport {
         });
         let load_gossip = std::sync::Arc::new(crate::load_gossip::LoadGossip::new(
             endpoint.id(),
-            config.peers.iter().map(|p| p.node_id),
+            config.peers.iter().map(|p| p.node_id).filter(|id| {
+                candidates
+                    .as_ref()
+                    .is_none_or(|c| !c.children.contains_key(id))
+            }),
             Duration::from_secs(config.load_interval_secs.get()),
         ));
         let accept = tokio::spawn(accept_loop(
@@ -289,12 +308,15 @@ impl MeshTransport {
             settings,
             0,
         )
-        .with_policy(candidates.policy.clone());
+        .with_policy(candidates.policy.clone())
+        .with_ordered_roles(&candidates.ordered_roles);
         let mut peers: BTreeMap<_, Option<Connection>> = candidates
             .nodes
             .iter()
             .filter(|(id, _)| *id != self.node_id())
-            .map(|(id, _)| (*id, None))
+            .map(|(id, _)| *id)
+            .chain(candidates.children.keys().copied())
+            .map(|id| (id, None))
             .collect();
         let period = Duration::from_millis(settings.interval_ms.get());
         let start = Instant::now();
@@ -321,20 +343,38 @@ impl MeshTransport {
                 if reply.is_none() {
                     *connection = None;
                 }
-                (id.to_string(), reply)
+                (id, reply)
             });
             let results = futures::future::join_all(probes).await;
             let local = Status {
+                owned_domain: None,
                 version: 1,
                 uptime_s: self.started.elapsed().as_secs(),
                 reachable_count: None,
                 load: sampler.sample(),
             };
-            self.status.send_replace(state.observe_round(
-                start.elapsed().as_millis() as u64,
-                &results,
-                local,
-            ));
+            let mut owners = BTreeMap::new();
+            let mut members = Vec::new();
+            for (id, reply) in results {
+                if let Some(domain) = candidates.children.get(&id) {
+                    let owner = owners.entry(domain.clone()).or_insert(None);
+                    if owner.is_none()
+                        && reply.and_then(|r| r.status).and_then(|s| s.owned_domain)
+                            == Some(domain_tag(domain))
+                    {
+                        *owner = Some(id.to_string());
+                    }
+                } else {
+                    members.push((id.to_string(), reply));
+                }
+            }
+            state.set_child_owners(owners);
+            let mut status =
+                state.observe_round(start.elapsed().as_millis() as u64, &members, local);
+            if state.snapshot().owner_node_id.as_deref() == Some(&self.node_id().to_string()) {
+                status.owned_domain = Some(candidates.domain_tag);
+            }
+            self.status.send_replace(status);
             publish(state.snapshot());
         }
     }
