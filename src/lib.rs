@@ -7,3 +7,6 @@ pub mod placement;
 
 #[cfg(feature = "transport")]
 pub mod transport;
+
+#[cfg(feature = "transport-iroh")]
+pub mod iroh_transport;

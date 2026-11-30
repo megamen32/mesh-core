@@ -9,8 +9,11 @@ description = "Shared mesh topology and routing extracted from GrepMesh"
 default = []
 transport = ["dep:reqwest", "dep:tokio", "dep:futures"]
 service = ["dep:tokio"]
+transport-iroh = ["dep:iroh", "dep:tokio", "dep:tempfile"]
 
 [dependencies]
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "unstable-net-report"], optional = true }
+tempfile = { version = "3", optional = true }
 anyhow = "1"
 http = "1"
 serde = { version = "1", features = ["derive"] }
@@ -39,3 +42,8 @@ codegen-units = 16
 name = "mesh-core-service"
 path = "src/bin/service.rs"
 required-features = ["service"]
+
+[[bin]]
+name = "mesh-ping"
+path = "src/bin/mesh-ping.rs"
+required-features = ["transport-iroh"]

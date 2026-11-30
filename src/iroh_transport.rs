@@ -1,0 +1,363 @@
+//! Optional embedded public-key transport. A stream carries one operation.
+use anyhow::{ensure, Context, Result};
+use iroh::{
+    endpoint::{presets, Connection, TransportAddrUsage},
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
+    Watcher,
+};
+use serde::Deserialize;
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+pub const ALPN: &[u8] = b"mesh-core/1";
+pub const PING: u8 = 0;
+pub const GOSSIP: u8 = 1;
+pub const RPC: u8 = 2;
+pub const BULK: u8 = 3;
+const ATTEMPT: Duration = Duration::from_secs(10);
+
+#[cfg(target_os = "android")]
+pub use iroh::dns::install_android_jni_context;
+
+#[derive(Deserialize)]
+pub struct Peer {
+    pub node_id: EndpointId,
+    #[serde(default)]
+    pub addresses: Vec<SocketAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub relays: Vec<RelayUrl>,
+    pub use_n0_public_relays: bool,
+    pub peers: Vec<Peer>,
+    pub bind_addr: Option<SocketAddr>,
+    pub key_path: Option<PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            relays: vec![],
+            use_n0_public_relays: true,
+            peers: vec![],
+            bind_addr: None,
+            key_path: None,
+        }
+    }
+}
+
+fn mesh_path(name: &str) -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?)
+            .join(".mesh")
+            .join(name),
+    )
+}
+
+impl Config {
+    pub fn from_file(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(
+            &fs::read(path).with_context(|| format!("read {}", path.display()))?,
+        )?)
+    }
+
+    pub fn load() -> Result<Self> {
+        let path = mesh_path("config.json")?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).context("parse mesh config")?),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+}
+
+fn load_key(path: &Path) -> Result<SecretKey> {
+    fn read(path: &Path) -> Result<SecretKey> {
+        let bytes = fs::read(path)?;
+        Ok(SecretKey::from_bytes(
+            bytes
+                .as_slice()
+                .try_into()
+                .context("invalid node key length")?,
+        ))
+    }
+    match read(path) {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            ()
+        }
+        result => return result,
+    }
+    let parent = path.parent().context("missing node key directory")?;
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let key = SecretKey::generate();
+    file.write_all(&key.to_bytes())?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(key),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => read(path),
+        Err(e) => Err(e.error.into()),
+    }
+}
+
+pub struct MeshTransport {
+    endpoint: Endpoint,
+    config: Config,
+    accept: JoinHandle<()>,
+    policy: Option<JoinHandle<()>>,
+}
+
+impl MeshTransport {
+    pub async fn start(config: Config) -> Result<Self> {
+        let key = match &config.key_path {
+            Some(path) => load_key(path)?,
+            None => load_key(&mesh_path("node.key")?)?,
+        };
+        let public_only = config.relays.is_empty() && config.use_n0_public_relays;
+        let mut builder = if public_only {
+            Endpoint::builder(presets::N0)
+        } else {
+            let mode = if config.relays.is_empty() {
+                RelayMode::Disabled
+            } else {
+                RelayMode::Custom(RelayMap::from_iter(config.relays.iter().cloned()))
+            };
+            Endpoint::builder(presets::Minimal).relay_mode(mode)
+        };
+        if let Some(addr) = config.bind_addr {
+            builder = builder.clear_ip_transports().bind_addr(addr)?;
+        }
+        let endpoint = builder
+            .secret_key(key)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await?;
+        let policy = (!config.relays.is_empty() && config.use_n0_public_relays)
+            .then(|| tokio::spawn(relay_policy(endpoint.clone(), config.relays.clone())));
+        let accept = tokio::spawn(accept_loop(endpoint.clone()));
+        Ok(Self {
+            endpoint,
+            config,
+            policy,
+            accept,
+        })
+    }
+
+    pub fn node_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    pub fn bound_sockets(&self) -> Vec<SocketAddr> {
+        self.endpoint.bound_sockets()
+    }
+
+    pub async fn connect(&self, node_id: EndpointId, hints: &[SocketAddr]) -> Result<Connection> {
+        let mut addr = EndpointAddr::new(node_id);
+        for ip in hints.iter().chain(
+            self.config
+                .peers
+                .iter()
+                .filter(|p| p.node_id == node_id)
+                .flat_map(|p| &p.addresses),
+        ) {
+            addr = addr.with_ip_addr(*ip);
+        }
+        for url in &self.config.relays {
+            addr = addr.with_relay_url(url.clone());
+        }
+        let dial = |addr| async {
+            Ok::<_, anyhow::Error>(timeout(ATTEMPT, self.endpoint.connect(addr, ALPN)).await??)
+        };
+        if let Ok(conn) = dial(addr.clone()).await {
+            return Ok(conn);
+        }
+        // Try the peer's public home relays only after its private/direct routes failed.
+        if self.config.use_n0_public_relays {
+            if !self.config.relays.is_empty() {
+                let lookup = self
+                    .endpoint
+                    .dns_resolver()?
+                    .lookup_endpoint_by_id(&node_id, iroh::dns::N0_DNS_ENDPOINT_ORIGIN_PROD);
+                if let Ok(Ok(info)) = timeout(Duration::from_secs(2), lookup).await {
+                    addr.addrs.extend(info.into_endpoint_addr().addrs);
+                }
+            }
+            for url in iroh::defaults::prod::default_relay_map().urls::<Vec<_>>() {
+                addr = addr.with_relay_url(url);
+            }
+        }
+        dial(addr).await.context("retry iroh connection")
+    }
+
+    pub async fn path_info(&self, id: EndpointId) -> Option<TransportAddr> {
+        let remote = self.endpoint.remote_info(id).await?;
+        remote
+            .into_addrs()
+            .find(|addr| matches!(addr.usage(), TransportAddrUsage::Active))
+            .map(|addr| addr.into_addr())
+    }
+
+    pub async fn ping(
+        &self,
+        id: EndpointId,
+        hints: &[SocketAddr],
+    ) -> Result<(Duration, Option<TransportAddr>)> {
+        let mut conn = self.connect(id, hints).await?;
+        let rtt = match timeout(ATTEMPT, echo(&conn)).await {
+            Ok(Ok(rtt)) => rtt,
+            _ => {
+                conn = self.connect(id, hints).await?;
+                timeout(ATTEMPT, echo(&conn))
+                    .await
+                    .context("ping retry timed out")??
+            }
+        };
+        let path = conn
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| p.remote_addr().clone());
+        Ok((rtt, path))
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
+    }
+
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+impl Drop for MeshTransport {
+    fn drop(&mut self) {
+        self.accept.abort();
+        if let Some(task) = &self.policy {
+            task.abort();
+        }
+    }
+}
+
+async fn relay_policy(ep: Endpoint, own: Vec<RelayUrl>) {
+    use iroh::address_lookup::{
+        AddressLookupBuilder, DnsAddressLookup, PkarrPublisher, PkarrResolver,
+    };
+    let public = iroh::defaults::prod::default_relay_map().relays::<Vec<_>>();
+    let mut reports = ep.net_report();
+    let mut fallback = false;
+    loop {
+        sleep(ATTEMPT).await;
+        if ep.is_closed() {
+            break;
+        }
+        let connected = ep
+            .home_relay_status()
+            .get()
+            .iter()
+            .any(|s| own.contains(s.url()) && s.is_connected());
+        let recovered = reports.update()
+            && fallback
+            && reports.peek().as_ref().is_some_and(|report| {
+                report
+                    .relay_latency
+                    .iter()
+                    .any(|(_, url, _)| own.contains(url))
+            });
+        if fallback && (connected || recovered) {
+            for relay in &public {
+                if !own.contains(&relay.url) {
+                    ep.remove_relay(&relay.url).await;
+                }
+            }
+            if let Ok(lookup) = ep.address_lookup() {
+                lookup.clear();
+            }
+            fallback = false;
+        } else if !fallback && !connected {
+            for relay in &public {
+                if !own.contains(&relay.url) {
+                    ep.insert_relay(relay.url.clone(), relay.clone()).await;
+                }
+            }
+            if let Ok(lookup) = ep.address_lookup() {
+                if let Ok(s) = PkarrPublisher::n0_dns().into_address_lookup(&ep) {
+                    lookup.add(s);
+                }
+                if let Ok(s) = PkarrResolver::n0_dns().into_address_lookup(&ep) {
+                    lookup.add(s);
+                }
+                if let Ok(s) = DnsAddressLookup::n0_dns().into_address_lookup(&ep) {
+                    lookup.add(s);
+                }
+            }
+            fallback = true;
+        }
+    }
+}
+
+async fn accept_loop(ep: Endpoint) {
+    while let Some(incoming) = ep.accept().await {
+        tokio::spawn(async move {
+            let conn = incoming.await?;
+            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                tokio::spawn(async move {
+                    let mut frame = [0; 9];
+                    recv.read_exact(&mut frame).await?;
+                    if frame[0] == PING {
+                        send.write_all(&frame[1..]).await?;
+                        send.finish()?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+    }
+}
+
+async fn echo(conn: &Connection) -> Result<Duration> {
+    let stamp = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64).to_be_bytes();
+    let start = Instant::now();
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let mut frame = [PING; 9];
+    frame[1..].copy_from_slice(&stamp);
+    send.write_all(&frame).await?;
+    send.finish()?;
+    ensure!(
+        recv.read_to_end(8).await? == stamp,
+        "timestamp echo mismatch"
+    );
+    Ok(start.elapsed())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn node_key_is_private_and_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".mesh/node.key");
+        let first = load_key(&path).unwrap();
+        assert_eq!(first.public(), load_key(&path).unwrap().public());
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
