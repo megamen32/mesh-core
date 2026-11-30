@@ -62,6 +62,7 @@ impl EndpointHooks for RelayUsageSink {
         let sink = self.clone();
         let weak = conn.weak_handle();
         let closed = weak.closed();
+        let mut events = conn.path_events();
         let mut seen = BTreeMap::new();
         let sample =
             |sink: &RelayUsageSink, conn: &Connection, seen: &mut BTreeMap<_, ObservedPath>| {
@@ -81,9 +82,24 @@ impl EndpointHooks for RelayUsageSink {
             };
         sample(&sink, conn, &mut seen);
         tokio::spawn(async move {
+            use futures::StreamExt;
+            use iroh::endpoint::PathEvent;
             tokio::pin!(closed);
+            let mut events_open = true;
             loop {
                 tokio::select! {
+                    event = events.next(), if events_open => match event {
+                        Some(PathEvent::Closed { id, remote_addr: TransportAddr::Relay(relay), last_stats, .. }) => {
+                            let now = Instant::now();
+                            seen.remove(&id).unwrap_or(ObservedPath { relay, received: 0, sent: 0, since: now })
+                                .sample(&sink, *last_stats, now);
+                        }
+                        Some(PathEvent::Opened { id, remote_addr: TransportAddr::Relay(relay), .. }) => {
+                            seen.entry(id).or_insert(ObservedPath { relay, received: 0, sent: 0, since: Instant::now() });
+                        }
+                        None => events_open = false,
+                        _ => {}
+                    },
                     result = &mut closed => {
                         if let Some(result) = result {
                             for (id, stats) in result.path_stats {
