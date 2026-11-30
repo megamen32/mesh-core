@@ -9,14 +9,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn write_status(path: &Path, view: &Snapshot) -> Result<()> {
+fn write_status(path: &Path, view: &Snapshot, transport: &MeshTransport) -> Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(file.as_file_mut(), view)?;
+    let mut snapshot = serde_json::to_value(view)?;
+    if let Some(preferred) = transport.preferred_relay() {
+        snapshot["preferred_relay"] = serde_json::to_value(preferred)?;
+    }
+    snapshot["relay_usage"] = serde_json::to_value(transport.relay_usage.snapshot())?;
+    serde_json::to_writer(file.as_file_mut(), &snapshot)?;
     file.persist(path)?;
     Ok(())
 }
@@ -99,7 +104,7 @@ async fn main() -> Result<()> {
     let mut last = None;
     let driver = transport.run_leader(|s| {
         if let Some(path) = &status_file {
-            if let Err(e) = write_status(path, s) {
+            if let Err(e) = write_status(path, s, &transport) {
                 eprintln!("write owner status: {e:#}");
             }
         }

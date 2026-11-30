@@ -209,3 +209,69 @@ async fn status_ping_interoperates_with_timestamp_only_peers() -> anyhow::Result
     modern.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn roster_relay_preference_and_volunteer_fallback() -> anyhow::Result<()> {
+    use mesh_core::roster::SignedRoster;
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+
+    // Only substitute the HTTP availability probe. Exercise the actual signed
+    // roster startup and endpoint relay-map switch.
+    let dir = tempdir()?;
+    let volunteer = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fi = format!("http://{}/", volunteer.local_addr()?);
+    let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let own = format!("http://{}/", unavailable.local_addr()?);
+    drop(unavailable);
+    let public = format!("{fi}public/");
+    let responder = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = volunteer.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0; 2048];
+                use tokio::io::AsyncReadExt;
+                if let Ok(n) = stream.read(&mut request).await {
+                    let response = if request[..n].starts_with(b"GET /ping ")
+                        || request[..n].starts_with(b"GET /public/ping ")
+                    {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()
+                    } else {
+                        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n".as_slice()
+                    };
+                    let _ = stream.write_all(response).await;
+                }
+            });
+        }
+    });
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let file = dir.path().join("signed");
+    let signed = SignedRoster::sign(
+        json!({
+            "domain_id":"test","version":1,"issued_at_hlc":{"physical_ms":0,"logical":0},
+            "nodes":[], "relays":[{"url": public,"class":"public","weight":100},
+                                  {"url": fi,"class":"volunteer"},{"url": own,"class":"own"}]
+        }),
+        &key,
+    )?;
+    std::fs::write(&file, serde_json::to_vec(&signed)?)?;
+    let transport = MeshTransport::start(Config {
+        roster_file: Some(file),
+        roster_cache: Some(dir.path().join("cache")),
+        key_path: Some(dir.path().join("key")),
+        domain_pubkey: Some(data_encoding::HEXLOWER.encode(key.verifying_key().as_bytes())),
+        use_n0_public_relays: false,
+        relay_only: true,
+        ..Default::default()
+    })
+    .await?;
+    assert_eq!(transport.preferred_relay().unwrap().as_str(), own);
+    tokio::time::timeout(std::time::Duration::from_secs(18), async {
+        while transport.preferred_relay().unwrap().as_str() != fi {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    transport.close().await;
+    responder.abort();
+    Ok(())
+}

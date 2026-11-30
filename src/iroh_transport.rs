@@ -111,8 +111,9 @@ impl Config {
             None => mesh_path("roster.json")?,
         };
         let roster = crate::roster::Cache { path, key }.startup(self.roster_file.as_deref())?;
-        self.relays = roster
-            .relays
+        let mut relays = roster.relays;
+        relays.sort_by_key(|r| (r.class, std::cmp::Reverse(r.weight.unwrap_or(1))));
+        self.relays = relays
             .into_iter()
             .filter_map(|relay| parse_hint(&relay.url, "relay URL"))
             .collect();
@@ -210,12 +211,14 @@ fn load_key(path: &Path) -> Result<SecretKey> {
 }
 
 pub struct MeshTransport {
+    pub relay_usage: crate::relay_usage::RelayUsageSink,
     endpoint: Endpoint,
     config: Config,
     candidates: Option<Candidates>,
     status: watch::Sender<Status>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
+    active_relay: Option<watch::Receiver<RelayUrl>>,
     accept: JoinHandle<()>,
     policy: Option<JoinHandle<()>>,
 }
@@ -227,12 +230,15 @@ impl MeshTransport {
             Some(path) => load_key(path)?,
             None => load_key(&mesh_path("node.key")?)?,
         };
+        let ranked = candidates.is_some() && !config.relays.is_empty();
         let public_only = config.relays.is_empty() && config.use_n0_public_relays;
         let mut builder = if public_only {
             Endpoint::builder(presets::N0)
         } else {
             let mode = if config.relays.is_empty() {
                 RelayMode::Disabled
+            } else if ranked {
+                RelayMode::Custom(RelayMap::from(config.relays[0].clone()))
             } else {
                 RelayMode::Custom(RelayMap::from_iter(config.relays.iter().cloned()))
             };
@@ -243,13 +249,35 @@ impl MeshTransport {
         } else if let Some(addr) = config.bind_addr {
             builder = builder.clear_ip_transports().bind_addr(addr)?;
         }
+        let relay_usage = crate::relay_usage::RelayUsageSink::default();
         let endpoint = builder
+            .hooks(relay_usage.clone())
             .secret_key(key)
             .alpns(vec![ALPN.to_vec()])
             .bind()
             .await?;
-        let policy = (!config.relays.is_empty() && config.use_n0_public_relays)
-            .then(|| tokio::spawn(relay_policy(endpoint.clone(), config.relays.clone())));
+        let (policy, active_relay) = if ranked {
+            let mut ordered = config.relays.clone();
+            if config.use_n0_public_relays {
+                ordered.extend(iroh::defaults::prod::default_relay_map().urls::<Vec<_>>());
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            ordered.retain(|url| seen.insert(url.clone()));
+            let (tx, rx) = watch::channel(ordered[0].clone());
+            (
+                Some(tokio::spawn(ranked_relay_policy(
+                    endpoint.clone(),
+                    ordered,
+                    tx,
+                    config.use_n0_public_relays,
+                ))),
+                Some(rx),
+            )
+        } else {
+            let policy = (!config.relays.is_empty() && config.use_n0_public_relays)
+                .then(|| tokio::spawn(relay_policy(endpoint.clone(), config.relays.clone())));
+            (policy, None)
+        };
         let started = Instant::now();
         let (status, rx) = watch::channel(Status {
             owned_domain: None,
@@ -274,12 +302,14 @@ impl MeshTransport {
             started,
         ));
         Ok(Self {
+            relay_usage,
             endpoint,
             config,
             candidates,
             status,
             started,
             policy,
+            active_relay,
             load_gossip,
             accept,
         })
@@ -399,27 +429,48 @@ impl MeshTransport {
         self.endpoint.bound_sockets()
     }
 
+    /// Current signed-roster home relay preference. The data path is reported by ping.
+    pub fn preferred_relay(&self) -> Option<RelayUrl> {
+        self.active_relay
+            .as_ref()
+            .map(|active| active.borrow().clone())
+    }
+
     pub async fn connect(&self, node_id: EndpointId, hints: &[SocketAddr]) -> Result<Connection> {
         let mut addr = EndpointAddr::new(node_id);
         for ip in hints {
             addr = addr.with_ip_addr(*ip);
         }
+        let mut relay_hints = Vec::new();
         for peer in self.config.peers.iter().filter(|p| p.node_id == node_id) {
             for ip in &peer.addresses {
                 addr = addr.with_ip_addr(*ip);
             }
             if let Some(url) = &peer.relay_url {
-                addr = addr.with_relay_url(url.clone());
+                relay_hints.push(url.clone());
             }
-        }
-        for url in &self.config.relays {
-            addr = addr.with_relay_url(url.clone());
         }
         let dial = |addr| async {
             Ok::<_, anyhow::Error>(timeout(ATTEMPT, self.endpoint.connect(addr, ALPN)).await??)
         };
-        if let Ok(conn) = dial(addr.clone()).await {
-            return Ok(conn);
+        if let Some(current) = self.preferred_relay() {
+            if let Ok(conn) = dial(addr.clone().with_relay_url(current.clone())).await {
+                return Ok(conn);
+            }
+            // The peer may have a different reachable home relay.
+            for url in self.config.relays.iter().filter(|url| **url != current) {
+                if let Ok(conn) = dial(addr.clone().with_relay_url(url.clone())).await {
+                    return Ok(conn);
+                }
+            }
+        }
+        for url in self.config.relays.iter().chain(&relay_hints) {
+            addr = addr.with_relay_url(url.clone());
+        }
+        if self.active_relay.is_none() || !relay_hints.is_empty() {
+            if let Ok(conn) = dial(addr.clone()).await {
+                return Ok(conn);
+            }
         }
         // Try the peer's public home relays only after its private/direct routes failed.
         if self.config.use_n0_public_relays {
@@ -489,10 +540,69 @@ impl Drop for MeshTransport {
     }
 }
 
-async fn relay_policy(ep: Endpoint, own: Vec<RelayUrl>) {
-    use iroh::address_lookup::{
-        AddressLookupBuilder, DnsAddressLookup, PkarrPublisher, PkarrResolver,
+async fn reachable_relay(client: &reqwest::Client, ordered: &[RelayUrl]) -> Option<usize> {
+    let probes = ordered.iter().map(|url| async {
+        let probe = url.join("ping").ok()?;
+        let reply = client.get(probe).send().await.ok()?;
+        reply.status().is_success().then_some(())
+    });
+    futures::future::join_all(probes)
+        .await
+        .iter()
+        .position(Option::is_some)
+}
+
+async fn ranked_relay_policy(
+    ep: Endpoint,
+    ordered: Vec<RelayUrl>,
+    active: watch::Sender<RelayUrl>,
+    use_n0: bool,
+) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return;
     };
+    let mut index = 0;
+    loop {
+        sleep(ATTEMPT).await;
+        if ep.is_closed() {
+            break;
+        }
+        let connected = ep
+            .home_relay_status()
+            .get()
+            .iter()
+            .any(|s| *s.url() == ordered[index] && s.is_connected());
+        let preferred = reachable_relay(&client, &ordered[..index]).await;
+        let next = if let Some(higher) = preferred {
+            higher
+        } else if connected {
+            index
+        } else {
+            // A responsive probe alone cannot prove the current relay accepted a session.
+            reachable_relay(&client, &ordered[index + 1..])
+                .await
+                .map(|i| index + 1 + i)
+                .unwrap_or((index + 1) % ordered.len())
+        };
+        if next != index {
+            let url = ordered[next].clone();
+            ep.insert_relay(url.clone(), std::sync::Arc::new(url.clone().into()))
+                .await;
+            ep.remove_relay(&ordered[index]).await;
+            active.send_replace(url);
+            index = next;
+            if use_n0 {
+                let public = iroh::defaults::prod::default_relay_map();
+                set_public_lookup(&ep, public.contains(&ordered[index]));
+            }
+        }
+    }
+}
+
+async fn relay_policy(ep: Endpoint, own: Vec<RelayUrl>) {
     let public = iroh::defaults::prod::default_relay_map().relays::<Vec<_>>();
     let mut reports = ep.net_report();
     let mut fallback = false;
@@ -530,18 +640,29 @@ async fn relay_policy(ep: Endpoint, own: Vec<RelayUrl>) {
                     ep.insert_relay(relay.url.clone(), relay.clone()).await;
                 }
             }
-            if let Ok(lookup) = ep.address_lookup() {
-                if let Ok(s) = PkarrPublisher::n0_dns().into_address_lookup(&ep) {
-                    lookup.add(s);
-                }
-                if let Ok(s) = PkarrResolver::n0_dns().into_address_lookup(&ep) {
-                    lookup.add(s);
-                }
-                if let Ok(s) = DnsAddressLookup::n0_dns().into_address_lookup(&ep) {
-                    lookup.add(s);
-                }
-            }
+            set_public_lookup(&ep, true);
             fallback = true;
+        }
+    }
+}
+
+fn set_public_lookup(ep: &Endpoint, enabled: bool) {
+    use iroh::address_lookup::{
+        AddressLookupBuilder, DnsAddressLookup, PkarrPublisher, PkarrResolver,
+    };
+    if let Ok(lookup) = ep.address_lookup() {
+        lookup.clear();
+        if !enabled {
+            return;
+        }
+        if let Ok(s) = PkarrPublisher::n0_dns().into_address_lookup(&ep) {
+            lookup.add(s);
+        }
+        if let Ok(s) = PkarrResolver::n0_dns().into_address_lookup(&ep) {
+            lookup.add(s);
+        }
+        if let Ok(s) = DnsAddressLookup::n0_dns().into_address_lookup(&ep) {
+            lookup.add(s);
         }
     }
 }

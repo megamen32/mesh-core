@@ -40,10 +40,34 @@ pub struct Node {
     pub limits: Option<Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayClass {
+    Own,
+    Volunteer,
+    Public,
+}
+
+impl Default for RelayClass {
+    fn default() -> Self {
+        Self::Own
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayLimits {
+    pub max_connections: Option<u64>,
+    pub max_bytes_per_day: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Relay {
     pub url: String,
-    pub node_id: String,
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub class: RelayClass,
+    pub weight: Option<u32>,
+    pub limits: Option<RelayLimits>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +86,7 @@ pub struct Roster {
     pub version: u64,
     pub issued_at_hlc: Hlc,
     pub nodes: Vec<Node>,
+    #[serde(default)]
     pub relays: Vec<Relay>,
     pub parent: Option<Parent>,
 }

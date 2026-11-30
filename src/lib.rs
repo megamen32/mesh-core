@@ -20,3 +20,6 @@ mod load_sample;
 pub mod load;
 #[cfg(feature = "transport-iroh")]
 pub mod load_gossip;
+
+#[cfg(feature = "transport-iroh")]
+pub mod relay_usage;
