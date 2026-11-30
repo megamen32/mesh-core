@@ -1,4 +1,5 @@
 //! Optional embedded public-key transport. A stream carries one operation.
+use crate::quality::{Load, Policy, Reply, Status};
 use anyhow::{ensure, Context, Result};
 use iroh::{
     endpoint::{presets, Connection, TransportAddrUsage},
@@ -13,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::watch;
 use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
@@ -39,6 +41,7 @@ pub struct Peer {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub status_file: Option<PathBuf>,
     pub relays: Vec<RelayUrl>,
     pub use_n0_public_relays: bool,
     pub peers: Vec<Peer>,
@@ -54,6 +57,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            status_file: None,
             relays: vec![],
             use_n0_public_relays: true,
             peers: vec![],
@@ -76,8 +80,13 @@ fn mesh_path(name: &str) -> Result<PathBuf> {
     )
 }
 
+struct Candidates {
+    nodes: Vec<(EndpointId, u32)>,
+    policy: Option<Policy>,
+}
+
 impl Config {
-    fn apply_roster(&mut self) -> Result<Option<Vec<(EndpointId, u32)>>> {
+    fn apply_roster(&mut self) -> Result<Option<Candidates>> {
         if self.domain_pubkey.is_none() && self.roster_file.is_none() && self.roster_cache.is_none()
         {
             return Ok(None);
@@ -120,7 +129,10 @@ impl Config {
                 })
             })
             .collect();
-        Ok(Some(candidates))
+        Ok(Some(Candidates {
+            nodes: candidates,
+            policy: roster.owner_policy,
+        }))
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -184,7 +196,9 @@ fn load_key(path: &Path) -> Result<SecretKey> {
 pub struct MeshTransport {
     endpoint: Endpoint,
     config: Config,
-    candidates: Option<Vec<(EndpointId, u32)>>,
+    candidates: Option<Candidates>,
+    status: watch::Sender<Status>,
+    started: Instant,
     accept: JoinHandle<()>,
     policy: Option<JoinHandle<()>>,
 }
@@ -219,11 +233,20 @@ impl MeshTransport {
             .await?;
         let policy = (!config.relays.is_empty() && config.use_n0_public_relays)
             .then(|| tokio::spawn(relay_policy(endpoint.clone(), config.relays.clone())));
-        let accept = tokio::spawn(accept_loop(endpoint.clone()));
+        let started = Instant::now();
+        let (status, rx) = watch::channel(Status {
+            version: 1,
+            reachable_count: None,
+            uptime_s: 0,
+            load: Load::default(),
+        });
+        let accept = tokio::spawn(accept_loop(endpoint.clone(), rx, started));
         Ok(Self {
             endpoint,
             config,
             candidates,
+            status,
+            started,
             policy,
             accept,
         })
@@ -246,12 +269,15 @@ impl MeshTransport {
         let mut state = Leader::new(
             self.node_id().to_string(),
             candidates
+                .nodes
                 .iter()
                 .map(|(id, priority)| (id.to_string(), *priority)),
             settings,
             0,
-        );
+        )
+        .with_policy(candidates.policy.clone());
         let mut peers: BTreeMap<_, Option<Connection>> = candidates
+            .nodes
             .iter()
             .filter(|(id, _)| *id != self.node_id())
             .map(|(id, _)| (*id, None))
@@ -260,38 +286,55 @@ impl MeshTransport {
         let start = Instant::now();
         let mut ticks = interval(period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let drop_file = std::env::var_os("MESH_TEST_DROP_PING_TO_FILE").map(PathBuf::from);
+        let mut sampler = crate::load_sample::Sampler::default();
         publish(state.snapshot());
         loop {
             ticks.tick().await;
+            let drop_id = drop_file
+                .as_ref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|s| s.trim().parse::<EndpointId>().ok());
             let probes = peers.iter_mut().map(|(&id, connection)| async move {
-                let success = matches!(
-                    timeout(period, self.probe(id, connection)).await,
-                    Ok(Ok(()))
-                );
-                if !success {
+                let reply = if Some(id) == drop_id {
+                    None
+                } else {
+                    timeout(period, self.probe(id, connection))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                };
+                if reply.is_none() {
                     *connection = None;
                 }
-                (id.to_string(), success)
+                (id.to_string(), reply)
             });
             let results = futures::future::join_all(probes).await;
-            state.observe(
+            let local = Status {
+                version: 1,
+                uptime_s: self.started.elapsed().as_secs(),
+                reachable_count: None,
+                load: sampler.sample(),
+            };
+            self.status.send_replace(state.observe_round(
                 start.elapsed().as_millis() as u64,
-                results.iter().map(|(id, ok)| (id.as_str(), *ok)),
-            );
+                &results,
+                local,
+            ));
             publish(state.snapshot());
         }
     }
 
-    async fn probe(&self, id: EndpointId, cached: &mut Option<Connection>) -> Result<()> {
+    async fn probe(&self, id: EndpointId, cached: &mut Option<Connection>) -> Result<Reply> {
         if let Some(conn) = cached {
-            if echo(conn).await.is_ok() {
-                return Ok(());
+            if let Ok(reply) = echo(conn).await {
+                return Ok(reply);
             }
         }
         let conn = self.connect(id, &[]).await?;
-        echo(&conn).await?;
+        let reply = echo(&conn).await?;
         *cached = Some(conn);
-        Ok(())
+        Ok(reply)
     }
 
     pub fn node_id(&self) -> EndpointId {
@@ -370,7 +413,7 @@ impl MeshTransport {
             .iter()
             .find(|p| p.is_selected())
             .map(|p| p.remote_addr().clone());
-        Ok((rtt, path))
+        Ok((Duration::from_secs_f64(rtt.rtt_ms / 1000.), path))
     }
 
     #[cfg(target_os = "android")]
@@ -449,16 +492,22 @@ async fn relay_policy(ep: Endpoint, own: Vec<RelayUrl>) {
     }
 }
 
-async fn accept_loop(ep: Endpoint) {
+async fn accept_loop(ep: Endpoint, status: watch::Receiver<Status>, started: Instant) {
     while let Some(incoming) = ep.accept().await {
+        let status = status.clone();
         tokio::spawn(async move {
             let conn = incoming.await?;
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let mut snapshot = *status.borrow();
+                snapshot.uptime_s = started.elapsed().as_secs();
                 tokio::spawn(async move {
                     let mut frame = [0; 9];
                     recv.read_exact(&mut frame).await?;
                     if frame[0] == PING {
                         send.write_all(&frame[1..]).await?;
+                        if recv.read_to_end(1).await?.as_slice() == [1] {
+                            send.write_all(&serde_json::to_vec(&snapshot)?).await?;
+                        }
                         send.finish()?;
                     }
                     Ok::<_, anyhow::Error>(())
@@ -469,19 +518,24 @@ async fn accept_loop(ep: Endpoint) {
     }
 }
 
-async fn echo(conn: &Connection) -> Result<Duration> {
+async fn echo(conn: &Connection) -> Result<Reply> {
     let stamp = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64).to_be_bytes();
     let start = Instant::now();
     let (mut send, mut recv) = conn.open_bi().await?;
-    let mut frame = [PING; 9];
-    frame[1..].copy_from_slice(&stamp);
+    let mut frame = [PING; 10];
+    frame[1..9].copy_from_slice(&stamp);
+    frame[9] = 1;
     send.write_all(&frame).await?;
     send.finish()?;
-    ensure!(
-        recv.read_to_end(8).await? == stamp,
-        "timestamp echo mismatch"
-    );
-    Ok(start.elapsed())
+    let bytes = recv.read_to_end(4096).await?;
+    ensure!(bytes.starts_with(&stamp), "timestamp echo mismatch");
+    let status = serde_json::from_slice::<Status>(&bytes[8..])
+        .ok()
+        .filter(|s| s.version == 1);
+    Ok(Reply {
+        rtt_ms: start.elapsed().as_secs_f64() * 1000.,
+        status,
+    })
 }
 
 #[cfg(all(test, unix))]

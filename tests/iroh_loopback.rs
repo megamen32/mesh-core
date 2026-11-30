@@ -152,3 +152,60 @@ async fn leader_probes_three_local_candidates_and_promotes_self() -> anyhow::Res
     c.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn status_ping_interoperates_with_timestamp_only_peers() -> anyhow::Result<()> {
+    use iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode};
+    use mesh_core::iroh_transport::{ALPN, PING};
+    let dir = tempdir()?;
+    let modern = MeshTransport::start(Config {
+        key_path: Some(dir.path().join("new")),
+        bind_addr: Some("127.0.0.1:0".parse()?),
+        use_n0_public_relays: false,
+        ..Config::default()
+    })
+    .await?;
+    let old = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await?;
+    let conn = old
+        .connect(
+            EndpointAddr::new(modern.node_id()).with_ip_addr(modern.bound_sockets()[0]),
+            ALPN,
+        )
+        .await?;
+    let mut frame = [37; 9];
+    frame[0] = PING;
+    let (mut out, mut input) = conn.open_bi().await?;
+    out.write_all(&frame).await?;
+    out.finish()?;
+    assert_eq!(input.read_to_end(8).await?, frame[1..]);
+    let (mut out, mut input) = conn.open_bi().await?;
+    out.write_all(&frame).await?;
+    out.write_all(&[1]).await?;
+    out.finish()?;
+    let bytes = input.read_to_end(4096).await?;
+    assert_eq!(bytes[..8], frame[1..]);
+    let status: mesh_core::quality::Status = serde_json::from_slice(&bytes[8..])?;
+    assert_eq!(status.version, 1);
+    let reply = async {
+        let inbound = old.accept().await.unwrap().await?;
+        let (mut out, mut input) = inbound.accept_bi().await?;
+        let mut frame = [0; 9];
+        input.read_exact(&mut frame).await?;
+        out.write_all(&frame[1..]).await?;
+        out.finish()?;
+        out.stopped().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let hints = old.bound_sockets();
+    let (_, (_, path)) = tokio::try_join!(reply, modern.ping(old.id(), &hints))?;
+    assert_eq!(path, Some(TransportAddr::Ip(hints[0])));
+    old.close().await;
+    modern.close().await;
+    Ok(())
+}
