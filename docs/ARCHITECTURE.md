@@ -32,6 +32,61 @@ HTTP failure must not trigger a second business action. Legacy proxy framing and
 MCP JSON-only decoding remain explicit compatibility limitations of this extraction.
 They are not proof of general HTTP/SSE client compatibility or profile pooling.
 
+## Stateless task placement
+
+Rust callers use `placement::{TaskSpec, PlacementNode, place, retry_plan}`.
+Go callers use `Client.Place` and Node callers use `MeshCoreClient.place`.
+All three rank a snapshot supplied by the product. For example, send this
+body to `POST /v1/place` on the same private socket as `/v1/normalize`.
+
+```json
+{
+  "task": {
+    "task_id": "asr-1", "class": "whisper:large-v3",
+    "resources": {"gpu_vram_mb": 6144, "accelerators_allowed": ["cuda", "metal"]},
+    "limits": {"deadline_s": 60, "max_attempts": 2}
+  },
+  "nodes": [{
+    "node_id": "mac", "name": "worker", "ram_free_mb": 16384,
+    "accelerators": [{"accelerator": "metal", "util": 15}],
+    "queue_len": 0, "classes_supported": [], "path": "direct", "stale": false
+  }],
+  "hop_info": {"local_host_id": "mac", "hop_count": 0},
+  "failed_nodes": []
+}
+```
+
+The task carries a stable idempotency key, an exact class string, optional
+`input_ref`, `input_bytes` and `origin_domain_id`. Optional resource fields
+are `cpu_cores`, `ram_mb`, `gpu_vram_mb`, `accelerators_allowed` (cuda, metal,
+rocm, cpu), and `disk_mb`. The caller enforces the execution deadline.
+Core and disk requirements travel with the task until matching metrics are
+published. `TaskDescriptor::into_task_spec` derives the existing OCR class
+and retains the complete original descriptor under `ocr`.
+
+Supply one entry per authorized node. CPU idle and device utilization are
+percentages from 0 to 100. Devices may include a model and free VRAM in MB.
+An empty class or device inventory means unknown. Known class or device
+incompatibility excludes a node. Fresh, insufficient RAM or VRAM also
+excludes it. Metal uses available unified RAM for device memory when no
+device reading exists and charges RAM and GPU requests to the same pool.
+Missing observations pass. Stale memory readings never veto placement.
+
+The result contains `ranked` (node_id, numeric score, reasons) and `next`
+(task_id, node_id or null for no candidate or exhausted attempts). Idle
+capacity, a shorter queue, and direct paths improve the score. The direct
+bonus increases at 4 MiB of input. Optional `jobs_per_second` maps exact
+classes to measured native rates. Placement discounts a rate by observed
+utilization as in the OCR ranker. Missing utilization is near midrange,
+stale reports receive a small penalty, and node ID breaks score ties.
+At hop one, only the local node can appear. Larger hop counts are rejected.
+
+For a retry, supply the same task and one node ID per unsuccessful attempt
+(including UNKNOWN and repeated IDs) in `failed_nodes`. The least-attempted
+candidate wins, with ranking order breaking ties. The initial attempt counts
+toward `max_attempts`. The caller owns outcome reconciliation, idempotent
+execution and the attempt log. The service only computes the plan.
+
 ## Public-key ping over iroh
 
 Enable `transport-iroh` to embed an iroh 1.5.0 endpoint through

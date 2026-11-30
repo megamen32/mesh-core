@@ -1,5 +1,11 @@
 # Mesh Core roadmap
 
+## T8 task placement
+
+The [TaskSpec and placement API](ARCHITECTURE.md#stateless-task-placement)
+rank caller-supplied snapshots for OCR, speech, embedding and other exact
+classes. A future adapter can supply PlacementNode from gossiped NodeLoad.
+
 ## Future: capability-aware GPU workload leases
 
 Let a user request a container/LLM workload and choose a host from fresh,
@@ -10,8 +16,7 @@ Prerequisites:
 
 - Complete a real cross-host task-delivery canary between Agent Herder on
   server-100 and Codex on server-88.
-- Define a generic workload and resource contract; do not reuse the existing
-  OCR-specific `TaskDescriptor` as a general container request.
+- Extend the T8 task contract with image and lease lifecycle details.
 - Measure GPU model, free VRAM, utilization, compatibility, freshness, and
   per-host reservations in the owning product.
 - Preserve product authorization, stable idempotency, bounded leases, and
