@@ -8,7 +8,7 @@ so iroh can select a working relay from each network.
 | --- | --- |
 | `https://vusa.bezrabotnyi.com:7443` | Certificate verified, HTTP 200. |
 | `https://vpn2.bezrabotnyi.com:7443` | Connection timed out before TLS. |
-| `https://fi.bezrabotnyi.com:7443` | LAN DNS returned a different address and the connection was refused. With the public DNS address and the same TLS hostname, HTTPS returned 200. |
+| `https://fi.bezrabotnyi.com:7443` | LAN DNS corrected after T2b. The [T3 run](LAN_DOWN_TEST.md#live-run-on-2026-11-30) verified HTTPS and relay pings through fi. |
 
 Operator SSH can use the tailnet. Relay clients use the public DNS names
 and the services start independently of Tailscale.
