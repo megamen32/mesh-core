@@ -196,3 +196,6 @@ outgoing leader probes only to that candidate; removing it resumes probes.
 
 See [deployment modes](MODES.md) for ready-to-sign drafts after substituting
 endpoint IDs, ordered multi-role succession and child-domain representatives.
+
+For relay classes, optional weights, operator limits and node usage counters,
+see [Volunteer relays](VOLUNTEER_RELAYS.md).
