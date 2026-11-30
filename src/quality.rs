@@ -12,6 +12,9 @@ pub struct Load {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Status {
+    /// SHA-256 of the domain ID while this endpoint owns its primary role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_domain: Option<[u8; 32]>,
     pub version: u8,
     pub uptime_s: u64,
     pub reachable_count: Option<usize>,
@@ -229,6 +232,7 @@ mod tests {
     use crate::leader::{Leader, Settings};
     fn reach(n: usize) -> Status {
         Status {
+            owned_domain: None,
             version: 1,
             reachable_count: Some(n),
             load: Load::default(),

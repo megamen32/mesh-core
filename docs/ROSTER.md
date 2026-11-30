@@ -193,3 +193,6 @@ Owner changes also print the score and role tables.
 For an isolated test, set `MESH_TEST_DROP_PING_TO_FILE` on the test process
 to a private file path. Writing one candidate's NodeId to that file drops
 outgoing leader probes only to that candidate; removing it resumes probes.
+
+See [deployment modes](MODES.md) for ready-to-sign drafts after substituting
+endpoint IDs, ordered multi-role succession and child-domain representatives.

@@ -46,6 +46,8 @@ pub struct Candidate {
 
 #[derive(Debug, Serialize)]
 pub struct Snapshot {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_owners: BTreeMap<String, Option<String>>,
     pub roles: BTreeMap<String, RoleOwner>,
     pub owner_node_id: Option<String>,
     pub epoch: u64,
@@ -90,6 +92,7 @@ impl Leader {
             settings,
             policy: None,
             snapshot: Snapshot {
+                child_owners: BTreeMap::new(),
                 roles: BTreeMap::new(),
                 owner_node_id: None,
                 epoch: 0,
@@ -118,6 +121,21 @@ impl Leader {
         self.policy = policy;
         self.sync_ordered();
         self
+    }
+
+    pub fn with_ordered_roles(mut self, roles: &[String]) -> Self {
+        if self.policy.is_none() && !roles.is_empty() {
+            self.snapshot.roles = roles
+                .iter()
+                .map(|r| (r.clone(), RoleOwner::default()))
+                .collect();
+            self.sync_ordered();
+        }
+        self
+    }
+
+    pub(crate) fn set_child_owners(&mut self, owners: BTreeMap<String, Option<String>>) {
+        self.snapshot.child_owners = owners;
     }
 
     fn sync_ordered(&mut self) {

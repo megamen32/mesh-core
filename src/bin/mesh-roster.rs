@@ -26,6 +26,15 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["template", mode] => {
+            let draft = match *mode {
+                "peer" => include_str!("../../examples/rosters/peer.json"),
+                "central" => include_str!("../../examples/rosters/central.json"),
+                "nested" => include_str!("../../examples/rosters/nested.json"),
+                _ => bail!("expected peer, central or nested"),
+            };
+            print!("{draft}");
+        }
         ["keygen", "--key", path] => {
             let path = Path::new(path);
             if !path.try_exists()? {
@@ -50,7 +59,7 @@ fn main() -> Result<()> {
             let roster = SignedRoster::read(Path::new(path))?.verify(&public_key(key)?)?;
             println!("verified domain={} version={}", roster.domain_id, roster.version);
         }
-        _ => bail!("usage: mesh-roster keygen --key FILE | sign ROSTER --key FILE | verify SIGNED --pubkey HEX"),
+        _ => bail!("usage: mesh-roster template peer|central|nested | keygen --key FILE | sign ROSTER --key FILE | verify SIGNED --pubkey HEX"),
     }
     Ok(())
 }
