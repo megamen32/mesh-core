@@ -68,7 +68,7 @@ def owner(base, bins, ids):
     # a handshake to an eight-second measurement and can miss the boundary.
     watch = """
 from pathlib import Path
-import sys, time
+import select, sys, time
 path = Path(sys.argv[1])
 last = None
 end = time.monotonic() + 180
@@ -78,7 +78,8 @@ while time.monotonic() < end:
         if stamp != last:
             print(path.read_text().strip().replace(chr(10), ' '), flush=True)
             last = stamp
-    time.sleep(.025)
+    if select.select([sys.stdin], [], [], .025)[0]:
+        break
 """
 
     def wait(label, predicate, limit=60):
@@ -104,9 +105,9 @@ while time.monotonic() < end:
             processes.callback(command, host, *prefix, "systemctl", "stop", unit)
         stream = sp.Popen(["ssh", "-ToBatchMode=yes", HOSTS["fi"], shlex.join(
             ["python3", "-c", watch, str(base/"fi/owner-status.json")])],
-            stdout=sp.PIPE, text=True)
+            stdin=sp.PIPE, stdout=sp.PIPE, text=True)
         processes.callback(stream.wait, 10)
-        processes.callback(stream.terminate)
+        processes.callback(stream.stdin.close)
         wait("baseline", lambda v: v["owner_node_id"] == ids["home"] and
              all(row["status"] == "alive" and row["misses"] == 0 for row in v["alive_table"].values()))
         timer = base.name + "-heal"
