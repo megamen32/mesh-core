@@ -224,7 +224,7 @@ fn mac_cpu() -> Option<(u64, u64)> {
             .then(|| (ticks[2] as u64, ticks.into_iter().map(u64::from).sum()))
     }
 }
-fn cpu() -> Option<(u64, u64)> {
+pub(crate) fn cpu() -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
         proc_cpu(&std::fs::read_to_string("/proc/stat").ok()?)
@@ -238,7 +238,7 @@ fn cpu() -> Option<(u64, u64)> {
         None
     }
 }
-fn ram() -> Option<u64> {
+pub(crate) fn ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)

@@ -75,7 +75,11 @@ on one host. Set `bind_addr` to pin the UDP listening socket.
 
 Each bidirectional stream on ALPN `mesh-core/1` starts with a one-byte kind.
 Ping (0) carries an eight-byte big-endian Unix timestamp in microseconds.
-The receiver echoes those eight bytes. RTT uses the caller's monotonic clock
+The receiver echoes those eight bytes. New clients append a one-byte status
+request (1) before finishing the stream. New servers then append a version-1
+JSON snapshot (uptime, reachable count, CPU idle fraction and available RAM).
+Legacy requests receive only the timestamp; a timestamp-only reply or unknown
+snapshot version still completes a ping. RTT uses the caller's monotonic clock
 and excludes the handshake. The CLI reports iroh's selected path at reply
 time. Kinds 1, 2 and 3 are reserved for gossip, RPC and bulk.
 On Android, initialize the JNI DNS context before starting the endpoint and

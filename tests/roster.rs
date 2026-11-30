@@ -116,3 +116,19 @@ fn concurrent_writers_keep_the_greatest_revision() {
     });
     assert_eq!(c.load().unwrap().version, 12);
 }
+
+#[test]
+fn signed_roster_without_policy_still_verifies() {
+    let envelope:SignedRoster=serde_json::from_value(json!({
+        "roster":{"domain_id":"old","issued_at_hlc":{"logical":0,"physical_ms":1},"nodes":[],"relays":[],"version":1},
+        "signature":"a14ee62a1b2b68d91e898921c2edc545f3da126136cfc1dcbcbabb7851a15d182a608ef820132f0107dc5aa5018a2a4d168ebccee78dd15140840926ebfb740d"
+    })).unwrap();
+    assert!(envelope
+        .verify(&key().verifying_key())
+        .unwrap()
+        .owner_policy
+        .is_none());
+    let mut edited = envelope;
+    edited.roster["owner_policy"] = json!({});
+    assert!(edited.verify(&key().verifying_key()).is_err());
+}

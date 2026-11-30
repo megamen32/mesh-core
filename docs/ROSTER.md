@@ -137,3 +137,59 @@ records when the selected candidate was last observed returning from dead.
 The Rust driver's callback receives the full liveness table each round,
 including consecutive misses. The separate stateless Unix service continues
 to serve topology and normalization.
+
+### Quality-based ownership
+
+Add `"owner_policy": {}` to the roster payload to enable quality scoring.
+Existing signed rosters without this field continue to use ordered succession.
+Canonical serialization is unchanged: the optional object is signed as supplied;
+defaults are applied after verification. Adding the field to an existing
+signed file requires a new signature and a newer revision.
+
+The complete defaults for the policy are:
+
+```json
+{
+  "roles": ["coordinator"],
+  "weights": {
+    "connectivity": 0.50, "latency": 0.15, "free_resources": 0.10,
+    "uptime": 0.05, "priority_bias": 0.20
+  },
+  "window": 8, "margin": 0.20, "stability_ms": 10000,
+  "quality_fraction": 0.50, "latency_scale_ms": 200,
+  "ram_scale_mb": 4096, "uptime_scale_s": 3600
+}
+```
+
+The score is the weighted mean of five terms in [0,1]. Connectivity multiplies
+the candidate's fraction of confirmed reachable candidates (including itself)
+by the observer's success ratio over its last `window` probes. A remote stays
+confirmed until it reaches the missed-ping threshold. Latency uses
+`1 / (1 + median_successful_RTT_ms / latency_scale_ms)`. Resources average
+CPU idle fraction and available RAM divided by the RAM scale, capped at 1.
+Uptime is seconds since endpoint start divided by the uptime scale, capped
+at 1. Priority varies linearly from 1 for the lowest numeric priority to 0
+for the highest; tied ranges give every candidate 1. Missing measurements
+contribute 0.5. Self uses a success ratio of 1 and neutral RTT. Linux samples
+CPU ticks and available memory once per round; other platforms send null load
+fields. A candidate can answer a ping even while it cannot reach other nodes.
+
+The initial owner follows ordered succession. For one role the challenger must
+continuously exceed the incumbent's score times `1 + margin` for
+`stability_ms`. For multiple roles, each role picks the highest rendezvous hash
+among live candidates scoring at least `quality_fraction` times the best
+score. Hash input is the role's UTF-8 byte length (eight-byte big endian),
+role bytes, then canonical hex NodeId bytes, hashed with SHA-256. The HRW
+winner must remain stable for the same interval. A dead incumbent is
+replaced immediately in either mode. Each observer maintains its own epochs.
+
+`mesh-node` writes an atomic 0600 JSON snapshot each round beside the node
+key (default `~/.mesh/owner-status.json`; override with node config
+`status_file`). Read `roles` for owners, epochs and transition times, and
+`alive_table` for per-candidate scores and misses. The file represents the
+last published observation; its modification time indicates freshness.
+Owner changes also print the score and role tables.
+
+For an isolated test, set `MESH_TEST_DROP_PING_TO_FILE` on the test process
+to a private file path. Writing one candidate's NodeId to that file drops
+outgoing leader probes only to that candidate; removing it resumes probes.

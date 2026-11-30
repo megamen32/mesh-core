@@ -52,6 +52,8 @@ pub struct Parent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Roster {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_policy: Option<crate::quality::Policy>,
     pub domain_id: String,
     pub version: u64,
     pub issued_at_hlc: Hlc,
