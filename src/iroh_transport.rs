@@ -33,6 +33,7 @@ pub struct Peer {
     pub node_id: EndpointId,
     #[serde(default)]
     pub addresses: Vec<SocketAddr>,
+    pub relay_url: Option<RelayUrl>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +45,9 @@ pub struct Config {
     pub relay_only: bool,
     pub bind_addr: Option<SocketAddr>,
     pub key_path: Option<PathBuf>,
+    pub roster_file: Option<PathBuf>,
+    pub roster_cache: Option<PathBuf>,
+    pub domain_pubkey: Option<String>,
 }
 
 impl Default for Config {
@@ -55,6 +59,9 @@ impl Default for Config {
             relay_only: false,
             bind_addr: None,
             key_path: None,
+            roster_file: None,
+            roster_cache: None,
+            domain_pubkey: None,
         }
     }
 }
@@ -68,6 +75,43 @@ fn mesh_path(name: &str) -> Result<PathBuf> {
 }
 
 impl Config {
+    fn apply_roster(&mut self) -> Result<()> {
+        if self.domain_pubkey.is_none() && self.roster_file.is_none() && self.roster_cache.is_none()
+        {
+            return Ok(());
+        }
+        let key = crate::roster::public_key(
+            self.domain_pubkey
+                .as_deref()
+                .context("roster requires domain_pubkey")?,
+        )?;
+        let path = match &self.roster_cache {
+            Some(path) => path.clone(),
+            None => mesh_path("roster.json")?,
+        };
+        let roster = crate::roster::Cache { path, key }.startup(self.roster_file.as_deref())?;
+        self.relays = roster
+            .relays
+            .into_iter()
+            .filter_map(|relay| parse_hint(&relay.url, "relay URL"))
+            .collect();
+        self.peers = roster
+            .nodes
+            .into_iter()
+            .filter_map(|node| {
+                Some(Peer {
+                    node_id: parse_hint(&node.node_id, "peer ID")?,
+                    addresses: node.addrs_hint,
+                    relay_url: node
+                        .relay_url
+                        .as_deref()
+                        .and_then(|url| parse_hint(url, "peer relay URL")),
+                })
+            })
+            .collect();
+        Ok(())
+    }
+
     pub fn from_file(path: &Path) -> Result<Self> {
         Ok(serde_json::from_slice(
             &fs::read(path).with_context(|| format!("read {}", path.display()))?,
@@ -80,6 +124,16 @@ impl Config {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes).context("parse mesh config")?),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+}
+
+fn parse_hint<T: std::str::FromStr>(value: &str, kind: &str) -> Option<T> {
+    match value.parse() {
+        Ok(hint) => Some(hint),
+        Err(_) => {
+            eprintln!("Ignoring unusable roster {kind}");
+            None
         }
     }
 }
@@ -124,7 +178,8 @@ pub struct MeshTransport {
 }
 
 impl MeshTransport {
-    pub async fn start(config: Config) -> Result<Self> {
+    pub async fn start(mut config: Config) -> Result<Self> {
+        config.apply_roster()?;
         let key = match &config.key_path {
             Some(path) => load_key(path)?,
             None => load_key(&mesh_path("node.key")?)?,
@@ -171,14 +226,16 @@ impl MeshTransport {
 
     pub async fn connect(&self, node_id: EndpointId, hints: &[SocketAddr]) -> Result<Connection> {
         let mut addr = EndpointAddr::new(node_id);
-        for ip in hints.iter().chain(
-            self.config
-                .peers
-                .iter()
-                .filter(|p| p.node_id == node_id)
-                .flat_map(|p| &p.addresses),
-        ) {
+        for ip in hints {
             addr = addr.with_ip_addr(*ip);
+        }
+        for peer in self.config.peers.iter().filter(|p| p.node_id == node_id) {
+            for ip in &peer.addresses {
+                addr = addr.with_ip_addr(*ip);
+            }
+            if let Some(url) = &peer.relay_url {
+                addr = addr.with_relay_url(url.clone());
+            }
         }
         for url in &self.config.relays {
             addr = addr.with_relay_url(url.clone());
