@@ -21,6 +21,12 @@ try {
   }
   assert(ready, 'real core socket unavailable');
   const client = new MeshCoreClient(socket);
+  if (process.argv.includes('--t13')) {
+    const { checkPlacement } = await import('./t13-placement.mjs');
+    const fixture = await mkdtemp(path.join(directory, 'workers-'));
+    try { await checkPlacement(client, fixture); }
+    finally { await rm(fixture, { recursive: true }); }
+  }
   const input = { local_host_id: 'consumer-a', known_hosts: ['peer-b'], hosts: 'peer-b', request_id: 'exact-id', origin_host: 'consumer-a' };
   const first = await client.normalize(input);
   assert.deepEqual(first, { hosts: ['peer-b'], request_id: 'exact-id', origin_host: 'consumer-a', hop_count: 0 });
