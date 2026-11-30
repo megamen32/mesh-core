@@ -132,3 +132,29 @@ fn signed_roster_without_policy_still_verifies() {
     edited.roster["owner_policy"] = json!({});
     assert!(edited.verify(&key().verifying_key()).is_err());
 }
+
+#[test]
+fn signed_roster_without_relay_section() {
+    let mut draft = payload(1, 0, 0);
+    draft.as_object_mut().unwrap().remove("relays");
+    let verified = SignedRoster::sign(draft, &key())
+        .unwrap()
+        .verify(&key().verifying_key())
+        .unwrap();
+    assert!(verified.relays.is_empty());
+}
+
+#[test]
+fn signed_legacy_relay_is_own() {
+    let mut draft = payload(1, 0, 0);
+    draft["relays"] = json!([{"url":"https://old.example","node_id":"legacy"}]);
+    let roster = SignedRoster::sign(draft, &key())
+        .unwrap()
+        .verify(&key().verifying_key())
+        .unwrap();
+    assert!(matches!(
+        roster.relays[0].class,
+        mesh_core::roster::RelayClass::Own
+    ));
+    assert_eq!(roster.relays[0].node_id.as_deref(), Some("legacy"));
+}
