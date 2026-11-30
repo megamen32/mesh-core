@@ -44,7 +44,11 @@ The CLI reads `~/.mesh/config.json`. All fields are optional. For example:
 
 ```json
 {
-  "relays": ["https://vusa.bezrabotnyi.com:7443"],
+  "relays": [
+    "https://vusa.bezrabotnyi.com:7443",
+    "https://vpn2.bezrabotnyi.com:7443",
+    "https://fi.bezrabotnyi.com:7443"
+  ],
   "use_n0_public_relays": true,
   "peers": [{"node_id": "<peer public key>", "addresses": ["192.168.1.12:4444"]}]
 }
