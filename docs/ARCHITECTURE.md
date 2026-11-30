@@ -32,6 +32,48 @@ HTTP failure must not trigger a second business action. Legacy proxy framing and
 MCP JSON-only decoding remain explicit compatibility limitations of this extraction.
 They are not proof of general HTTP/SSE client compatibility or profile pooling.
 
+## Public-key ping over iroh
+
+Enable `transport-iroh` to embed an iroh 1.5.0 endpoint through
+`iroh_transport::MeshTransport::start(config)`. Its NodeId is the Ed25519
+public key. The first start creates `~/.mesh/node.key` with Unix mode 0600.
+Supply peers by NodeId. An IP address or relay URL helps locate a peer;
+iroh authenticates the connection against the requested public key.
+
+The CLI reads `~/.mesh/config.json`. All fields are optional. For example:
+
+```json
+{
+  "relays": ["https://relay.example.org"],
+  "use_n0_public_relays": true,
+  "peers": [{"node_id": "<peer public key>", "addresses": ["192.168.1.12:4444"]}]
+}
+```
+
+The endpoint starts with the configured private relay map. Dials first try
+direct hints and the private relays using the peer's key alone. After a
+failed attempt, the dial retries and may consult n0 DNS and public relay
+addresses. If no private home relay is connected at the ten-second check,
+the endpoint also enables the public home relays and n0 lookup services.
+A recovered private connection or a fresh successful private relay probe
+restores the private map. With an empty relay list the default is iroh's n0
+preset. Set `use_n0_public_relays` to false to disable the public fallback;
+with an empty relay list this gives direct-only operation.
+
+Build with `cargo build --features transport-iroh`. Run `mesh-ping serve`
+to print the NodeId and listening sockets. On another node run
+`mesh-ping ping <node_id> [--addr host:port] [--count N]`. Use
+`mesh-ping --config FILE …` with separate `key_path` values for two nodes
+on one host. Set `bind_addr` to pin the UDP listening socket.
+
+Each bidirectional stream on ALPN `mesh-core/1` starts with a one-byte kind.
+Ping (0) carries an eight-byte big-endian Unix timestamp in microseconds.
+The receiver echoes those eight bytes. RTT uses the caller's monotonic clock
+and excludes the handshake. The CLI reports iroh's selected path at reply
+time. Kinds 1, 2 and 3 are reserved for gossip, RPC and bulk.
+On Android, initialize the JNI DNS context before starting the endpoint and
+call `network_change()` after a network switch.
+
 ## Acceptance status
 
 - Local extracted topology/cache/normalizer:14 tests passed in a finite source run.
