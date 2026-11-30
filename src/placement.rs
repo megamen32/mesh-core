@@ -63,6 +63,10 @@ pub struct TaskWorkerRating {
     pub available: bool,
 }
 
+fn available_rate(jobs_per_second: f64, utilization_percent: f64) -> f64 {
+    jobs_per_second * (1.0 - utilization_percent / 100.0)
+}
+
 /// Cold free devices get a first useful job. Afterwards compare only measured
 /// rates for the requested class. Caller keeps one reservation per host.
 pub fn rank_task_workers(workers: &[TaskWorkerRating], now: u64, max_age: u64) -> Vec<usize> {
@@ -75,7 +79,7 @@ pub fn rank_task_workers(workers: &[TaskWorkerRating], now: u64, max_age: u64) -
             || !(0.0..100.0).contains(&w.utilization_percent)
             || w.performance.is_some_and(|p| !p.is_finite() || p <= 0.0)
         { return None; }
-        Some((index, w.performance.map(|p| p * (1.0 - w.utilization_percent / 100.0))))
+        Some((index, w.performance.map(|p| available_rate(p, w.utilization_percent))))
     }).collect();
     ranked.sort_by(|(ai, a), (bi, b)| {
         match (a, b) {
@@ -222,3 +226,7 @@ mod tests {
         );
     }
 }
+
+#[path = "place.rs"]
+mod general;
+pub use general::*;

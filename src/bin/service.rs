@@ -3,6 +3,7 @@
 //! This endpoint retains no profiles, tokens, session data or request IDs.
 use anyhow::{anyhow, Context, Result};
 use mesh_core::{request::{normalize_request, HostsInput}, topology::Topology, topology_cache::TopologySnapshot};
+use mesh_core::placement::{place, retry_plan, HopInfo, PlacementNode, TaskSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::Arc, time::Duration};
@@ -22,6 +23,16 @@ struct Normalize {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot { snapshot: TopologySnapshot, now_ms: u64 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaceRequest {
+    task: TaskSpec,
+    nodes: Vec<PlacementNode>,
+    hop_info: HopInfo,
+    #[serde(default)]
+    failed_nodes: Vec<String>,
+}
 
 struct OwnedSocket { path: PathBuf, dev: u64, inode: u64, uid: u32 }
 fn allowed_peer(owner: u32, peer: u32) -> bool { peer == owner || peer == 0 }
@@ -46,6 +57,12 @@ fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
                 return Err(anyhow!("invalid host identity"));
             }
             serde_json::to_value(normalize_request(&input.local_host_id, input.known_hosts, input.hosts, input.request_id, input.origin_host, input.hop_count)?).map_err(Into::into)
+        }
+        "/v1/place" => {
+            let input: PlaceRequest = serde_json::from_slice(body)?;
+            let ranked = place(&input.task, &input.nodes, &input.hop_info)?;
+            let next = retry_plan(&input.task, &ranked, &input.failed_nodes);
+            Ok(json!({"ranked": ranked, "next": next}))
         }
         "/v1/topology" => {
             let input: Snapshot = serde_json::from_slice(body)?;
