@@ -48,6 +48,7 @@ pub struct Config {
     pub roster_file: Option<PathBuf>,
     pub roster_cache: Option<PathBuf>,
     pub domain_pubkey: Option<String>,
+    pub leader: crate::leader::Settings,
 }
 
 impl Default for Config {
@@ -62,6 +63,7 @@ impl Default for Config {
             roster_file: None,
             roster_cache: None,
             domain_pubkey: None,
+            leader: Default::default(),
         }
     }
 }
@@ -75,10 +77,10 @@ fn mesh_path(name: &str) -> Result<PathBuf> {
 }
 
 impl Config {
-    fn apply_roster(&mut self) -> Result<()> {
+    fn apply_roster(&mut self) -> Result<Option<Vec<(EndpointId, u32)>>> {
         if self.domain_pubkey.is_none() && self.roster_file.is_none() && self.roster_cache.is_none()
         {
-            return Ok(());
+            return Ok(None);
         }
         let key = crate::roster::public_key(
             self.domain_pubkey
@@ -95,12 +97,21 @@ impl Config {
             .into_iter()
             .filter_map(|relay| parse_hint(&relay.url, "relay URL"))
             .collect();
+        let mut candidates = Vec::new();
         self.peers = roster
             .nodes
             .into_iter()
             .filter_map(|node| {
+                let node_id = parse_hint(&node.node_id, "peer ID")?;
+                if node
+                    .roles
+                    .iter()
+                    .any(|r| matches!(r, crate::roster::Role::Candidate))
+                {
+                    candidates.push((node_id, node.priority));
+                }
                 Some(Peer {
-                    node_id: parse_hint(&node.node_id, "peer ID")?,
+                    node_id,
                     addresses: node.addrs_hint,
                     relay_url: node
                         .relay_url
@@ -109,7 +120,7 @@ impl Config {
                 })
             })
             .collect();
-        Ok(())
+        Ok(Some(candidates))
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -173,13 +184,14 @@ fn load_key(path: &Path) -> Result<SecretKey> {
 pub struct MeshTransport {
     endpoint: Endpoint,
     config: Config,
+    candidates: Option<Vec<(EndpointId, u32)>>,
     accept: JoinHandle<()>,
     policy: Option<JoinHandle<()>>,
 }
 
 impl MeshTransport {
     pub async fn start(mut config: Config) -> Result<Self> {
-        config.apply_roster()?;
+        let candidates = config.apply_roster()?;
         let key = match &config.key_path {
             Some(path) => load_key(path)?,
             None => load_key(&mesh_path("node.key")?)?,
@@ -211,9 +223,75 @@ impl MeshTransport {
         Ok(Self {
             endpoint,
             config,
+            candidates,
             policy,
             accept,
         })
+    }
+
+    /// Publishes the initial view and each completed round. Drop the future to stop probing.
+    pub async fn run_leader(
+        &self,
+        mut publish: impl FnMut(&crate::leader::Snapshot),
+    ) -> Result<()> {
+        use crate::leader::Leader;
+        use std::collections::BTreeMap;
+        use tokio::time::{interval, MissedTickBehavior};
+
+        let candidates = self
+            .candidates
+            .as_ref()
+            .context("mesh-node requires a verified roster")?;
+        let settings = self.config.leader;
+        let mut state = Leader::new(
+            self.node_id().to_string(),
+            candidates
+                .iter()
+                .map(|(id, priority)| (id.to_string(), *priority)),
+            settings,
+            0,
+        );
+        let mut peers: BTreeMap<_, Option<Connection>> = candidates
+            .iter()
+            .filter(|(id, _)| *id != self.node_id())
+            .map(|(id, _)| (*id, None))
+            .collect();
+        let period = Duration::from_millis(settings.interval_ms.get());
+        let start = Instant::now();
+        let mut ticks = interval(period);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        publish(state.snapshot());
+        loop {
+            ticks.tick().await;
+            let probes = peers.iter_mut().map(|(&id, connection)| async move {
+                let success = matches!(
+                    timeout(period, self.probe(id, connection)).await,
+                    Ok(Ok(()))
+                );
+                if !success {
+                    *connection = None;
+                }
+                (id.to_string(), success)
+            });
+            let results = futures::future::join_all(probes).await;
+            state.observe(
+                start.elapsed().as_millis() as u64,
+                results.iter().map(|(id, ok)| (id.as_str(), *ok)),
+            );
+            publish(state.snapshot());
+        }
+    }
+
+    async fn probe(&self, id: EndpointId, cached: &mut Option<Connection>) -> Result<()> {
+        if let Some(conn) = cached {
+            if echo(conn).await.is_ok() {
+                return Ok(());
+            }
+        }
+        let conn = self.connect(id, &[]).await?;
+        echo(&conn).await?;
+        *cached = Some(conn);
+        Ok(())
     }
 
     pub fn node_id(&self) -> EndpointId {

@@ -109,3 +109,31 @@ Readers reverify the cached signature. When the inbox is unavailable or
 tampered, startup uses the last verified cache. A node with only
 `domain_pubkey` configured can start directly from this cache. With no
 verifiable copy, startup reports the error. Distribution in T4 is manual.
+
+## Observe the local role owner
+
+Build with `cargo build --features transport-iroh --bin mesh-node` and run
+`mesh-node --config FILE` with the node's verified-roster configuration.
+The optional node config field `leader` has these defaults:
+
+```json
+{"leader":{"interval_ms":2000,"missed_pings":3,"return_delay_ms":10000}}
+```
+
+Each node ranks candidates by ascending priority, then ascending NodeId.
+An unprobed candidate is provisionally alive. The local candidate always
+stays alive. Remote candidates receive parallel timestamp pings every
+interval, with one interval to complete the round. Three consecutive misses
+mark a candidate dead; one success restores it. A recovered higher-ranked
+candidate can replace a living incumbent after the return delay. Losing
+the incumbent allows immediate succession to the best available candidate.
+A partition can therefore have independent owners.
+
+The CLI prints the initial view and each change. Epoch is process-local:
+it starts at zero with no owner and increments on transitions, including
+the initial assignment. `since_ms` is the transition time on the local
+driver's monotonic clock, measured from its start. `recovered_at_ms`
+records when the selected candidate was last observed returning from dead.
+The Rust driver's callback receives the full liveness table each round,
+including consecutive misses. The separate stateless Unix service continues
+to serve topology and normalization.
