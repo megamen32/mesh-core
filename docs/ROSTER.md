@@ -1,0 +1,111 @@
+# Signed domain roster
+
+The owner signs membership and routes on the Mac. Each node pins the owner's
+Ed25519 **public** key in its local configuration. The domain signing key is
+separate from the iroh identity in each node's `node.key`.
+
+## Payload and signature
+
+```json
+{
+  "domain_id": "fleet",
+  "version": 1,
+  "issued_at_hlc": {"physical_ms": 1795996800000, "logical": 0},
+  "nodes": [{
+    "node_id": "<iroh public key in hex>",
+    "name": "workstation",
+    "priority": 10,
+    "roles": ["candidate"],
+    "relay_url": "https://vusa.bezrabotnyi.com:7443",
+    "addrs_hint": ["192.0.2.10:4444"],
+    "limits": {"workers": 2}
+  }],
+  "relays": [{
+    "url": "https://vusa.bezrabotnyi.com:7443",
+    "node_id": "<relay node public key in hex>"
+  }]
+}
+```
+
+Replace the example public keys with the fleet's NodeIds. A relay record
+associates its URL with the operator-assigned node identity. TLS authenticates
+the relay hostname. Priorities are unsigned 32-bit integers, lowest first.
+Roles are `candidate`, `relay`, and `leaf`. Per-node relay URLs, address hints
+and limits are optional. Limits carry application JSON. An optional top-level
+`parent` object carries `domain_id` and `signature`. T4 preserves this metadata;
+verification uses the domain key configured on the receiving node.
+
+The signed file is an envelope with two fields: `roster` (the payload object)
+and `signature` (64 Ed25519 signature bytes encoded as lowercase hex).
+Sign the following canonical bytes of **roster alone**:
+
+1. Parse the UTF-8 JSON into a JSON value. Use unique object member names.
+2. Recursively sort object keys by their UTF-8 bytes. Preserve array order.
+   Preserve all fields, including unknown fields, explicit nulls and the
+   distinction between omitted and present optional fields.
+3. Encode as compact UTF-8 JSON using Rust `serde_json::to_vec(Value)` with
+   round-trip float parsing. Emit no whitespace or trailing newline.
+   Strings use JSON escaping and preserve Unicode without normalization.
+   Integers in the signed/unsigned 64-bit ranges retain exact integer
+   precision. Fractional and exponent-form numbers use serde_json's binary64
+   rendering. For example, `{"z":2, "a":[1,0]}` yields `{"a":[1,0],"z":2}`.
+
+The CLI implements this encoding on both sides. Reformatting the envelope
+or reordering object keys preserves the signature. Changing a payload value
+invalidates it.
+
+## Sign on the owner's Mac
+
+Build the CLI from the checkout and generate the domain key in a private
+directory. Keygen writes a raw 32-byte seed with mode 0600, the public hex
+in the adjacent `.pub` file, and prints only that public hex. Repeating the
+command at the same path reuses the existing key.
+
+```sh
+cargo build --locked --no-default-features --bin mesh-roster
+mkdir -p -m 700 ~/.mesh-owner
+target/debug/mesh-roster keygen --key ~/.mesh-owner/domain.key
+target/debug/mesh-roster sign roster-draft.json --key ~/.mesh-owner/domain.key > signed.json
+target/debug/mesh-roster verify signed.json --pubkey "$(cat ~/.mesh-owner/domain.key.pub)"
+```
+
+Provision the public hex once through the operator's trusted config channel.
+Manually copy just the signed file to each node, for example:
+
+```sh
+ssh NODE 'mkdir -p ~/.mesh'
+scp signed.json NODE:.mesh/incoming.next
+ssh NODE 'mv ~/.mesh/incoming.next ~/.mesh/incoming.json'
+```
+
+## Node configuration and offline startup
+
+In `~/.mesh/config.json` use absolute paths for the receiving account:
+
+```json
+{
+  "domain_pubkey": "<owner's public hex>",
+  "roster_file": "/home/operator/.mesh/incoming.json",
+  "use_n0_public_relays": true
+}
+```
+
+At endpoint startup the effective relays and peer hints come from the
+verified roster. Existing manual `relays` and `peers` configurations still
+work when roster mode is omitted. Peer hints help locate a NodeId; the list
+does not restrict which NodeIds may connect.
+
+A valid signature is required for acceptance. Compare revisions as the
+numeric tuple `(version, physical_ms, logical)` using u64, u64 and u32
+respectively. Accept only a strictly greater tuple, or the first verified
+roster on a new node. Duplicate and stale inputs keep the current revision.
+
+The inbox is the copy destination. Keep it separate from the node-managed
+cache at `~/.mesh/roster.json`. The optional `roster_cache` path overrides
+that default for isolated instances. Writers lock a stable sibling
+`.lock` file, compare against the latest signed cache, sync a 0600 temp
+file and rename it atomically. On Unix the parent directory is synced too.
+Readers reverify the cached signature. When the inbox is unavailable or
+tampered, startup uses the last verified cache. A node with only
+`domain_pubkey` configured can start directly from this cache. With no
+verifiable copy, startup reports the error. Distribution in T4 is manual.

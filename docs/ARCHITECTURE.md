@@ -93,3 +93,5 @@ Test doubles establish local logic only. Release requires the actual installed
 source and harmless real GrepMesh, GPTAdmin and Agent Herder calls, including
 unavailable peer, profile/locality fences and bounded teardown. Existing accepted
 or unknown actions must not be replayed to obtain this evidence.
+
+For owner-signed relay lists and peer hints, see [signed domain rosters](ROSTER.md).
