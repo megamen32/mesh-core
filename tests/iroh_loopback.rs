@@ -70,3 +70,85 @@ async fn configured_roster_supplies_peer_address_even_when_source_is_offline() -
     server.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn leader_probes_three_local_candidates_and_promotes_self() -> anyhow::Result<()> {
+    use mesh_core::{
+        leader::{Liveness, Settings},
+        roster::SignedRoster,
+    };
+    use tokio::time::{timeout, Duration};
+    let dir = tempdir()?;
+    let local = |name| Config {
+        key_path: Some(dir.path().join(name)),
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        use_n0_public_relays: false,
+        ..Config::default()
+    };
+    let a = MeshTransport::start(local("a")).await?;
+    let c = MeshTransport::start(local("c")).await?;
+    let b_key = iroh::SecretKey::generate();
+    std::fs::write(dir.path().join("b"), b_key.to_bytes())?;
+    let ids = [
+        a.node_id().to_string(),
+        b_key.public().to_string(),
+        c.node_id().to_string(),
+    ];
+    let hints = [a.bound_sockets(), vec![], c.bound_sockets()];
+    let nodes = (0..3).map(|i| serde_json::json!({
+        "name":ids[i], "node_id":ids[i], "priority":i, "roles":["candidate"], "addrs_hint":hints[i]
+    })).collect::<Vec<_>>();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let roster = SignedRoster::sign(
+        serde_json::json!({
+            "domain_id":"test", "version":1,"issued_at_hlc":{"physical_ms":0,"logical":0},
+            "nodes":nodes,"relays":[]
+        }),
+        &key,
+    )?;
+    let inbox = dir.path().join("incoming.json");
+    std::fs::write(&inbox, serde_json::to_vec(&roster)?)?;
+    let b = MeshTransport::start(Config {
+        roster_file: Some(inbox),
+        roster_cache: Some(dir.path().join("cache")),
+        domain_pubkey: Some(data_encoding::HEXLOWER.encode(key.verifying_key().as_bytes())),
+        leader: Settings {
+            interval_ms: 300.try_into()?,
+            ..Settings::default()
+        },
+        ..local("b")
+    })
+    .await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let driver = b.run_leader(|s| {
+        let confirmed = s
+            .alive_table
+            .values()
+            .all(|p| p.status == Liveness::Alive && p.misses == 0);
+        tx.send((confirmed, s.owner_node_id.clone(), s.epoch))
+            .unwrap();
+    });
+    let scenario = async {
+        while let Some((confirmed, owner, _)) = rx.recv().await {
+            if confirmed {
+                assert_eq!(owner.as_ref(), Some(&ids[0]));
+                break;
+            }
+        }
+        a.close().await;
+        while let Some((_, owner, epoch)) = rx.recv().await {
+            if epoch > 1 {
+                assert_eq!(epoch, 2);
+                assert_eq!(owner.as_ref(), Some(&ids[1]));
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        result = driver => panic!("driver exited: {result:?}"),
+        result = timeout(Duration::from_secs(10),scenario) => result?,
+    }
+    b.close().await;
+    c.close().await;
+    Ok(())
+}
