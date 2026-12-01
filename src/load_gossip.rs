@@ -17,6 +17,7 @@ use tokio::time::timeout;
 
 pub struct LoadGossip {
     pub table: LoadTable,
+    pub local: LoadTable,
     peers: BTreeSet<EndpointId>,
     collector: Arc<Mutex<Collector>>,
     period: Duration,
@@ -29,6 +30,7 @@ impl LoadGossip {
     ) -> Self {
         Self {
             table: LoadTable::new(period),
+            local: LoadTable::new(period),
             peers: peers.filter(|p| *p != id).collect(),
             collector: Arc::new(Mutex::new(Collector::new(id.to_string(), period))),
             period,
@@ -68,6 +70,7 @@ impl LoadGossip {
             let collector = self.collector.clone();
             let load =
                 tokio::task::spawn_blocking(move || collector.lock().unwrap().collect()).await?;
+            self.local.observe(load.clone());
             let mut frame = vec![GOSSIP];
             serde_json::to_writer(&mut frame, &load)?;
             let frame = &frame;

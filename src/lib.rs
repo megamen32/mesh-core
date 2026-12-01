@@ -24,3 +24,6 @@ pub mod load_gossip;
 
 #[cfg(feature = "transport-iroh")]
 pub mod relay_usage;
+
+#[cfg(feature = "transport-iroh")]
+pub mod named_service;
