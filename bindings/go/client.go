@@ -47,11 +47,13 @@ func(c *Client) call(ctx context.Context, path string, input, result interface{}
  // Serialize before I/O; credentials and mutable caller state never enter the core.
  body,err:=json.Marshal(input); if err!=nil{return errors.New("invalid core input")}
  if len(body)>128*1024{return errors.New("bounded core request exceeded")}
- request,err:=http.NewRequestWithContext(ctx,http.MethodPost,"http://mesh-core"+path,bytes.NewReader(body));if err!=nil{return err}
+ method:=http.MethodPost; if input==nil { method=http.MethodGet; body=nil }
+ request,err:=http.NewRequestWithContext(ctx,method,"http://mesh-core"+path,bytes.NewReader(body));if err!=nil{return err}
  request.Header.Set("Content-Type","application/json")
- response,err:=c.http.Do(request);if err!=nil{return errors.New("core unavailable")};defer response.Body.Close()
+ response,err:=c.http.Do(request);if err!=nil{return errUnavailable};defer response.Body.Close()
  data,err:=io.ReadAll(io.LimitReader(response.Body,1024*1024+1));if err!=nil{return errors.New("core response incomplete")}
  if len(data)>1024*1024{return errors.New("bounded core response exceeded")}
+ if input==nil && (response.StatusCode==400 || response.StatusCode==404 || response.StatusCode==503) { return errUnavailable }
  if response.StatusCode!=http.StatusOK{return errors.New("core request rejected")}
  if json.Unmarshal(data,result)!=nil{return errors.New("invalid core response")};return nil
 }
