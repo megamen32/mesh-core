@@ -81,5 +81,16 @@ availability boundary.
 `scripts/task-live-check.sh` prepares isolated node A and B directories. The
 embedded check was measured on 2026-12-01 at `/tmp/mesh-task-live-<pid>/service.sock`
 and returned `result_base64=SEVMTE8=` with `served_by=node-a`. The two-node
-mesh check still requires the generated endpoint identities to be registered
-in the private peer configs before it can be measured.
+mesh check was measured with node A at `127.0.0.1:40727`, node B at
+`127.0.0.1:40728`, and run directory `/tmp/mesh-core-task-live-380727`:
+
+```text
+mesh={"result_base64":"SEVMTE8=","served_by":"4a1cd5d78955daff5f6ad5f56a716eae038e9fdca81aa863b95bc294423cafae","status":"completed"}
+mesh_after_kill={"error":"mesh task timeout","status":"failed"}
+auto_after_kill={"result_base64":"SEVMTE8=","served_by":"local","status":"completed"}
+embedded_iroh_off={"result_base64":"SEVMTE8=","served_by":"local","status":"completed"}
+```
+
+Node A initially had no local executor. After B was killed, A was restarted
+with `echo:test` configured locally for the auto fallback. The script prints
+the generated node IDs, direct addresses, and socket paths.

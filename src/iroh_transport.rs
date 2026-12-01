@@ -439,6 +439,10 @@ impl MeshTransport {
         self.endpoint.bound_sockets()
     }
 
+    pub fn peer_ids(&self) -> Vec<EndpointId> {
+        self.config.peers.iter().map(|peer| peer.node_id).collect()
+    }
+
     /// Current signed-roster home relay preference. The data path is reported by ping.
     pub fn preferred_relay(&self) -> Option<RelayUrl> {
         self.active_relay
