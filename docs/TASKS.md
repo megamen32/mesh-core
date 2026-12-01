@@ -20,8 +20,8 @@ remain outside the application protocol.
 
 The request carries the input as base64 bytes. A successful response carries
 result bytes, encoded as base64, and `served_by` identifies the node that ran
-the task. The only task input limit is 32 MiB. Deadlines are finite and
-`max_attempts` bounds retries.
+the task. The default task input limit is 512 MiB and is configured with
+`task_max_input_bytes`. Deadlines are finite and `max_attempts` bounds retries.
 
 Capability classes are advertised with load gossip in the existing
 `PlacementNode.classes_supported` field. A node advertises a class when its
@@ -47,8 +47,9 @@ Each dispatch has a separate time budget through the first response, capped at
 one quarter of the remaining deadline. New workers acknowledge receipt before
 running the executor. Older workers send their first response with the result.
 
-Set `task_first_response_ms` (default 1500) and `task_cooldown_ms` (default
-30000) in the service's executor config alongside `executors`. A connection
+Set `task_first_response_ms` (default 1500), `task_cooldown_ms` (default
+30000), and `task_max_input_bytes` (default 512 MiB) in the service's executor
+config alongside `executors`. A connection
 failure or first-response timeout makes the planner skip that peer until the
 cooldown expires or a successful attempt clears it. These observations live
 in the service process and apply across task requests.
@@ -83,9 +84,10 @@ response body is returned unchanged. Example registry entries are:
 
 ```json
 {
+  "task_max_input_bytes": 536870912,
   "executors": {
-    "stt:whisper-1": ["mesh-http-executor", "--kind", "stt", "--url", "http://127.0.0.1:8000/audio/transcriptions", "--model", "whisper-1", "--timeout-s", "120"],
-    "embed:qwen3-embedding-0.6b": ["mesh-http-executor", "--kind", "embed", "--url", "http://127.0.0.1:11434/v1/embeddings", "--model", "qwen3-embedding-0.6b", "--timeout-s", "180"]
+    "stt:whisper-1": {"command": ["mesh-http-executor", "--kind", "stt", "--url", "http://127.0.0.1:8000/audio/transcriptions", "--model", "whisper-1", "--timeout-s", "120"], "deadline_s": 600},
+    "embed:qwen3-embedding-0.6b": {"command": ["mesh-http-executor", "--kind", "embed", "--url", "http://127.0.0.1:11434/v1/embeddings", "--model", "qwen3-embedding-0.6b", "--timeout-s", "180"], "deadline_s": 600}
   },
   "task_first_response_ms": 1500
 }
@@ -96,9 +98,14 @@ so the 1.5 second first-response budget only covers acceptance. The task
 deadline covers the subsequent executor run and can be set to 120 seconds for
 STT or 180 seconds for embedding batches.
 
-The service accepts JSON request bodies up to 48 MiB. This leaves room for
-base64 and JSON overhead around the documented 32 MiB task input limit while
-keeping the HTTP parser cap finite.
+The service derives its finite JSON request-body cap from
+`task_max_input_bytes`, allowing base64 and JSON overhead. The worker stream
+uses the same configured input limit and its derived wire-size cap. Executor
+deadlines default to 600 seconds for `stt:` and `embed:` classes and 300
+seconds for other classes. An executor object may override `deadline_s`.
+The current worker implementation buffers one bounded wire frame and decodes
+the task input before invoking the command. The bound is finite and shared by
+the HTTP and iroh paths.
 
 The parameterized two-node HTTP executor check prints node A's private socket
 path and the returned vector dimensions. Build the binaries first, then run

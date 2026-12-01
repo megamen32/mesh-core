@@ -8,13 +8,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::Semaphore, time::{timeout, timeout_at}};
-use mesh_core::iroh_transport::{run_executor, MeshTransport, TaskDispatchError};
+use mesh_core::iroh_transport::{run_executor, task_wire_limit, ExecutorSpec, MeshTransport, TaskDispatchError};
 
-const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
-const MAX_HTTP_BODY: usize = 48 * 1024 * 1024;
+const DEFAULT_TASK_MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
 
-fn accepts_http_body(length: usize) -> bool {
-    length <= MAX_HTTP_BODY
+fn accepts_http_body(length: usize, max_input_bytes: usize) -> bool {
+    length <= task_wire_limit(max_input_bytes)
+}
+
+fn validate_task_input(input: &[u8], max_input_bytes: usize) -> Result<()> {
+    if input.len() > max_input_bytes {
+        return Err(anyhow!("task input exceeds task_max_input_bytes={max_input_bytes}"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -23,7 +29,9 @@ struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode }
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
 #[derive(Deserialize)]
 struct ExecutorConfig {
-    executors: std::collections::BTreeMap<String, Vec<String>>,
+    executors: std::collections::BTreeMap<String, ExecutorSpec>,
+    #[serde(default = "default_task_max_input_bytes")]
+    task_max_input_bytes: usize,
     #[serde(default = "default_first_response_ms")]
     task_first_response_ms: u32,
     #[serde(default = "default_cooldown_ms")]
@@ -32,11 +40,13 @@ struct ExecutorConfig {
 
 fn default_first_response_ms() -> u32 { 1500 }
 fn default_cooldown_ms() -> u32 { 30_000 }
+fn default_task_max_input_bytes() -> usize { DEFAULT_TASK_MAX_INPUT_BYTES }
 
 impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
             executors: Default::default(),
+            task_max_input_bytes: default_task_max_input_bytes(),
             task_first_response_ms: default_first_response_ms(),
             task_cooldown_ms: default_cooldown_ms(),
         }
@@ -144,7 +154,12 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
         }
     }
     let length = length.ok_or_else(|| anyhow!("content length required"))?;
-    if !accepts_http_body(length) || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
+    let max_http_body = task_wire_limit(config.task_max_input_bytes);
+    if !accepts_http_body(length, config.task_max_input_bytes)
+        || content_type != Some("application/json")
+    {
+        return Err(anyhow!("invalid bounded JSON request: body exceeds task_max_input_bytes={} overhead cap={max_http_body}", config.task_max_input_bytes));
+    }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
     // Never include input, credentials, URLs or parser messages in a public error.
     let task_value = if path == "/v1/task/run" {
@@ -168,12 +183,26 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
 
 #[cfg(test)]
 mod body_limit_tests {
-    use super::{accepts_http_body, MAX_HTTP_BODY};
+    use super::{accepts_http_body, default_task_max_input_bytes, validate_task_input, ExecutorConfig};
 
     #[test]
     fn accepts_json_envelope_over_one_megabyte_but_keeps_finite_cap() {
-        assert!(accepts_http_body(1024 * 1024 + 1));
-        assert!(!accepts_http_body(MAX_HTTP_BODY + 1));
+        assert!(accepts_http_body(1024 * 1024 + 1, default_task_max_input_bytes()));
+        assert!(!accepts_http_body(512 * 1024 * 1024 + 1, 1024));
+    }
+
+    #[test]
+    fn task_input_limit_override_is_loaded_from_config() {
+        let config: ExecutorConfig = serde_json::from_str(
+            r#"{"executors":{},"task_max_input_bytes":12345}"#,
+        ).unwrap();
+        assert_eq!(config.task_max_input_bytes, 12345);
+    }
+
+    #[test]
+    fn over_limit_error_names_value_and_config_key() {
+        let error = validate_task_input(&[0; 11], 10).unwrap_err().to_string();
+        assert!(error.contains("task_max_input_bytes=10"));
     }
 }
 
@@ -190,7 +219,9 @@ async fn run_task(
         return None;
     }
     let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
-    if input.len() > MAX_TASK_INPUT { return Some(Err(anyhow!("task input too large"))); }
+    if let Err(error) = validate_task_input(&input, config.task_max_input_bytes) {
+        return Some(Err(error));
+    }
     let deadline = tokio::time::Instant::now()
         + Duration::from_secs(task.deadline_s);
     let cooldown = Duration::from_millis(config.task_cooldown_ms.into());
@@ -224,8 +255,11 @@ async fn run_task(
             );
             match step {
                 Step::RunLocal => {
-                    let argv = config.executors.get(&task.class).context("no local executor")?;
-                    let result = run_executor(argv, &input).await.map_err(|_| anyhow!("executor failed"))?;
+                    let executor = config.executors.get(&task.class).context("no local executor")?;
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(executor.deadline_s(&task.class)),
+                        run_executor(executor.command(), &input),
+                    ).await.context("executor deadline exceeded")?.map_err(|_| anyhow!("executor failed"))?;
                     return task_response(&result, local_id);
                 }
                 Step::Fail { reason } => return Err(anyhow!(last_error.unwrap_or(reason))),
