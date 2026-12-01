@@ -236,6 +236,31 @@ pub struct MeshTransport {
     policy: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ProbeBudget {
+    last_rtt_ms: Option<f64>,
+    jitter_ms: f64,
+}
+
+impl ProbeBudget {
+    fn timeout(self, interval: Duration) -> Duration {
+        let measured_ms = self.last_rtt_ms.unwrap_or(0.0) + self.jitter_ms * 4.0;
+        let adaptive_ms = (measured_ms * 2.0).ceil() as u64;
+        let floor_ms = interval.as_millis().max(5_000) as u64;
+        Duration::from_millis(adaptive_ms.max(floor_ms).min(12_000))
+    }
+
+    fn record(&mut self, rtt_ms: f64) {
+        if let Some(previous) = self.last_rtt_ms {
+            let delta = (rtt_ms - previous).abs();
+            self.jitter_ms = self.jitter_ms * 0.75 + delta * 0.25;
+            self.last_rtt_ms = Some(previous * 0.75 + rtt_ms * 0.25);
+        } else {
+            self.last_rtt_ms = Some(rtt_ms);
+        }
+    }
+}
+
 impl MeshTransport {
     pub async fn start(mut config: Config) -> Result<Self> {
         let candidates = config.apply_roster()?;
@@ -366,6 +391,11 @@ impl MeshTransport {
             .chain(candidates.children.keys().copied())
             .map(|id| (id, None))
             .collect();
+        let mut budgets: BTreeMap<_, ProbeBudget> = peers
+            .keys()
+            .copied()
+            .map(|id| (id, ProbeBudget { last_rtt_ms: None, jitter_ms: 0.0 }))
+            .collect();
         let period = Duration::from_millis(settings.interval_ms.get());
         let start = Instant::now();
         let mut ticks = interval(period);
@@ -379,11 +409,17 @@ impl MeshTransport {
                 .as_ref()
                 .and_then(|p| fs::read_to_string(p).ok())
                 .and_then(|s| s.trim().parse::<EndpointId>().ok());
-            let probes = peers.iter_mut().map(|(&id, connection)| async move {
+            let probes = peers.iter_mut().map(|(&id, connection)| {
+                let budget = budgets.get(&id).copied().unwrap_or(ProbeBudget {
+                    last_rtt_ms: None,
+                    jitter_ms: 0.0,
+                });
+                let timeout_budget = budget.timeout(period);
+                async move {
                 let reply = if Some(id) == drop_id {
                     None
                 } else {
-                    timeout(period, self.probe(id, connection))
+                    timeout(timeout_budget, self.probe(id, connection))
                         .await
                         .ok()
                         .and_then(Result::ok)
@@ -392,8 +428,13 @@ impl MeshTransport {
                     *connection = None;
                 }
                 (id, reply)
-            });
+            }});
             let results = futures::future::join_all(probes).await;
+            for (id, reply) in &results {
+                if let Some(reply) = reply {
+                    budgets.entry(*id).or_default().record(reply.rtt_ms);
+                }
+            }
             let local = Status {
                 owned_domain: None,
                 version: 1,
@@ -880,6 +921,18 @@ async fn echo(conn: &Connection) -> Result<Reply> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn probe_budget_has_relay_floor_and_tracks_jitter() {
+        let interval = Duration::from_secs(2);
+        let mut budget = ProbeBudget::default();
+        assert_eq!(budget.timeout(interval), Duration::from_millis(5000));
+        budget.record(2200.);
+        assert_eq!(budget.timeout(interval), Duration::from_millis(5000));
+        budget.record(2800.);
+        assert!(budget.timeout(interval) > Duration::from_millis(5000));
+    }
+
     #[test]
     fn node_key_is_private_and_stable() {
         let dir = tempfile::tempdir().unwrap();
