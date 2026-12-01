@@ -23,7 +23,7 @@ http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"], optional = true }
 tokio = { version = "1", features = ["time", "net", "io-util", "rt", "sync", "signal", "macros"], optional = true }
 futures = { version = "0.3", optional = true }
 
@@ -43,6 +43,11 @@ codegen-units = 16
 name = "mesh-core-service"
 path = "src/bin/service.rs"
 required-features = ["service"]
+
+[[bin]]
+name = "mesh-http-executor"
+path = "src/bin/mesh-http-executor.rs"
+required-features = ["transport-iroh"]
 
 [[bin]]
 name = "mesh-ping"

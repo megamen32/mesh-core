@@ -176,7 +176,7 @@ async fn run_task(
     let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
     if input.len() > MAX_TASK_INPUT { return Some(Err(anyhow!("task input too large"))); }
     let deadline = tokio::time::Instant::now()
-        + Duration::from_secs(task.deadline_s.min(30));
+        + Duration::from_secs(task.deadline_s);
     let cooldown = Duration::from_millis(config.task_cooldown_ms.into());
     let first_response_cap = Duration::from_millis(config.task_first_response_ms.into());
     let mut nodes = Vec::new();

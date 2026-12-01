@@ -67,6 +67,35 @@ The response is either `{"status":"completed","result_base64":"...","served_by":
 or a bounded error outcome. The endpoint is on the existing private Unix
 socket and has the existing request size and peer checks.
 
+## HTTP model executors
+
+The repository ships `mesh-http-executor`, which keeps model code out of
+applications and can be registered as a normal command executor. Its stdin
+and stdout are the task input and result bytes. `stt:whisper-1` accepts JSON
+with `language`, `vad_filter`, `filename`, and `audio_base64`, then posts a
+multipart request with `model=whisper-1` and `response_format=verbose_json` to
+an OpenAI-compatible transcription endpoint. The response body is returned
+unchanged.
+
+`embed:<model-id>` accepts `{"input":["text1","text2"]}` and posts the same
+array with the class model id to an OpenAI-compatible embeddings endpoint. The
+response body is returned unchanged. Example registry entries are:
+
+```json
+{
+  "executors": {
+    "stt:whisper-1": ["mesh-http-executor", "--kind", "stt", "--url", "http://127.0.0.1:8000/audio/transcriptions", "--model", "whisper-1", "--timeout-s", "120"],
+    "embed:qwen3-embedding-0.6b": ["mesh-http-executor", "--kind", "embed", "--url", "http://127.0.0.1:11434/v1/embeddings", "--model", "qwen3-embedding-0.6b", "--timeout-s", "180"]
+  },
+  "task_first_response_ms": 1500
+}
+```
+
+Workers acknowledge receipt on the task stream before running the command,
+so the 1.5 second first-response budget only covers acceptance. The task
+deadline covers the subsequent executor run and can be set to 120 seconds for
+STT or 180 seconds for embedding batches.
+
 ## Consumers
 
 Userio submits attachment OCR as class `ocr:image`. Its local fallback can be
