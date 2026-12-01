@@ -2,12 +2,21 @@
 //! The authenticated product edge supplies already-authorized topology per call.
 //! This endpoint retains no profiles, tokens, session data or request IDs.
 use anyhow::{anyhow, Context, Result};
-use mesh_core::{request::{normalize_request, HostsInput}, topology::Topology, topology_cache::TopologySnapshot};
+use mesh_core::{request::{normalize_request, HostsInput}, task::{Mode, TaskSpec as RunTaskSpec}, topology::Topology, topology_cache::TopologySnapshot};
 use mesh_core::placement::{place, retry_plan, HopInfo, PlacementNode, TaskSpec};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::Semaphore, time::timeout};
+
+const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode }
+#[derive(Serialize)]
+struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
+#[derive(Deserialize, Default)]
+struct ExecutorConfig { executors: std::collections::BTreeMap<String, Vec<String>> }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +55,7 @@ impl Drop for OwnedSocket {
     }
 }
 
-fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
+fn dispatch(path: &str, body: &[u8], config: &ExecutorConfig, local_id: &str) -> Result<Value> {
     match path {
         "/v1/normalize" => {
             let input: Normalize = serde_json::from_slice(body)?;
@@ -64,6 +73,19 @@ fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
             let next = retry_plan(&input.task, &ranked, &input.failed_nodes);
             Ok(json!({"ranked": ranked, "next": next}))
         }
+        "/v1/task/run" => {
+            let input: TaskRunRequest = serde_json::from_slice(body)?;
+            if input.task.task_id.is_empty() || input.task.class.is_empty() || input.task.deadline_s == 0 { return Err(anyhow!("invalid task")); }
+            let bytes = data_encoding::BASE64.decode(input.input_base64.as_bytes()).map_err(|_| anyhow!("invalid base64"))?;
+            if bytes.len() > MAX_TASK_INPUT { return Err(anyhow!("task input too large")); }
+            if !matches!(input.mode, Mode::Embedded | Mode::Auto) { return Err(anyhow!("mesh unavailable")); }
+            let argv = config.executors.get(&input.task.class).ok_or_else(|| anyhow!("no local executor"))?;
+            let command = argv.first().ok_or_else(|| anyhow!("empty executor"))?;
+            let output = std::process::Command::new(command).args(&argv[1..]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).output();
+            let output = output.map_err(|_| anyhow!("executor unavailable"))?;
+            if !output.status.success() { return Err(anyhow!("executor failed")); }
+            Ok(serde_json::to_value(TaskRunResponse { status: "completed", result_base64: data_encoding::BASE64.encode(&output.stdout), served_by: local_id.to_owned() })?)
+        }
         "/v1/topology" => {
             let input: Snapshot = serde_json::from_slice(body)?;
             if input.snapshot.peers.len() > 100 { return Err(anyhow!("too many peers")); }
@@ -74,7 +96,7 @@ fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
     }
 }
 
-async fn handle(mut stream: UnixStream, uid: u32) -> Result<()> {
+async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
     let peer_uid = stream.peer_cred()?.uid();
@@ -113,7 +135,7 @@ async fn handle(mut stream: UnixStream, uid: u32) -> Result<()> {
     if length > 128 * 1024 || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
     // Never include input, credentials, URLs or parser messages in a public error.
-    let (status, value) = match dispatch(path, &body) {
+    let (status, value) = match dispatch(path, &body, &config, &local_id) {
         Ok(value) => ("200 OK", value),
         Err(_) => ("400 Bad Request", json!({"error":"core_request_rejected"})),
     };
@@ -129,7 +151,10 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("--socket") { return Err(anyhow!("usage: mesh-core-service --socket PRIVATE_PATH")); }
     let socket = PathBuf::from(args.next().ok_or_else(|| anyhow!("socket path required"))?);
-    if args.next().is_some() || !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
+    let config_path = match args.next() { Some(flag) if flag == "--config" => Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("config path required"))?)), Some(_) => return Err(anyhow!("unknown argument")), None => None };
+    if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
+    let config = Arc::new(match config_path { Some(path) => serde_json::from_slice::<ExecutorConfig>(&std::fs::read(path)?)?, None => ExecutorConfig::default() });
+    let local_id = Arc::new(std::env::var("MESH_NODE_ID").unwrap_or_else(|_| "local".into()));
     let parent = socket.parent().ok_or_else(|| anyhow!("private parent required"))?;
     let metadata = std::fs::symlink_metadata(parent)?;
     if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 || parent.canonicalize()? != parent {
@@ -152,9 +177,11 @@ fn main() -> Result<()> {
                 let permit = slots.clone().acquire_owned().await?;
                 let (stream, _) = listener.accept().await?;
                 let uid = owned.uid();
+                let config = config.clone();
+                let local_id = local_id.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(Duration::from_secs(3), handle(stream, uid)).await;
+                    let _ = timeout(Duration::from_secs(3), handle(stream, uid, config, local_id)).await;
                 });
             }
             #[allow(unreachable_code)]
@@ -179,14 +206,14 @@ mod tests {
     }
     #[test]
     fn stateless_call_keeps_ids_and_does_not_learn_other_call_topology() {
-        let result = dispatch("/v1/normalize", br#"{"local_host_id":"a","known_hosts":["b"],"hosts":"b","request_id":"keep","origin_host":"a","hop_count":0}"#).unwrap();
+        let result = dispatch("/v1/normalize", br#"{"local_host_id":"a","known_hosts":["b"],"hosts":"b","request_id":"keep","origin_host":"a","hop_count":0}"#, &ExecutorConfig::default(), "local").unwrap();
         assert_eq!(result["hosts"], json!(["b"])); assert_eq!(result["request_id"], "keep");
-        assert!(dispatch("/v1/normalize", br#"{"local_host_id":"c","known_hosts":[],"hosts":"b"}"#).is_err());
+        assert!(dispatch("/v1/normalize", br#"{"local_host_id":"c","known_hosts":[],"hosts":"b"}"#, &ExecutorConfig::default(), "local").is_err());
     }
     #[test]
     fn forwarded_wildcard_and_overflow_are_rejected() {
-        assert!(dispatch("/v1/normalize", br#"{"local_host_id":"a","known_hosts":["b"],"hosts":"*","hop_count":1}"#).is_err());
+        assert!(dispatch("/v1/normalize", br#"{"local_host_id":"a","known_hosts":["b"],"hosts":"*","hop_count":1}"#, &ExecutorConfig::default(), "local").is_err());
         let peers:Vec<_>=(0..101).map(|n| n.to_string()).collect();
-        assert!(dispatch("/v1/normalize", &serde_json::to_vec(&json!({"local_host_id":"a","known_hosts":peers})).unwrap()).is_err());
+        assert!(dispatch("/v1/normalize", &serde_json::to_vec(&json!({"local_host_id":"a","known_hosts":peers})).unwrap(), &ExecutorConfig::default(), "local").is_err());
     }
 }
