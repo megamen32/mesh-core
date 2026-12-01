@@ -20,8 +20,8 @@ remain outside the application protocol.
 
 The request carries the input as base64 bytes. A successful response carries
 result bytes, encoded as base64, and `served_by` identifies the node that ran
-the task. The only task input limit is 32 MiB. Deadlines are finite and
-`max_attempts` bounds retries.
+the task. The default task input limit is 512 MiB and is configured with
+`task_max_input_bytes`. Deadlines are finite and `max_attempts` bounds retries.
 
 Capability classes are advertised with load gossip in the existing
 `PlacementNode.classes_supported` field. A node advertises a class when its
@@ -47,8 +47,9 @@ Each dispatch has a separate time budget through the first response, capped at
 one quarter of the remaining deadline. New workers acknowledge receipt before
 running the executor. Older workers send their first response with the result.
 
-Set `task_first_response_ms` (default 1500) and `task_cooldown_ms` (default
-30000) in the service's executor config alongside `executors`. A connection
+Set `task_first_response_ms` (default 1500), `task_cooldown_ms` (default
+30000), and `task_max_input_bytes` (default 512 MiB) in the service's executor
+config alongside `executors`. A connection
 failure or first-response timeout makes the planner skip that peer until the
 cooldown expires or a successful attempt clears it. These observations live
 in the service process and apply across task requests.
@@ -66,6 +67,63 @@ The private service endpoint is `POST /v1/task/run`:
 The response is either `{"status":"completed","result_base64":"...","served_by":"node"}`
 or a bounded error outcome. The endpoint is on the existing private Unix
 socket and has the existing request size and peer checks.
+
+## HTTP model executors
+
+The repository ships `mesh-http-executor`, which keeps model code out of
+applications and can be registered as a normal command executor. Its stdin
+and stdout are the task input and result bytes. `stt:whisper-1` accepts JSON
+with `language`, `vad_filter`, `filename`, and `audio_base64`, then posts a
+multipart request with `model=whisper-1` and `response_format=verbose_json` to
+an OpenAI-compatible transcription endpoint. The response body is returned
+unchanged.
+
+`embed:<model-id>` accepts `{"input":["text1","text2"]}` and posts the same
+array with the class model id to an OpenAI-compatible embeddings endpoint. The
+response body is returned unchanged. Example registry entries are:
+
+```json
+{
+  "task_max_input_bytes": 536870912,
+  "executors": {
+    "stt:whisper-1": {"command": ["mesh-http-executor", "--kind", "stt", "--url", "http://127.0.0.1:8000/audio/transcriptions", "--model", "whisper-1", "--timeout-s", "120"], "deadline_s": 600},
+    "embed:qwen3-embedding-0.6b": {"command": ["mesh-http-executor", "--kind", "embed", "--url", "http://127.0.0.1:11434/v1/embeddings", "--model", "qwen3-embedding-0.6b", "--timeout-s", "180"], "deadline_s": 600}
+  },
+  "task_first_response_ms": 1500
+}
+```
+
+Workers acknowledge receipt on the task stream before running the command,
+so the 1.5 second first-response budget only covers acceptance. The task
+deadline covers the subsequent executor run and can be set to 120 seconds for
+STT or 180 seconds for embedding batches.
+
+The service derives its finite JSON request-body cap from
+`task_max_input_bytes`, allowing base64 and JSON overhead. The worker stream
+uses the same configured input limit and its derived wire-size cap. Executor
+deadlines default to 600 seconds for `stt:` and `embed:` classes and 300
+seconds for other classes. An executor object may override `deadline_s`.
+The current worker implementation buffers one bounded wire frame and decodes
+the task input before invoking the command. The bound is finite and shared by
+the HTTP and iroh paths.
+
+The parameterized two-node HTTP executor check prints node A's private socket
+path and the returned vector dimensions. Build the binaries first, then run
+the embeddings check with node A empty and node B using Ollama:
+
+```sh
+cargo build --locked --features service --bin mesh-core-service --bin mesh-ping --bin mesh-http-executor
+TASK_CLASS=embed:hf.co/lm-kit/qwen3-embedding-0.6b-gguf:Q5_K_M \
+HTTP_EXECUTOR_URL=http://192.168.2.5:11434/v1/embeddings \
+HTTP_EXECUTOR_MODEL=hf.co/lm-kit/qwen3-embedding-0.6b-gguf:Q5_K_M \
+scripts/task-live-check-http.sh
+```
+
+Use `TASK_BODY_BYTES=1048576` with the same command to exercise an envelope
+containing approximately one MiB of task input. Output includes
+`node_a_socket=...` for a client curl. The STT endpoint may require its
+deployment-specific bearer key. GrepMesh has verified the keyed real STT
+endpoint separately.
 
 ## Consumers
 

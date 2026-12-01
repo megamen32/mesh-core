@@ -29,6 +29,36 @@ pub const BULK: u8 = 3;
 pub const TASK: u8 = 4;
 const ATTEMPT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum ExecutorSpec {
+    Command(Vec<String>),
+    Config { command: Vec<String>, deadline_s: Option<u64> },
+}
+
+impl ExecutorSpec {
+    pub fn command(&self) -> &[String] {
+        match self { Self::Command(command) => command, Self::Config { command, .. } => command }
+    }
+
+    pub fn deadline_s(&self, class: &str) -> u64 {
+        match self {
+            Self::Command(_) => default_executor_deadline_s(class),
+            Self::Config { deadline_s, .. } => deadline_s.unwrap_or_else(|| default_executor_deadline_s(class)),
+        }
+    }
+}
+
+pub fn default_executor_deadline_s(class: &str) -> u64 {
+    if class.starts_with("stt:") || class.starts_with("embed:") { 600 } else { 300 }
+}
+
+pub fn task_wire_limit(max_input_bytes: usize) -> usize {
+    max_input_bytes.saturating_mul(4) / 3 + 4096
+}
+
+fn default_task_max_input_bytes() -> usize { 512 * 1024 * 1024 }
+
 #[cfg(target_os = "android")]
 pub use iroh::dns::install_android_jni_context;
 
@@ -56,7 +86,9 @@ pub struct Config {
     pub load_interval_secs: std::num::NonZeroU64,
     pub leader: crate::leader::Settings,
     #[serde(default)]
-    pub executors: std::collections::BTreeMap<String, Vec<String>>,
+    pub executors: std::collections::BTreeMap<String, ExecutorSpec>,
+    #[serde(default = "default_task_max_input_bytes")]
+    pub task_max_input_bytes: usize,
 }
 
 impl Default for Config {
@@ -75,6 +107,7 @@ impl Default for Config {
             load_interval_secs: 5.try_into().unwrap(),
             leader: Default::default(),
             executors: std::collections::BTreeMap::new(),
+            task_max_input_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -223,7 +256,7 @@ pub struct MeshTransport {
     status: watch::Sender<Status>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
-    executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    executors: std::sync::Arc<std::collections::BTreeMap<String, ExecutorSpec>>,
     active_relay: Option<watch::Receiver<RelayUrl>>,
     accept: JoinHandle<()>,
     policy: Option<JoinHandle<()>>,
@@ -309,6 +342,7 @@ impl MeshTransport {
             rx,
             started,
             executors.clone(),
+            config.task_max_input_bytes,
         ));
         Ok(Self {
             relay_usage,
@@ -706,7 +740,8 @@ async fn accept_loop(
     gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     status: watch::Receiver<Status>,
     started: Instant,
-    executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    executors: std::sync::Arc<std::collections::BTreeMap<String, ExecutorSpec>>,
+    max_input_bytes: usize,
 ) {
     while let Some(incoming) = ep.accept().await {
         let gossip = gossip.clone();
@@ -736,12 +771,16 @@ async fn accept_loop(
                         send.finish()?;
                     }
                     if frame[0] == TASK {
-                        let request = recv.read_to_end(32 * 1024 * 1024 + 4096).await?;
+                        let request = recv.read_to_end(task_wire_limit(max_input_bytes)).await?;
                         let request: TaskWire = serde_json::from_slice(&request)?;
                         // JSON whitespace acknowledges receipt without changing the reply format.
                         send.write_all(b" ").await?;
-                        let argv = executors.get(&request.class).context("unsupported task class")?;
-                        let result = run_executor(argv, &request.input).await?;
+                        let executor = executors.get(&request.class).context("unsupported task class")?;
+                        anyhow::ensure!(request.input.len() <= max_input_bytes, "task input exceeds task_max_input_bytes={max_input_bytes}");
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(executor.deadline_s(&request.class)),
+                            run_executor(executor.command(), &request.input),
+                        ).await.context("executor deadline exceeded")??;
                         let reply = TaskWireReply { task_id: request.task_id, result };
                         send.write_all(&serde_json::to_vec(&reply)?).await?;
                         send.finish()?;
@@ -810,7 +849,9 @@ impl MeshTransport {
             .await
             .map_err(|_| TaskDispatchError::FirstResponseTimeout)?
             .map_err(|_| TaskDispatchError::Unreachable)?;
-        let mut bytes = recv.read_to_end(32 * 1024 * 1024 + 4096).await
+        let mut bytes = recv
+            .read_to_end(task_wire_limit(self.config.task_max_input_bytes))
+            .await
             .map_err(|error| match error {
                 ReadToEndError::Read(ReadError::ConnectionLost(_)) => TaskDispatchError::Unreachable,
                 _ => TaskDispatchError::InvalidResponse,
@@ -862,5 +903,17 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn executor_deadlines_have_class_defaults_and_object_override() {
+        assert_eq!(default_executor_deadline_s("stt:whisper-1"), 600);
+        assert_eq!(default_executor_deadline_s("embed:model"), 600);
+        assert_eq!(default_executor_deadline_s("ocr:image"), 300);
+        let spec: ExecutorSpec = serde_json::from_str(
+            r#"{"command":["echo"],"deadline_s":7}"#,
+        )
+        .unwrap();
+        assert_eq!(spec.deadline_s("stt:whisper-1"), 7);
     }
 }
