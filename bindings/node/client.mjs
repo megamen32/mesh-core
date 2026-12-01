@@ -8,6 +8,7 @@ export class MeshCoreClient {
   }
   async normalize(input) { return this.#call('/v1/normalize', input); }
   async place(input) { return this.#call('/v1/place', input); }
+  async runTask(input) { return this.#call('/v1/task/run', input); }
   async topology(snapshot, now_ms) { return this.#call('/v1/topology', { snapshot, now_ms }); }
   #call(path, input) {
     // Copy before awaiting: no cross-call mutable profile or request state.

@@ -2,6 +2,23 @@ package meshcore
 
 import "context"
 
+type RunTaskInput struct {
+	Task        RunTaskSpec `json:"task"`
+	InputBase64 string      `json:"input_base64"`
+	Mode        string      `json:"mode"`
+}
+type RunTaskSpec struct {
+	TaskID      string `json:"task_id"`
+	Class       string `json:"class"`
+	DeadlineS   uint64 `json:"deadline_s"`
+	MaxAttempts uint32 `json:"max_attempts"`
+}
+type TaskResult struct {
+	Status       string `json:"status"`
+	ResultBase64 string `json:"result_base64"`
+	ServedBy     string `json:"served_by"`
+}
+
 type TaskSpec struct {
 	TaskID         string         `json:"task_id"`
 	Class          string         `json:"class"`
@@ -77,5 +94,11 @@ func (c *Client) Place(ctx context.Context, input PlaceInput) (Placement, error)
 		input.Nodes = []PlacementNode{}
 	}
 	err := c.call(ctx, "/v1/place", input, &result)
+	return result, err
+}
+
+func (c *Client) RunTask(ctx context.Context, input RunTaskInput) (TaskResult, error) {
+	var result TaskResult
+	err := c.call(ctx, "/v1/task/run", input, &result)
 	return result, err
 }

@@ -4,6 +4,7 @@ pub mod topology;
 pub mod topology_cache;
 pub mod request;
 pub mod placement;
+pub mod task;
 
 #[cfg(feature = "transport")]
 pub mod transport;
