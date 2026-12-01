@@ -8,7 +8,7 @@ A_PORT=$((40000 + ($$ % 1000)))
 B_PORT=$((A_PORT + 1))
 mkdir -p -m 700 "$RUN/a" "$RUN/b"
 trap 'kill ${A_PID:-} ${B_PID:-} ${PROBE_PID:-} 2>/dev/null || true' EXIT
-printf '%s\n' '{"executors":{}}' >"$RUN/a/executors.json"
+printf '%s\n' '{"executors":{"echo:test":["tr","a-z","A-Z"]}}' >"$RUN/a/executors.json"
 printf '%s\n' '{"executors":{"echo:test":["tr","a-z","A-Z"]}}' >"$RUN/b/executors.json"
 printf '%s\n' "{\"key_path\":\"$RUN/a/node.key\",\"bind_addr\":\"127.0.0.1:${A_PORT}\",\"use_n0_public_relays\":false,\"peers\":[]}" >"$RUN/a/probe.json"
 "$PING" --config "$RUN/a/probe.json" serve >"$RUN/a/probe.log" 2>&1 & PROBE_PID=$!
@@ -24,16 +24,28 @@ test -n "$B_ID" -a -n "$B_ADDR"
 printf '%s\n' "{\"key_path\":\"$RUN/a/node.key\",\"bind_addr\":\"127.0.0.1:${A_PORT}\",\"use_n0_public_relays\":false,\"peers\":[{\"node_id\":\"$B_ID\",\"addresses\":[\"$B_ADDR\"],\"relay_url\":null}]}" >"$RUN/a/mesh.json"
 "$BIN" --socket "$RUN/a/service.sock" --config "$RUN/a/executors.json" --mesh-config "$RUN/a/mesh.json" >"$RUN/a/stdout" 2>"$RUN/a/log" & A_PID=$!
 for _ in $(seq 1 100); do test -S "$RUN/a/service.sock" && break; sleep .1; done
-sleep 7
 request() { curl --silent --show-error --unix-socket "$RUN/a/service.sock" -H 'content-type: application/json' -d "$1" http://mesh-core/v1/task/run; echo; }
-MESH=$(request '{"task":{"task_id":"mesh-1","class":"echo:test","deadline_s":3,"max_attempts":2},"input_base64":"aGVsbG8=","mode":"mesh"}'); echo "mesh=$MESH"; grep -q "\"served_by\":\"$B_ID\"" <<<"$MESH"
-kill "$B_PID"; wait "$B_PID" 2>/dev/null || true; unset B_PID
-MESH_FAIL=$(request '{"task":{"task_id":"mesh-2","class":"echo:test","deadline_s":1,"max_attempts":1},"input_base64":"aGVsbG8=","mode":"mesh"}'); echo "mesh_after_kill=$MESH_FAIL"; grep -q '"status":"failed"' <<<"$MESH_FAIL"
-kill "$A_PID"; wait "$A_PID" 2>/dev/null || true; unset A_PID
-printf '%s\n' '{"executors":{"echo:test":["tr","a-z","A-Z"]}}' >"$RUN/a/executors.json"
-"$BIN" --socket "$RUN/a/service.sock" --config "$RUN/a/executors.json" --mesh-config "$RUN/a/mesh.json" >"$RUN/a/stdout" 2>"$RUN/a/log" & A_PID=$!
-for _ in $(seq 1 100); do test -S "$RUN/a/service.sock" && break; sleep .1; done
-AUTO=$(request '{"task":{"task_id":"auto-1","class":"echo:test","deadline_s":3,"max_attempts":1},"input_base64":"aGVsbG8=","mode":"auto"}'); echo "auto_after_kill=$AUTO"; grep -q '"served_by":"local"' <<<"$AUTO"
+MESH=$(request '{"task":{"task_id":"mesh-1","class":"echo:test","deadline_s":3,"max_attempts":2},"input_base64":"aGVsbG8=","mode":"mesh"}'); echo "mesh_alive expected_served_by=$B_ID response=$MESH"; grep -q "\"served_by\":\"$B_ID\"" <<<"$MESH"
+kill -KILL "$B_PID"; wait "$B_PID" 2>/dev/null || true; unset B_PID
+timed_auto() {
+    local task_id=$1
+    curl --silent --show-error --unix-socket "$RUN/a/service.sock" \
+        -H 'content-type: application/json' --write-out '\n%{time_total}' \
+        -d "{\"task\":{\"task_id\":\"$task_id\",\"class\":\"echo:test\",\"deadline_s\":30,\"max_attempts\":2},\"input_base64\":\"aGVsbG8=\",\"mode\":\"auto\"}" \
+        http://mesh-core/v1/task/run
+}
+check_auto() {
+    local label=$1 limit=$2 output seconds result
+    output=$(timed_auto "$label")
+    seconds=${output##*$'\n'}
+    result=${output%$'\n'*}
+    echo "$label elapsed_s=$seconds response=$result"
+    grep -q '"served_by":"local"' <<<"$result"
+    grep -q '"result_base64":"SEVMTE8="' <<<"$result"
+    awk -v elapsed="$seconds" -v limit="$limit" 'BEGIN { exit !(elapsed < limit) }'
+}
+check_auto auto_after_kill 3
+check_auto auto_during_cooldown 0.5
 kill "$A_PID"; wait "$A_PID" 2>/dev/null || true; unset A_PID
 mkdir -p -m 700 "$RUN/embedded"; printf '%s\n' '{"executors":{"echo:test":["tr","a-z","A-Z"]}}' >"$RUN/embedded/executors.json"
 "$BIN" --socket "$RUN/embedded/service.sock" --config "$RUN/embedded/executors.json" >"$RUN/embedded/log" 2>&1 & A_PID=$!

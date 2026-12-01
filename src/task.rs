@@ -1,5 +1,6 @@
 //! Pure task planning and reconciliation. Effects belong to the executor edge.
 use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, time::{Duration, Instant}};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TaskSpec {
@@ -36,12 +37,70 @@ pub struct AttemptLog {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step { RunLocal, Dispatch { node: String }, Fail { reason: String } }
 
+pub type NodeHealth = HashMap<String, Instant>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeAttempt {
+    Unreachable,
+    FirstResponseTimeout,
+    Success,
+}
+
+pub fn update_health(
+    health: &NodeHealth,
+    attempts: &[(String, Instant, NodeAttempt)],
+    now: Instant,
+    cooldown: Duration,
+) -> NodeHealth {
+    let mut next = health.clone();
+    for (node, observed, outcome) in attempts {
+        match outcome {
+            NodeAttempt::Unreachable | NodeAttempt::FirstResponseTimeout => {
+                if let Some(until) = observed.checked_add(cooldown) {
+                    next.insert(node.clone(), until);
+                }
+            }
+            NodeAttempt::Success => { next.remove(node); }
+        }
+    }
+    next.retain(|_, until| now < *until);
+    next
+}
+
 pub fn plan(mode: Mode, task: &TaskSpec, nodes: &[NodeCaps], log: &AttemptLog) -> Step {
+    plan_available(mode, task, nodes, log, |_| true)
+}
+
+pub fn plan_with_health(
+    mode: Mode,
+    task: &TaskSpec,
+    nodes: &[NodeCaps],
+    log: &AttemptLog,
+    health: &NodeHealth,
+    now: Instant,
+) -> Step {
+    plan_available(mode, task, nodes, log, |node| {
+        health.get(node).is_none_or(|until| now >= *until)
+    })
+}
+
+fn plan_available(
+    mode: Mode,
+    task: &TaskSpec,
+    nodes: &[NodeCaps],
+    log: &AttemptLog,
+    available: impl Fn(&str) -> bool,
+) -> Step {
     if log.completed.is_some() { return Step::Fail { reason: "task already completed".into() }; }
-    if log.attempted_nodes.len() >= task.max_attempts as usize { return Step::RunLocal; }
     if mode == Mode::Embedded { return Step::RunLocal; }
+    if log.attempted_nodes.len() >= task.max_attempts as usize {
+        return if mode == Mode::Auto { Step::RunLocal } else {
+            Step::Fail { reason: "mesh attempts exhausted".into() }
+        };
+    }
     let node = nodes.iter().find(|node| {
         node.classes.iter().any(|class| class == &task.class)
+            && available(&node.node_id)
             && !log.attempted_nodes.iter().any(|id| id == &node.node_id)
     });
     match node {
@@ -84,6 +143,37 @@ mod tests {
         assert_eq!(plan(Mode::Mesh, &task(), &[node("a"), node("b")], &log), Step::Dispatch { node: "b".into() });
         let log = AttemptLog { attempted_nodes: vec!["a".into(), "b".into(), "local".into()], ..Default::default() };
         assert_eq!(plan(Mode::Auto, &task(), &[node("a"), node("b")], &log), Step::RunLocal);
+    }
+
+    #[test]
+    fn task_health_skips_failed_nodes_until_cooldown_or_success() {
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(30);
+        let nodes = [node("a"), node("b")];
+        let log = AttemptLog::default();
+        for failure in [NodeAttempt::Unreachable, NodeAttempt::FirstResponseTimeout] {
+            let initial = NodeHealth::new();
+            let health = update_health(&initial, &[("a".into(), now, failure)], now, cooldown);
+            assert!(initial.is_empty());
+            assert_eq!(health["a"], now + cooldown);
+            assert_eq!(
+                plan_with_health(Mode::Auto, &task(), &nodes, &log, &health, now),
+                Step::Dispatch { node: "b".into() },
+            );
+            assert_eq!(
+                plan_with_health(Mode::Auto, &task(), &nodes[..1], &log, &health, now),
+                Step::RunLocal,
+            );
+            assert_eq!(
+                plan_with_health(Mode::Auto, &task(), &nodes, &log, &health, now + cooldown),
+                Step::Dispatch { node: "a".into() },
+            );
+            let health = update_health(&health, &[("a".into(), now, NodeAttempt::Success)], now, cooldown);
+            assert_eq!(
+                plan_with_health(Mode::Auto, &task(), &nodes, &log, &health, now),
+                Step::Dispatch { node: "a".into() },
+            );
+        }
     }
 
     #[test]
