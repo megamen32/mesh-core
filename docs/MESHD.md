@@ -1,0 +1,130 @@
+# One mesh daemon per host
+
+`meshd` owns one iroh endpoint, the verified roster and cache, succession
+rounds, load collection and gossip. GPTAdmin, Agent Herder and GrepMesh can
+share its HTTP/1.1 Unix socket. The products retain authorization, routing
+fallbacks, application handlers and durable results. Installing the daemon
+is optional. Adoption by those products is a separate rollout.
+
+## Local API
+
+| Method and path | Result |
+| --- | --- |
+| GET /v1/status | Local node ID, effective verified roster, role owners and epochs, primary and child owners, liveness, peer IDs, connected home relay and preferred relay |
+| GET /v1/peers | `peers` lists roster endpoint IDs other than this host. Consult the status liveness table for observed candidate availability. |
+| GET /v1/loads | `loads` contains the local sample and received gossip. Each row has `load`, `age_ms` and `stale`. An unobserved node has no row. |
+| GET /v1/owner?role=NAME | URL-encoded role and its `owner` record. An unknown role returns null. |
+| POST /v1/send | Sends JSON to a single named service on a roster peer. Returns the service's JSON reply. |
+| POST /v1/normalize, /v1/place, /v1/topology, /v1/task/run | Existing private core contracts, including the caller-supplied placement snapshot. |
+
+The default system socket is `/run/mesh-core-USER/core.sock`. The directory
+has mode 0700, the socket 0600. The listener checks the kernel peer UID for
+the socket owner or root. The private socket is never a network listener.
+
+Node consumers use `new MeshCoreClient(path)` and `status()`, `peers()`,
+`loads()`, `owner(role)` and `send(request)`. Go exposes `New(path)` with
+`Status(ctx)`, `Peers(ctx)`, `Loads(ctx)`, `Owner(ctx, role)` and
+`Send(ctx, SendRequest{...})` in bindings/go. Optional observations return
+null/nil for a missing daemon; products can immediately use their existing
+route. A failed send returns an error. Reconcile or retry with the same key
+through the target service. Legacy client methods retain their error behavior,
+including GPTAdmin's explicitly enabled core mode.
+
+The leader continues computing local ownership through a partition. Load
+samples go stale after three gossip intervals. The signed cache permits
+startup when the incoming roster is unavailable. Restart to load an updated
+roster or TOML. Status reports iroh's connected home relay in `relay` (null
+while disconnected), and the ranked relay selection in `preferred_relay`.
+A direct peer connection can coexist with a connected home relay.
+
+## Named requests
+
+Example caller payload:
+
+```json
+{"peer":"<peer endpoint ID>","service":"grep","task_id":"query-723","body":{"query":"mesh"}}
+```
+
+Configure `[services]` in the receiver TOML with a name mapped to an
+absolute local application socket, for example `grep = "/run/grep/query.sock"`.
+RPC uses kind 2 on ALPN mesh-core/1, one JSON request and response per
+bidirectional stream, with FIN delimiting the message. The receiver checks
+the authenticated caller against the roster. It writes one JSON document
+with `peer`, `task_id` and `body` to the mapped socket, shuts down its write
+half and reads one JSON result through EOF. Streams have a 128 KiB limit
+per message and a three-second deadline.
+
+The receiver coalesces concurrent calls and retains the most recent 32
+keys in memory. A key is scoped to caller and service. Reusing the key with
+a different body fails. Omitting the key derives it from the JSON body;
+supply distinct keys for intentionally separate identical operations.
+For side effects the application must persist the key and result with the
+effect. This allows lost acknowledgements, daemon restarts and cache eviction
+to be reconciled at the component that owns the operation.
+
+## Install on Linux
+
+Use the signed domain roster, its independently provisioned public key and
+the host's existing enrolled iroh identity. The private domain signing key
+stays with the domain owner. The service user needs read access to the
+signed roster and read/write access to the cache and node key directory.
+
+From the Linux meshd release archive, extract the binary, installer and
+both templates together. From a checkout use the script under `deploy/`.
+If no binary is supplied or present beside the installer, it builds the
+locked release with Cargo. For an existing host, provision its enrolled
+node.key in the state directory before first start, or generate the config
+and set `key_path` to that identity. A fresh key needs its public ID in the
+signed roster to act as that host.
+
+```sh
+# System mode. Select the same Unix account as the product socket owner.
+sudo MESH_USER=roomhacker ./install-meshd.sh /absolute/signed.json "$DOMAIN_PUBLIC_HEX" ./meshd
+
+# User mode. The service belongs to the calling account.
+./install-meshd.sh --user /absolute/signed.json "$DOMAIN_PUBLIC_HEX" ./meshd
+```
+
+System mode uses /etc/mesh-core/meshd.toml and /var/lib/mesh-core-meshd.
+User mode uses ~/.config/mesh-core/meshd.toml, ~/.local/state/mesh-core and
+$XDG_RUNTIME_DIR/mesh-core/core.sock (honoring XDG overrides). Choose one
+mode on a host. Where mesh-core.service already owns the system socket,
+schedule the handover, stop and disable that unit, then run the installer.
+Rollback by stopping and disabling mesh-core-meshd.service and enabling
+mesh-core.service again. The installer preserves an existing TOML and
+installs the binary, unit and limits only when their contents change.
+
+Generate a config independently:
+
+```sh
+meshd init-config /absolute/signed.json "$DOMAIN_PUBLIC_HEX" /absolute/private/core.sock /absolute/state > meshd.toml
+meshd --config meshd.toml
+```
+
+Manual launches need a canonical, mode 0700 socket directory. Systemd
+creates the standard runtime directory for packaged installs. The TOML
+sets the roster, domain public key, node key, cache and socket paths.
+By default the signed roster supplies the relay list (own, volunteer,
+public, higher weights first within each class). To override it locally,
+set a top-level `relay_policy` array of roster-style entries. The
+`use_n0_public_relays` option appends public fallback. The generated
+`[limits]` section sets 25% CPU, MemoryHigh 32 MiB, MemoryMax 64 MiB and
+16 tasks. Re-run the installer after editing limits. The unit also sets
+MemorySwapMax=0 and LimitNOFILE=64. Restart the service after editing other
+runtime settings.
+
+## T14 acceptance
+
+Three temporary systemd services used a disposable signed domain and
+private sockets. A Go client running on each host read status and loads.
+The table shows each host's **oldest fresh sample in milliseconds**.
+Each observation included all three nodes, two peers and server-100 as owner.
+
+| Connected relay reported by all three | server-100 | vusa | fi |
+| --- | ---: | ---: | ---: |
+| vusa before outage | 1049 | 1490 | 1120 |
+| fi while vusa relay was stopped | 1705 | 1709 | 1740 |
+| vusa after restoration | 1634 | 1366 | 1660 |
+
+All three relay units (vusa, vpn2 and fi) were active after cleanup.
+The run exercised a home-relay outage with direct peer paths enabled.

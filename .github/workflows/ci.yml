@@ -31,7 +31,8 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           cargo +1.96.1 test --locked --all-features -j1
-          cargo +1.96.1 build --locked --all-features --bin mesh-core-service -j1
+          cargo +1.96.1 build --locked --all-features --bin mesh-core-service --bin meshd --bin mesh-roster -j1
+          MESHD="$PWD/target/debug/meshd" MESH_ROSTER="$PWD/target/debug/mesh-roster" node tests/meshd.mjs
           node tests/service-client.mjs "$PWD/target/debug/mesh-core-service"
       - name: Go caller with real Rust executable
         working-directory: bindings/go
