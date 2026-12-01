@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::sync::watch;
 use tokio::{
+    io::AsyncWriteExt,
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -25,6 +26,7 @@ pub const PING: u8 = 0;
 pub const GOSSIP: u8 = 1;
 pub const RPC: u8 = 2;
 pub const BULK: u8 = 3;
+pub const TASK: u8 = 4;
 const ATTEMPT: Duration = Duration::from_secs(10);
 
 #[cfg(target_os = "android")]
@@ -53,6 +55,8 @@ pub struct Config {
     pub domain_pubkey: Option<String>,
     pub load_interval_secs: std::num::NonZeroU64,
     pub leader: crate::leader::Settings,
+    #[serde(default)]
+    pub executors: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Config {
@@ -70,6 +74,7 @@ impl Default for Config {
             domain_pubkey: None,
             load_interval_secs: 5.try_into().unwrap(),
             leader: Default::default(),
+            executors: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -218,6 +223,7 @@ pub struct MeshTransport {
     status: watch::Sender<Status>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
+    executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
     active_relay: Option<watch::Receiver<RelayUrl>>,
     accept: JoinHandle<()>,
     policy: Option<JoinHandle<()>>,
@@ -286,6 +292,7 @@ impl MeshTransport {
             uptime_s: 0,
             load: Load::default(),
         });
+        let executors = std::sync::Arc::new(config.executors.clone());
         let load_gossip = std::sync::Arc::new(crate::load_gossip::LoadGossip::new(
             endpoint.id(),
             config.peers.iter().map(|p| p.node_id).filter(|id| {
@@ -295,11 +302,13 @@ impl MeshTransport {
             }),
             Duration::from_secs(config.load_interval_secs.get()),
         ));
+        load_gossip.set_classes_supported(executors.keys().cloned().collect());
         let accept = tokio::spawn(accept_loop(
             endpoint.clone(),
             load_gossip.clone(),
             rx,
             started,
+            executors.clone(),
         ));
         Ok(Self {
             relay_usage,
@@ -311,6 +320,7 @@ impl MeshTransport {
             policy,
             active_relay,
             load_gossip,
+            executors,
             accept,
         })
     }
@@ -672,15 +682,18 @@ async fn accept_loop(
     gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     status: watch::Receiver<Status>,
     started: Instant,
+    executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
 ) {
     while let Some(incoming) = ep.accept().await {
         let gossip = gossip.clone();
         let status = status.clone();
+        let executors = executors.clone();
         tokio::spawn(async move {
             let conn = incoming.await?;
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                 let gossip = gossip.clone();
                 let conn = conn.clone();
+                let executors = executors.clone();
                 let mut snapshot = *status.borrow();
                 snapshot.uptime_s = started.elapsed().as_secs();
                 tokio::spawn(async move {
@@ -698,11 +711,53 @@ async fn accept_loop(
                         }
                         send.finish()?;
                     }
+                    if frame[0] == TASK {
+                        let request = recv.read_to_end(32 * 1024 * 1024 + 4096).await?;
+                        let request: TaskWire = serde_json::from_slice(&request)?;
+                        let argv = executors.get(&request.class).context("unsupported task class")?;
+                        let result = run_executor(argv, &request.input).await?;
+                        let reply = TaskWireReply { task_id: request.task_id, result };
+                        send.write_all(&serde_json::to_vec(&reply)?).await?;
+                        send.finish()?;
+                    }
                     Ok::<_, anyhow::Error>(())
                 });
             }
             Ok::<_, anyhow::Error>(())
         });
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct TaskWire { task_id: String, class: String, input: Vec<u8> }
+#[derive(serde::Deserialize, serde::Serialize)]
+struct TaskWireReply { task_id: String, result: Vec<u8> }
+
+async fn run_executor(argv: &[String], input: &[u8]) -> Result<Vec<u8>> {
+    let argv = argv.to_vec();
+    let input = input.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let command = argv.first().context("empty executor")?;
+        let mut child = std::process::Command::new(command).args(&argv[1..])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
+        use std::io::Write;
+        child.stdin.take().context("executor stdin")?.write_all(&input)?;
+        let output = child.wait_with_output()?;
+        anyhow::ensure!(output.status.success(), "executor failed");
+        Ok(output.stdout)
+    }).await?
+}
+
+impl MeshTransport {
+    pub async fn run_task(&self, node_id: EndpointId, task_id: &str, class: &str, input: &[u8]) -> Result<Vec<u8>> {
+        let conn = self.connect(node_id, &[]).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_u8(TASK).await?;
+        send.write_all(&serde_json::to_vec(&TaskWire { task_id: task_id.into(), class: class.into(), input: input.to_vec() })?).await?;
+        send.finish()?;
+        let reply: TaskWireReply = serde_json::from_slice(&recv.read_to_end(32 * 1024 * 1024 + 4096).await?)?;
+        anyhow::ensure!(reply.task_id == task_id, "task id mismatch");
+        Ok(reply.result)
     }
 }
 

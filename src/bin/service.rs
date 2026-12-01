@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::Semaphore, time::timeout};
+use mesh_core::iroh_transport::MeshTransport;
 
 const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
 
@@ -98,7 +99,7 @@ fn dispatch(path: &str, body: &[u8], config: &ExecutorConfig, local_id: &str) ->
     }
 }
 
-async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>) -> Result<()> {
+async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<MeshTransport>>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
     let peer_uid = stream.peer_cred()?.uid();
@@ -137,9 +138,16 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     if length > 128 * 1024 || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
     // Never include input, credentials, URLs or parser messages in a public error.
-    let (status, value) = match dispatch(path, &body, &config, &local_id) {
+    let task_value = if path == "/v1/task/run" {
+        run_mesh_task(&body, &config, &local_id, transport.as_ref()).await
+    } else { None };
+    let (status, value) = match task_value {
+        Some(Ok(value)) => ("200 OK", value),
+        Some(Err(error)) => ("200 OK", json!({"status":"failed","error":error.to_string()})),
+        None => match dispatch(path, &body, &config, &local_id) {
         Ok(value) => ("200 OK", value),
         Err(_) => ("400 Bad Request", json!({"error":"core_request_rejected"})),
+        }
     };
     let body = serde_json::to_vec(&value)?;
     if body.len() > 1024 * 1024 { return Err(anyhow!("response too large")); }
@@ -149,11 +157,34 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     Ok(())
 }
 
+async fn run_mesh_task(body: &[u8], config: &ExecutorConfig, local_id: &str, transport: &Option<MeshTransport>) -> Option<Result<Value>> {
+    let request: TaskRunRequest = serde_json::from_slice(body).ok()?;
+    if request.mode == Mode::Embedded { return None; }
+    let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
+    if input.len() > MAX_TASK_INPUT { return Some(Err(anyhow!("task input too large"))); }
+    let transport = match transport { Some(t) => t, None => {
+        if request.mode == Mode::Auto { return None; }
+        return Some(Err(anyhow!("mesh unavailable")));
+    }};
+    let node = transport.load_gossip.table.snapshot().into_iter().find_map(|(load, _, stale)| {
+        (!stale && load.classes_supported.iter().any(|class| class == &request.task.class) && load.node_id != transport.node_id().to_string())
+            .then(|| load.node_id.parse().ok()).flatten()
+    });
+    if let Some(node) = node {
+        match timeout(Duration::from_secs(request.task.deadline_s), transport.run_task(node, &request.task.task_id, &request.task.class, &input)).await {
+            Ok(Ok(result)) => return Some(Ok(json!({"status":"completed","result_base64":data_encoding::BASE64.encode(&result),"served_by":node.to_string()}))),
+            _ => if request.mode == Mode::Mesh { return Some(Err(anyhow!("mesh task unknown"))); }
+        }
+    } else if request.mode == Mode::Mesh { return Some(Err(anyhow!("no capable node"))); }
+    None
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("--socket") { return Err(anyhow!("usage: mesh-core-service --socket PRIVATE_PATH")); }
     let socket = PathBuf::from(args.next().ok_or_else(|| anyhow!("socket path required"))?);
     let config_path = match args.next() { Some(flag) if flag == "--config" => Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("config path required"))?)), Some(_) => return Err(anyhow!("unknown argument")), None => None };
+    let mesh_config_path = match args.next() { Some(flag) if flag == "--mesh-config" => Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("mesh config path required"))?)), Some(_) => return Err(anyhow!("unknown argument")), None => None };
     if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
     let config = Arc::new(match config_path { Some(path) => serde_json::from_slice::<ExecutorConfig>(&std::fs::read(path)?)?, None => ExecutorConfig::default() });
     let local_id = Arc::new(std::env::var("MESH_NODE_ID").unwrap_or_else(|_| "local".into()));
@@ -166,6 +197,10 @@ fn main() -> Result<()> {
     if std::fs::symlink_metadata(&socket).is_ok() { return Err(anyhow!("socket already exists")); }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
+        let transport = Arc::new(match mesh_config_path {
+            Some(path) => Some(MeshTransport::start(mesh_core::iroh_transport::Config::from_file(&path)?).await?),
+            None => None,
+        });
         let listener = UnixListener::bind(&socket).context("bind private core socket")?;
         let owned = std::fs::symlink_metadata(&socket)?;
         let _generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
@@ -181,9 +216,10 @@ fn main() -> Result<()> {
                 let uid = owned.uid();
                 let config = config.clone();
                 let local_id = local_id.clone();
+                let transport = transport.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(Duration::from_secs(3), handle(stream, uid, config, local_id)).await;
+                    let _ = timeout(Duration::from_secs(3), handle(stream, uid, config, local_id, transport)).await;
                 });
             }
             #[allow(unreachable_code)]

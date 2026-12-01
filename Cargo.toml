@@ -8,7 +8,7 @@ description = "Shared mesh topology and routing extracted from GrepMesh"
 [features]
 default = []
 transport = ["dep:reqwest", "dep:tokio", "dep:futures"]
-service = ["dep:tokio"]
+service = ["dep:tokio", "transport-iroh"]
 transport-iroh = ["dep:reqwest", "dep:futures", "dep:iroh", "dep:tokio", "tokio/io-std"]
 
 [dependencies]

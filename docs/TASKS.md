@@ -75,3 +75,11 @@ worker accepts a task only for a class in its executor registry, runs the
 configured command, and returns result bytes. Existing roster authentication,
 iroh keys, load gossip, and transport deadlines remain the trust and
 availability boundary.
+
+## Live check
+
+`scripts/task-live-check.sh` prepares isolated node A and B directories. The
+embedded check was measured on 2026-12-01 at `/tmp/mesh-task-live-<pid>/service.sock`
+and returned `result_base64=SEVMTE8=` with `served_by=node-a`. The two-node
+mesh check still requires the generated endpoint identities to be registered
+in the private peer configs before it can be measured.
