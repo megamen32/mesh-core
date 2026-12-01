@@ -105,3 +105,44 @@ but it does not prove leaderless failover on real hardware. The test-specific
 units, keys, binaries, directories, router rule, cron entry and restore files
 were removed after collection. The router's management path remained usable
 throughout. T14 directories were outside the cleanup paths.
+
+## T13c. Ordered-owner flap diagnosis and adaptive liveness, 2026-12-02
+
+The first T13c baseline reproduced the reported steady-state flapping. The
+relay path was the discriminating signal: observed RTT reached 11.84 s in the
+first fixed-window baseline and 12.95 s in the final baseline, while the
+configured probe interval was 2 s and the original liveness decision used
+three missed rounds. The overloaded home host was a contributing execution
+condition, but the measured relay RTT alone exceeded the fixed timeout. The
+logs did not show clock/HLC skew as the trigger.
+
+The fix keeps the documented 2 s interval and three-miss default for ordinary
+paths. Each peer now tracks an EWMA RTT and EWMA absolute-jitter estimate. Its
+probe timeout has a 5 s floor and 12 s cap, and the leader derives up to five
+additional miss rounds from the measured RTT. The ordered succession remains
+fail-open and does not add quorum or Raft gates. RTT and the derived miss limit
+are included in candidate status for diagnosis.
+
+| Check | Expected | Measured | Result | Open issues / scope |
+| --- | --- | --- | --- | --- |
+| Root-cause baseline | Reproduce and explain flapping before changing code | Fixed 2 s/3-miss logic was exposed to relay RTT p95 up to 3.89 s and maxima 11.84 s. | PASS | CPU starvation may amplify delay on server-100, but the RTT evidence is sufficient to explain false misses. |
+| Adaptive 10-minute baseline | Zero spurious owner transitions after warm-up | After a 60 s warm-up, zero transitions on home, vusa, fi and vpn2. Timelines ran 638–708 s. RTT p50/p95/max were home 484/2628/10476 ms, vusa 263/2793/12946 ms, fi 445/2533/9558 ms and vpn2 369/2413/7564 ms. | PASS | This is a disposable four-node domain over the production relay paths. |
+| A2 attempt 3, physical uplink loss | Edge owner within the documented bound during a five-minute cut | Cut began `2026-12-01T22:55:38Z`. vpn2 changed home → vusa at `23:00:16.520Z`, 278.5 s after cut, then returned to home at `23:00:29.944Z`, 13.4 s later. Home, vusa and fi had no edge takeover in the cut window. | FAIL | Failover within 8 s was not proven. The only takeover happened near the automatic restore deadline and was too slow for acceptance. |
+| A2 edge timeline and placement | Domain keeps publishing and `/v1/place` keeps returning reachable plans | During the five-minute window, owner snapshots were home 142, vusa 138, fi 141 and vpn2 140. Placement results were home 299/299, vusa 265/266, fi 300/300 and vpn2 299/299. | PASS | Snapshot continuity proves local logging, while direct gossip delivery was not separately instrumented. |
+| A2 relay path and fallback | Own relays and public fallback remain available | Own relay services were active before and after. No path-aware relay sample was collected during the physical cut, so the physical relay-path claim is not measurable here. T13 B separately passed own-relay loss and public fallback. | UNMEASURABLE | vpn2 remains directly unreachable from the home LAN and relay RTT is commonly 200–300 ms or higher. |
+| A2 restore and home reclaim | Restore occurs automatically and home reclaims after the 10 s hold | The five-minute setsid restore fired at about `23:00:38Z`. vpn2 returned 13.4 s after its edge transition, before or at restore. A clean post-restore home reclaim interval was not observed. | UNMEASURABLE | No valid hysteresis measurement can be claimed from this run. |
+
+T13c therefore fixes the steady-state false-miss mechanism and passes the
+cut-free stability baseline. The real physical uplink acceptance remains
+failed because the measured owner takeover exceeded the documented bound.
+Evidence is retained under `/mnt/project-files/mesh-core-t13c/evidence-final-baseline3`
+and `/mnt/project-files/mesh-core-t13c/evidence-cut`.
+
+### T13c implementation checks
+
+`CARGO_BUILD_JOBS=2 cargo test --locked --features transport-iroh --lib`
+passed 25/25 after the adaptive change. The transport binaries were built
+with the same feature set. Production relay services on vusa, fi and vpn2
+were active after cleanup. The router rule, restore timers, cron entry,
+disposable units, temporary keys, binaries and directories were removed. The
+T14 worktree and its files were outside the cleanup paths.

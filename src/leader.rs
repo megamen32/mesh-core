@@ -35,6 +35,8 @@ pub enum Liveness {
 #[derive(Debug, Serialize)]
 pub struct Candidate {
     pub score: Option<f64>,
+    pub last_rtt_ms: Option<f64>,
+    pub miss_limit: u32,
     #[serde(skip)]
     history: Window,
     confirmed: bool,
@@ -78,6 +80,8 @@ impl Leader {
             };
             let entry = table.entry(id).or_insert(Candidate {
                 score: None,
+                last_rtt_ms: None,
+                miss_limit: settings.missed_pings.get(),
                 history: Window::default(),
                 confirmed: status == Liveness::Alive,
                 priority,
@@ -151,6 +155,20 @@ impl Leader {
         replies: &[(String, Option<Reply>)],
         mut local: Status,
     ) -> Status {
+        for (id, reply) in replies {
+            if let Some(rtt_ms) = reply.map(|r| r.rtt_ms) {
+                if let Some(peer) = self.snapshot.alive_table.get_mut(id) {
+                    peer.last_rtt_ms = Some(rtt_ms);
+                    let rounds = ((rtt_ms / self.settings.interval_ms.get() as f64).ceil() as u32)
+                        .saturating_sub(1);
+                    peer.miss_limit = self
+                        .settings
+                        .missed_pings
+                        .get()
+                        .saturating_add(rounds.min(5));
+                }
+            }
+        }
         self.update_liveness(
             now,
             replies.iter().map(|(id, r)| (id.as_str(), r.is_some())),
@@ -244,7 +262,7 @@ impl Leader {
                 peer.misses = 0;
             } else {
                 peer.misses = peer.misses.saturating_add(1);
-                peer.status = if peer.misses >= self.settings.missed_pings.get() {
+                peer.status = if peer.misses >= peer.miss_limit {
                     peer.confirmed = false;
                     Liveness::Dead
                 } else {
