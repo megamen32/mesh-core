@@ -99,7 +99,7 @@ fn dispatch(path: &str, body: &[u8], config: &ExecutorConfig, local_id: &str) ->
     }
 }
 
-async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<MeshTransport>>) -> Result<()> {
+async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
     let peer_uid = stream.peer_cred()?.uid();
@@ -157,25 +157,26 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     Ok(())
 }
 
-async fn run_mesh_task(body: &[u8], config: &ExecutorConfig, local_id: &str, transport: &Option<MeshTransport>) -> Option<Result<Value>> {
+async fn run_mesh_task(body: &[u8], _config: &ExecutorConfig, _local_id: &str, transport: &Option<Arc<MeshTransport>>) -> Option<Result<Value>> {
     let request: TaskRunRequest = serde_json::from_slice(body).ok()?;
     if request.mode == Mode::Embedded { return None; }
     let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
     if input.len() > MAX_TASK_INPUT { return Some(Err(anyhow!("task input too large"))); }
-    let transport = match transport { Some(t) => t, None => {
+    let transport = match transport { Some(t) => t.as_ref(), None => {
         if request.mode == Mode::Auto { return None; }
         return Some(Err(anyhow!("mesh unavailable")));
     }};
-    let node = transport.load_gossip.table.snapshot().into_iter().find_map(|(load, _, stale)| {
+    let nodes: Vec<_> = transport.load_gossip.table.snapshot().into_iter().filter_map(|(load, _, stale)| {
         (!stale && load.classes_supported.iter().any(|class| class == &request.task.class) && load.node_id != transport.node_id().to_string())
             .then(|| load.node_id.parse().ok()).flatten()
-    });
-    if let Some(node) = node {
+    }).take(request.task.max_attempts as usize).collect();
+    for node in nodes {
         match timeout(Duration::from_secs(request.task.deadline_s), transport.run_task(node, &request.task.task_id, &request.task.class, &input)).await {
             Ok(Ok(result)) => return Some(Ok(json!({"status":"completed","result_base64":data_encoding::BASE64.encode(&result),"served_by":node.to_string()}))),
-            _ => if request.mode == Mode::Mesh { return Some(Err(anyhow!("mesh task unknown"))); }
+            _ => continue,
         }
-    } else if request.mode == Mode::Mesh { return Some(Err(anyhow!("no capable node"))); }
+    }
+    if request.mode == Mode::Mesh { return Some(Err(anyhow!("mesh task unavailable"))); }
     None
 }
 
@@ -198,7 +199,14 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
         let transport = Arc::new(match mesh_config_path {
-            Some(path) => Some(MeshTransport::start(mesh_core::iroh_transport::Config::from_file(&path)?).await?),
+            Some(path) => {
+                let mut mesh_config = mesh_core::iroh_transport::Config::from_file(&path)?;
+                mesh_config.executors = config.executors.clone();
+                let transport = Arc::new(MeshTransport::start(mesh_config).await?);
+                let publisher = transport.clone();
+                tokio::spawn(async move { let _ = publisher.load_gossip.publish(&publisher).await; });
+                Some(transport)
+            }
             None => None,
         });
         let listener = UnixListener::bind(&socket).context("bind private core socket")?;
