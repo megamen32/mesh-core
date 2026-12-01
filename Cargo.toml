@@ -9,7 +9,7 @@ description = "Shared mesh topology and routing extracted from GrepMesh"
 default = []
 transport = ["dep:reqwest", "dep:tokio", "dep:futures"]
 service = ["dep:tokio", "transport-iroh"]
-transport-iroh = ["dep:reqwest", "dep:futures", "dep:iroh", "dep:tokio", "tokio/io-std"]
+transport-iroh = ["dep:reqwest", "dep:futures", "dep:iroh", "dep:tokio", "tokio/io-std", "tokio/process"]
 
 [dependencies]
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "unstable-net-report"], optional = true }

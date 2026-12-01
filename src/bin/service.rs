@@ -2,13 +2,13 @@
 //! The authenticated product edge supplies already-authorized topology per call.
 //! This endpoint retains no profiles, tokens, session data or request IDs.
 use anyhow::{anyhow, Context, Result};
-use mesh_core::{request::{normalize_request, HostsInput}, task::{Mode, TaskSpec as RunTaskSpec}, topology::Topology, topology_cache::TopologySnapshot};
+use mesh_core::{request::{normalize_request, HostsInput}, task::{plan_with_health, update_health, AttemptLog, Mode, NodeAttempt, NodeCaps, NodeHealth, Step, TaskSpec as RunTaskSpec}, topology::Topology, topology_cache::TopologySnapshot};
 use mesh_core::placement::{place, retry_plan, HopInfo, PlacementNode, TaskSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::Semaphore, time::timeout};
-use mesh_core::iroh_transport::MeshTransport;
+use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::Semaphore, time::{timeout, timeout_at}};
+use mesh_core::iroh_transport::{run_executor, MeshTransport, TaskDispatchError};
 
 const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
 
@@ -16,8 +16,27 @@ const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
 struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode }
 #[derive(Serialize)]
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
-#[derive(Deserialize, Default)]
-struct ExecutorConfig { executors: std::collections::BTreeMap<String, Vec<String>> }
+#[derive(Deserialize)]
+struct ExecutorConfig {
+    executors: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default = "default_first_response_ms")]
+    task_first_response_ms: u32,
+    #[serde(default = "default_cooldown_ms")]
+    task_cooldown_ms: u32,
+}
+
+fn default_first_response_ms() -> u32 { 1500 }
+fn default_cooldown_ms() -> u32 { 30_000 }
+
+impl Default for ExecutorConfig {
+    fn default() -> Self {
+        Self {
+            executors: Default::default(),
+            task_first_response_ms: default_first_response_ms(),
+            task_cooldown_ms: default_cooldown_ms(),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +75,7 @@ impl Drop for OwnedSocket {
     }
 }
 
-fn dispatch(path: &str, body: &[u8], config: &ExecutorConfig, local_id: &str) -> Result<Value> {
+fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
     match path {
         "/v1/normalize" => {
             let input: Normalize = serde_json::from_slice(body)?;
@@ -74,21 +93,6 @@ fn dispatch(path: &str, body: &[u8], config: &ExecutorConfig, local_id: &str) ->
             let next = retry_plan(&input.task, &ranked, &input.failed_nodes);
             Ok(json!({"ranked": ranked, "next": next}))
         }
-        "/v1/task/run" => {
-            let input: TaskRunRequest = serde_json::from_slice(body)?;
-            if input.task.task_id.is_empty() || input.task.class.is_empty() || input.task.deadline_s == 0 { return Err(anyhow!("invalid task")); }
-            let bytes = data_encoding::BASE64.decode(input.input_base64.as_bytes()).map_err(|_| anyhow!("invalid base64"))?;
-            if bytes.len() > MAX_TASK_INPUT { return Err(anyhow!("task input too large")); }
-            if !matches!(input.mode, Mode::Embedded | Mode::Auto) { return Err(anyhow!("mesh unavailable")); }
-            let argv = config.executors.get(&input.task.class).ok_or_else(|| anyhow!("no local executor"))?;
-            let command = argv.first().ok_or_else(|| anyhow!("empty executor"))?;
-            let mut child = std::process::Command::new(command).args(&argv[1..]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().map_err(|_| anyhow!("executor unavailable"))?;
-            use std::io::Write;
-            child.stdin.take().ok_or_else(|| anyhow!("executor stdin unavailable"))?.write_all(&bytes)?;
-            let output = child.wait_with_output()?;
-            if !output.status.success() { return Err(anyhow!("executor failed")); }
-            Ok(serde_json::to_value(TaskRunResponse { status: "completed", result_base64: data_encoding::BASE64.encode(&output.stdout), served_by: local_id.to_owned() })?)
-        }
         "/v1/topology" => {
             let input: Snapshot = serde_json::from_slice(body)?;
             if input.snapshot.peers.len() > 100 { return Err(anyhow!("too many peers")); }
@@ -99,7 +103,7 @@ fn dispatch(path: &str, body: &[u8], config: &ExecutorConfig, local_id: &str) ->
     }
 }
 
-async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>) -> Result<()> {
+async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
     let peer_uid = stream.peer_cred()?.uid();
@@ -139,12 +143,12 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
     // Never include input, credentials, URLs or parser messages in a public error.
     let task_value = if path == "/v1/task/run" {
-        run_mesh_task(&body, &config, &local_id, transport.as_ref()).await
+        run_task(&body, &config, &local_id, transport.as_ref().as_deref(), &health).await
     } else { None };
     let (status, value) = match task_value {
         Some(Ok(value)) => ("200 OK", value),
         Some(Err(error)) => ("200 OK", json!({"status":"failed","error":error.to_string()})),
-        None => match dispatch(path, &body, &config, &local_id) {
+        None => match dispatch(path, &body) {
         Ok(value) => ("200 OK", value),
         Err(_) => ("400 Bad Request", json!({"error":"core_request_rejected"})),
         }
@@ -157,33 +161,96 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     Ok(())
 }
 
-async fn run_mesh_task(body: &[u8], _config: &ExecutorConfig, _local_id: &str, transport: &Option<Arc<MeshTransport>>) -> Option<Result<Value>> {
+async fn run_task(
+    body: &[u8],
+    config: &ExecutorConfig,
+    local_id: &str,
+    transport: Option<&MeshTransport>,
+    health: &Mutex<NodeHealth>,
+) -> Option<Result<Value>> {
     let request: TaskRunRequest = serde_json::from_slice(body).ok()?;
-    if request.mode == Mode::Embedded { return None; }
+    let task = request.task;
+    if task.task_id.is_empty() || task.class.is_empty() || task.deadline_s == 0 {
+        return None;
+    }
     let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
     if input.len() > MAX_TASK_INPUT { return Some(Err(anyhow!("task input too large"))); }
-    let transport = match transport { Some(t) => t.as_ref(), None => {
-        if request.mode == Mode::Auto { return None; }
-        return Some(Err(anyhow!("mesh unavailable")));
-    }};
-    let mut nodes: Vec<_> = transport.load_gossip.table.snapshot().into_iter().filter_map(|(load, _, stale)| {
-        (!stale && load.classes_supported.iter().any(|class| class == &request.task.class) && load.node_id != transport.node_id().to_string())
-            .then(|| load.node_id.parse().ok()).flatten()
-    }).collect();
-    for node in transport.peer_ids() {
-        if node != transport.node_id() && !nodes.contains(&node) { nodes.push(node); }
-    }
-    nodes.truncate(request.task.max_attempts as usize);
-    let mut last_error = "mesh task unavailable".to_owned();
-    for node in nodes {
-        match timeout(Duration::from_secs(request.task.deadline_s), transport.run_task(node, &request.task.task_id, &request.task.class, &input)).await {
-            Ok(Ok(result)) => return Some(Ok(json!({"status":"completed","result_base64":data_encoding::BASE64.encode(&result),"served_by":node.to_string()}))),
-            Ok(Err(error)) => { last_error = error.to_string(); },
-            Err(_) => { last_error = "mesh task timeout".into(); },
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(task.deadline_s.min(30));
+    let cooldown = Duration::from_millis(config.task_cooldown_ms.into());
+    let first_response_cap = Duration::from_millis(config.task_first_response_ms.into());
+    let mut nodes = Vec::new();
+    if let Some(transport) = transport.filter(|_| request.mode != Mode::Embedded) {
+        let local = transport.node_id();
+        let mut candidates: Vec<iroh::EndpointId> = transport.load_gossip.table.snapshot()
+            .into_iter()
+            .filter(|(load, _, stale)| !stale && load.classes_supported.contains(&task.class))
+            .filter_map(|(load, _, _)| load.node_id.parse().ok())
+            .filter(|node| *node != local)
+            .collect();
+        for peer in transport.peer_ids() {
+            if peer != local && !candidates.contains(&peer) {
+                candidates.push(peer);
+            }
         }
+        nodes = candidates.into_iter().map(|node| NodeCaps {
+            node_id: node.to_string(),
+            classes: vec![task.class.clone()],
+        }).collect();
     }
-    if request.mode == Mode::Mesh { return Some(Err(anyhow!(last_error))); }
-    None
+
+    let mut log = AttemptLog::default();
+    let mut last_error = None;
+    let execution = async {
+        loop {
+            let step = plan_with_health(
+                request.mode, &task, &nodes, &log, &health.lock().unwrap(), Instant::now(),
+            );
+            match step {
+                Step::RunLocal => {
+                    let argv = config.executors.get(&task.class).context("no local executor")?;
+                    let result = run_executor(argv, &input).await.map_err(|_| anyhow!("executor failed"))?;
+                    return task_response(&result, local_id);
+                }
+                Step::Fail { reason } => return Err(anyhow!(last_error.unwrap_or(reason))),
+                Step::Dispatch { node } => {
+                    let transport = transport.context("mesh unavailable")?;
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let budget = first_response_cap.min(remaining / 4);
+                    let result = transport.run_task(node.parse()?, &task.task_id, &task.class, &input, budget).await;
+                    let observed = Instant::now();
+                    let (outcome, error) = match &result {
+                        Ok(_) => (Some(NodeAttempt::Success), ""),
+                        Err(TaskDispatchError::Unreachable) => (
+                            Some(NodeAttempt::Unreachable), "mesh task unreachable",
+                        ),
+                        Err(TaskDispatchError::FirstResponseTimeout) => (
+                            Some(NodeAttempt::FirstResponseTimeout), "mesh task first response timeout",
+                        ),
+                        Err(TaskDispatchError::InvalidResponse) => (None, "mesh task response failed"),
+                    };
+                    if let Some(outcome) = outcome {
+                        let mut health = health.lock().unwrap();
+                        *health = update_health(&health, &[(node.clone(), observed, outcome)], observed, cooldown);
+                    }
+                    if let Ok(result) = result {
+                        return task_response(&result, &node);
+                    }
+                    last_error = Some(error.to_owned());
+                    log.attempted_nodes.push(node);
+                }
+            }
+        }
+    };
+    Some(timeout_at(deadline, execution).await.unwrap_or_else(|_| Err(anyhow!("task deadline exceeded"))))
+}
+
+fn task_response(result: &[u8], served_by: &str) -> Result<Value> {
+    Ok(serde_json::to_value(TaskRunResponse {
+        status: "completed",
+        result_base64: data_encoding::BASE64.encode(result),
+        served_by: served_by.to_owned(),
+    })?)
 }
 
 fn main() -> Result<()> {
@@ -194,6 +261,10 @@ fn main() -> Result<()> {
     let mesh_config_path = match args.next() { Some(flag) if flag == "--mesh-config" => Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("mesh config path required"))?)), Some(_) => return Err(anyhow!("unknown argument")), None => None };
     if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
     let config = Arc::new(match config_path { Some(path) => serde_json::from_slice::<ExecutorConfig>(&std::fs::read(path)?)?, None => ExecutorConfig::default() });
+    if config.task_first_response_ms == 0 {
+        return Err(anyhow!("task_first_response_ms must be positive"));
+    }
+    let health = Arc::new(Mutex::new(NodeHealth::new()));
     let local_id = Arc::new(std::env::var("MESH_NODE_ID").unwrap_or_else(|_| "local".into()));
     let parent = socket.parent().ok_or_else(|| anyhow!("private parent required"))?;
     let metadata = std::fs::symlink_metadata(parent)?;
@@ -233,9 +304,10 @@ fn main() -> Result<()> {
                 let config = config.clone();
                 let local_id = local_id.clone();
                 let transport = transport.clone();
+                let health = health.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(Duration::from_secs(30), handle(stream, uid, config, local_id, transport)).await;
+                    let _ = timeout(Duration::from_secs(30), handle(stream, uid, config, local_id, transport, health)).await;
                 });
             }
             #[allow(unreachable_code)]
@@ -260,14 +332,14 @@ mod tests {
     }
     #[test]
     fn stateless_call_keeps_ids_and_does_not_learn_other_call_topology() {
-        let result = dispatch("/v1/normalize", br#"{"local_host_id":"a","known_hosts":["b"],"hosts":"b","request_id":"keep","origin_host":"a","hop_count":0}"#, &ExecutorConfig::default(), "local").unwrap();
+        let result = dispatch("/v1/normalize", br#"{"local_host_id":"a","known_hosts":["b"],"hosts":"b","request_id":"keep","origin_host":"a","hop_count":0}"#).unwrap();
         assert_eq!(result["hosts"], json!(["b"])); assert_eq!(result["request_id"], "keep");
-        assert!(dispatch("/v1/normalize", br#"{"local_host_id":"c","known_hosts":[],"hosts":"b"}"#, &ExecutorConfig::default(), "local").is_err());
+        assert!(dispatch("/v1/normalize", br#"{"local_host_id":"c","known_hosts":[],"hosts":"b"}"#).is_err());
     }
     #[test]
     fn forwarded_wildcard_and_overflow_are_rejected() {
-        assert!(dispatch("/v1/normalize", br#"{"local_host_id":"a","known_hosts":["b"],"hosts":"*","hop_count":1}"#, &ExecutorConfig::default(), "local").is_err());
+        assert!(dispatch("/v1/normalize", br#"{"local_host_id":"a","known_hosts":["b"],"hosts":"*","hop_count":1}"#).is_err());
         let peers:Vec<_>=(0..101).map(|n| n.to_string()).collect();
-        assert!(dispatch("/v1/normalize", &serde_json::to_vec(&json!({"local_host_id":"a","known_hosts":peers})).unwrap(), &ExecutorConfig::default(), "local").is_err());
+        assert!(dispatch("/v1/normalize", &serde_json::to_vec(&json!({"local_host_id":"a","known_hosts":peers})).unwrap()).is_err());
     }
 }

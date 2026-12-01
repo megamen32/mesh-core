@@ -2,7 +2,7 @@
 use crate::quality::{Load, Policy, Reply, Status};
 use anyhow::{ensure, Context, Result};
 use iroh::{
-    endpoint::{presets, Connection, TransportAddrUsage},
+    endpoint::{presets, Connection, ReadError, ReadToEndError, TransportAddrUsage},
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher,
 };
@@ -451,6 +451,15 @@ impl MeshTransport {
     }
 
     pub async fn connect(&self, node_id: EndpointId, hints: &[SocketAddr]) -> Result<Connection> {
+        self.connect_with_routes(node_id, hints, true).await
+    }
+
+    async fn connect_with_routes(
+        &self,
+        node_id: EndpointId,
+        hints: &[SocketAddr],
+        retry_routes: bool,
+    ) -> Result<Connection> {
         let mut addr = EndpointAddr::new(node_id);
         for ip in hints {
             addr = addr.with_ip_addr(*ip);
@@ -467,6 +476,17 @@ impl MeshTransport {
         let dial = |addr| async {
             Ok::<_, anyhow::Error>(timeout(ATTEMPT, self.endpoint.connect(addr, ALPN)).await??)
         };
+        if !retry_routes {
+            for url in self.preferred_relay().iter().chain(&self.config.relays).chain(&relay_hints) {
+                addr = addr.with_relay_url(url.clone());
+            }
+            if self.config.use_n0_public_relays {
+                for url in iroh::defaults::prod::default_relay_map().urls::<Vec<_>>() {
+                    addr = addr.with_relay_url(url);
+                }
+            }
+            return dial(addr).await.context("iroh task connection");
+        }
         if let Some(current) = self.preferred_relay() {
             if let Ok(conn) = dial(addr.clone().with_relay_url(current.clone())).await {
                 return Ok(conn);
@@ -718,6 +738,8 @@ async fn accept_loop(
                     if frame[0] == TASK {
                         let request = recv.read_to_end(32 * 1024 * 1024 + 4096).await?;
                         let request: TaskWire = serde_json::from_slice(&request)?;
+                        // JSON whitespace acknowledges receipt without changing the reply format.
+                        send.write_all(b" ").await?;
                         let argv = executors.get(&request.class).context("unsupported task class")?;
                         let result = run_executor(argv, &request.input).await?;
                         let reply = TaskWireReply { task_id: request.task_id, result };
@@ -737,30 +759,71 @@ struct TaskWire { task_id: String, class: String, input: Vec<u8> }
 #[derive(serde::Deserialize, serde::Serialize)]
 struct TaskWireReply { task_id: String, result: Vec<u8> }
 
-async fn run_executor(argv: &[String], input: &[u8]) -> Result<Vec<u8>> {
-    let argv = argv.to_vec();
-    let input = input.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let command = argv.first().context("empty executor")?;
-        let mut child = std::process::Command::new(command).args(&argv[1..])
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
-        use std::io::Write;
-        child.stdin.take().context("executor stdin")?.write_all(&input)?;
-        let output = child.wait_with_output()?;
-        anyhow::ensure!(output.status.success(), "executor failed");
-        Ok(output.stdout)
-    }).await?
+pub async fn run_executor(argv: &[String], input: &[u8]) -> Result<Vec<u8>> {
+    let command = argv.first().context("empty executor")?;
+    let mut child = tokio::process::Command::new(command)
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("executor stdin")?;
+    let (_, output) = tokio::try_join!(
+        async move { stdin.write_all(input).await },
+        child.wait_with_output(),
+    )?;
+    anyhow::ensure!(output.status.success(), "executor failed");
+    Ok(output.stdout)
+}
+
+#[derive(Debug)]
+pub enum TaskDispatchError {
+    Unreachable,
+    FirstResponseTimeout,
+    InvalidResponse,
 }
 
 impl MeshTransport {
-    pub async fn run_task(&self, node_id: EndpointId, task_id: &str, class: &str, input: &[u8]) -> Result<Vec<u8>> {
-        let conn = self.connect(node_id, &[]).await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        send.write_u8(TASK).await?;
-        send.write_all(&serde_json::to_vec(&TaskWire { task_id: task_id.into(), class: class.into(), input: input.to_vec() })?).await?;
-        send.finish()?;
-        let reply: TaskWireReply = serde_json::from_slice(&recv.read_to_end(32 * 1024 * 1024 + 4096).await?)?;
-        anyhow::ensure!(reply.task_id == task_id, "task id mismatch");
+    pub async fn run_task(
+        &self,
+        node_id: EndpointId,
+        task_id: &str,
+        class: &str,
+        input: &[u8],
+        first_response_budget: Duration,
+    ) -> std::result::Result<Vec<u8>, TaskDispatchError> {
+        let start = async {
+            let conn = self.connect_with_routes(node_id, &[], false).await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_u8(TASK).await?;
+            send.write_all(&serde_json::to_vec(&TaskWire {
+                task_id: task_id.into(),
+                class: class.into(),
+                input: input.to_vec(),
+            })?).await?;
+            send.finish()?;
+            let mut first = [0];
+            recv.read_exact(&mut first).await?;
+            Ok::<_, anyhow::Error>((conn, recv, first[0]))
+        };
+        let (_conn, mut recv, first) = timeout(first_response_budget, start)
+            .await
+            .map_err(|_| TaskDispatchError::FirstResponseTimeout)?
+            .map_err(|_| TaskDispatchError::Unreachable)?;
+        let mut bytes = recv.read_to_end(32 * 1024 * 1024 + 4096).await
+            .map_err(|error| match error {
+                ReadToEndError::Read(ReadError::ConnectionLost(_)) => TaskDispatchError::Unreachable,
+                _ => TaskDispatchError::InvalidResponse,
+            })?;
+        // Older workers start their response with the JSON body.
+        if first != b' ' {
+            bytes.insert(0, first);
+        }
+        let reply: TaskWireReply = serde_json::from_slice(&bytes)
+            .map_err(|_| TaskDispatchError::InvalidResponse)?;
+        if reply.task_id != task_id {
+            return Err(TaskDispatchError::InvalidResponse);
+        }
         Ok(reply.result)
     }
 }

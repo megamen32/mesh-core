@@ -42,6 +42,17 @@ execute twice. `task_id` is the idempotency key and consumers must make
 duplicate execution harmless. A completed result for an already completed
 `task_id` is ignored by reconciliation.
 
+The service uses a single deadline across remote attempts and local execution.
+Each dispatch has a separate time budget through the first response, capped at
+one quarter of the remaining deadline. New workers acknowledge receipt before
+running the executor. Older workers send their first response with the result.
+
+Set `task_first_response_ms` (default 1500) and `task_cooldown_ms` (default
+30000) in the service's executor config alongside `executors`. A connection
+failure or first-response timeout makes the planner skip that peer until the
+cooldown expires or a successful attempt clears it. These observations live
+in the service process and apply across task requests.
+
 The private service endpoint is `POST /v1/task/run`:
 
 ```json
@@ -78,19 +89,15 @@ availability boundary.
 
 ## Live check
 
-`scripts/task-live-check.sh` prepares isolated node A and B directories. The
-embedded check was measured on 2026-12-01 at `/tmp/mesh-task-live-<pid>/service.sock`
-and returned `result_base64=SEVMTE8=` with `served_by=node-a`. The two-node
-mesh check was measured with node A at `127.0.0.1:40727`, node B at
-`127.0.0.1:40728`, and run directory `/tmp/mesh-core-task-live-380727`:
+Build and run the two-node check with the service feature enabled.
 
-```text
-mesh={"result_base64":"SEVMTE8=","served_by":"4a1cd5d78955daff5f6ad5f56a716eae038e9fdca81aa863b95bc294423cafae","status":"completed"}
-mesh_after_kill={"error":"mesh task timeout","status":"failed"}
-auto_after_kill={"result_base64":"SEVMTE8=","served_by":"local","status":"completed"}
-embedded_iroh_off={"result_base64":"SEVMTE8=","served_by":"local","status":"completed"}
+```sh
+cargo build --locked --features service --bin mesh-core-service --bin mesh-ping
+scripts/task-live-check.sh
 ```
 
-Node A initially had no local executor. After B was killed, A was restarted
-with `echo:test` configured locally for the auto fallback. The script prints
-the generated node IDs, direct addresses, and socket paths.
+The check verifies that mesh mode on A returns B's result, then kills B and
+sends two 30-second auto requests to the same process on A. The script prints
+the elapsed time and verifies the local result on both requests, with limits
+of 3 seconds for the first and 0.5 seconds for the second. It also checks
+embedded mode with iroh disabled.
