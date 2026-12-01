@@ -18,6 +18,7 @@ struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode }
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
 #[derive(Deserialize)]
 struct ExecutorConfig {
+    #[serde(default)]
     executors: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default = "default_first_response_ms")]
     task_first_response_ms: u32,
@@ -103,7 +104,7 @@ fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
     }
 }
 
-async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>) -> Result<()> {
+async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
     let peer_uid = stream.peer_cred()?.uid();
@@ -118,7 +119,7 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     let mut lines = header.split("\r\n");
     let first = lines.next().ok_or_else(|| anyhow!("missing request line"))?;
     let mut parts = first.split_whitespace();
-    if parts.next() != Some("POST") { return Err(anyhow!("POST required")); }
+    let method = parts.next().context("method required")?;
     let path = parts.next().ok_or_else(|| anyhow!("missing operation"))?;
     if parts.next() != Some("HTTP/1.1") || parts.next().is_some() { return Err(anyhow!("invalid request line")); }
     let mut length = None;
@@ -138,10 +139,63 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
             _ => (),
         }
     }
+    if method == "GET" {
+        anyhow::ensure!(length.unwrap_or(0) == 0, "unexpected GET body");
+        let Some(mesh) = transport.as_ref().as_ref() else {
+            return response(&mut stream, "503 Service Unavailable", json!({"error":"mesh_unavailable"})).await;
+        };
+        let peers = || mesh.peer_ids().into_iter()
+            .filter(|id| *id != mesh.node_id()).collect::<Vec<_>>();
+        let result = match path {
+            "/v1/peers" => json!({"peers":peers()}),
+            "/v1/loads" => {
+                let gossip = &mesh.load_gossip;
+                let rows = gossip.local.snapshot().into_iter().chain(gossip.table.snapshot());
+                let loads: Vec<_> = rows.map(|(load, age, stale)| {
+                    json!({"load":load, "age_ms":age.as_millis(), "stale":stale})
+                }).collect();
+                json!({"loads":loads})
+            }
+            "/v1/status" => {
+                let state = view.lock().unwrap();
+                json!({
+                    "node_id": mesh.node_id(), "roster": mesh.roster(), "peers": peers(),
+                    "owners": state["roles"], "child_owners": state["child_owners"],
+                    "epoch": state["epoch"], "since_ms": state["since_ms"],
+                    "owner_node_id": state["owner_node_id"], "alive_table": state["alive_table"],
+                    "relay": mesh.connected_relay(), "preferred_relay": mesh.preferred_relay(),
+                })
+            }
+            _ if path.starts_with("/v1/owner?") => {
+                let query = path.trim_start_matches("/v1/owner?");
+                let role = url::form_urlencoded::parse(query.as_bytes()).find(|(key,_)| key == "role");
+                let Some((_,role)) = role else {
+                    return response(&mut stream,"400 Bad Request", json!({"error":"role_required"})).await;
+                };
+                json!({"role":role, "owner":view.lock().unwrap()["roles"][role.as_ref()]})
+            }
+            _ => return response(&mut stream,"404 Not Found",json!({"error":"unknown_operation"})).await,
+        };
+        return response(&mut stream,"200 OK",result).await;
+    }
+    anyhow::ensure!(method == "POST", "unsupported method");
     let length = length.ok_or_else(|| anyhow!("content length required"))?;
     if length > 128 * 1024 || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
     // Never include input, credentials, URLs or parser messages in a public error.
+    if path == "/v1/send" {
+        #[derive(Deserialize)]
+        struct Send { peer: iroh::EndpointId, #[serde(flatten)] request: mesh_core::named_service::Request }
+        let result = async {
+            let input: Send = serde_json::from_slice(&body)?;
+            let mesh = transport.as_ref().as_ref().context("mesh unavailable")?;
+            mesh_core::named_service::send(mesh,input.peer,input.request).await
+        }.await;
+        return match result {
+            Ok(value) => response(&mut stream,"200 OK",value).await,
+            Err(_) => response(&mut stream,"502 Bad Gateway",json!({"error":"send_failed"})).await,
+        };
+    }
     let task_value = if path == "/v1/task/run" {
         run_task(&body, &config, &local_id, transport.as_ref().as_deref(), &health).await
     } else { None };
@@ -153,6 +207,10 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
         Err(_) => ("400 Bad Request", json!({"error":"core_request_rejected"})),
         }
     };
+    response(&mut stream,status,value).await
+}
+
+async fn response(stream: &mut UnixStream, status:&str, value:Value) -> Result<()> {
     let body = serde_json::to_vec(&value)?;
     if body.len() > 1024 * 1024 { return Err(anyhow!("response too large")); }
     let header = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -259,8 +317,30 @@ fn main() -> Result<()> {
     let socket = PathBuf::from(args.next().ok_or_else(|| anyhow!("socket path required"))?);
     let config_path = match args.next() { Some(flag) if flag == "--config" => Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("config path required"))?)), Some(_) => return Err(anyhow!("unknown argument")), None => None };
     let mesh_config_path = match args.next() { Some(flag) if flag == "--mesh-config" => Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("mesh config path required"))?)), Some(_) => return Err(anyhow!("unknown argument")), None => None };
+    let mesh = mesh_config_path.map(|path| mesh_core::iroh_transport::Config::from_file(&path)).transpose()?;
+    let config = match config_path {
+        Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+        None => ExecutorConfig::default(),
+    };
+    serve(socket, config, mesh, false)
+}
+
+pub fn meshd() -> Result<()> {
+    let args:Vec<_> = std::env::args_os().skip(1).collect();
+    anyhow::ensure!(args.len()==2 && args[0]=="--config", "usage: meshd --config FILE");
+    let data = std::fs::read_to_string(&args[1])?;
+    #[derive(Deserialize)]
+    struct Local { socket_path: PathBuf }
+    let local:Local = toml::from_str(&data)?;
+    let mesh:mesh_core::iroh_transport::Config = toml::from_str(&data)?;
+    anyhow::ensure!(mesh.domain_pubkey.is_some(), "signed roster required");
+    let executor: ExecutorConfig = toml::from_str(&data)?;
+    serve(local.socket_path, executor, Some(mesh), true)
+}
+
+fn serve(socket:PathBuf, config:ExecutorConfig, mesh:Option<mesh_core::iroh_transport::Config>, leader:bool) -> Result<()> {
     if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
-    let config = Arc::new(match config_path { Some(path) => serde_json::from_slice::<ExecutorConfig>(&std::fs::read(path)?)?, None => ExecutorConfig::default() });
+    let config = Arc::new(config);
     if config.task_first_response_ms == 0 {
         return Err(anyhow!("task_first_response_ms must be positive"));
     }
@@ -275,13 +355,20 @@ fn main() -> Result<()> {
     if std::fs::symlink_metadata(&socket).is_ok() { return Err(anyhow!("socket already exists")); }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
-        let transport = Arc::new(match mesh_config_path {
-            Some(path) => {
-                let mut mesh_config = mesh_core::iroh_transport::Config::from_file(&path)?;
+        let view = Arc::new(Mutex::new(Value::Null));
+        let transport = Arc::new(match mesh {
+            Some(mut mesh_config) => {
                 mesh_config.executors = config.executors.clone();
                 let transport = Arc::new(MeshTransport::start(mesh_config).await?);
                 eprintln!("node_id={}", transport.node_id());
                 for address in transport.bound_sockets() { eprintln!("listen={address}"); }
+                if leader {
+                    let mesh = transport.clone();
+                    let view = view.clone();
+                    tokio::spawn(async move {
+                        mesh.run_leader(|state| *view.lock().unwrap() = json!(state)).await
+                    });
+                }
                 let publisher = transport.clone();
                 tokio::spawn(async move { let _ = publisher.load_gossip.publish(&publisher).await; });
                 Some(transport)
@@ -305,9 +392,10 @@ fn main() -> Result<()> {
                 let local_id = local_id.clone();
                 let transport = transport.clone();
                 let health = health.clone();
+                let view = view.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(Duration::from_secs(30), handle(stream, uid, config, local_id, transport, health)).await;
+                    let _ = timeout(Duration::from_secs(30), handle(stream, uid, config, local_id, transport, health, view)).await;
                 });
             }
             #[allow(unreachable_code)]
@@ -329,6 +417,15 @@ mod tests {
         assert!(allowed_peer(1000,1000));
         assert!(allowed_peer(1000,0));
         assert!(!allowed_peer(1000,1001));
+    }
+    #[tokio::test]
+    async fn foreign_socket_credential_rejected_before_reading_headers() {
+        let (stream, _client) = UnixStream::pair().unwrap();
+        let caller = stream.peer_cred().unwrap().uid();
+        if caller == 0 { return; } // Root is explicitly allowed for every owner.
+        let result = handle(stream, caller ^ 1, Arc::default(), Arc::default(),
+            Arc::new(None), Arc::default(), Arc::default()).await;
+        assert_eq!(result.unwrap_err().to_string(), "foreign Unix peer");
     }
     #[test]
     fn stateless_call_keeps_ids_and_does_not_learn_other_call_topology() {

@@ -7,6 +7,9 @@ Shared Rust topology, routing and peer transport extracted from GrepMesh.
 - Provides the existing GrepMesh HTTP peer transport as an optional feature.
 - Offers a private singleton API and small Go and Node clients for non-Rust applications.
 
+To share one iroh endpoint across applications on a host, install the optional
+[meshd service](docs/MESHD.md).
+
 Add the library to a Rust application:
 
 ```sh

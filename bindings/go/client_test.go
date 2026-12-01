@@ -54,3 +54,12 @@ func TestRealCoreSingleton(t *testing.T) {
  if _,err=client.Place(context.Background(),placement);err==nil{t.Fatal("placement succeeded without core")}
  if _,err=os.Lstat(socket);!os.IsNotExist(err){t.Fatal("owned socket not removed on stop")}
 }
+
+func TestOptionalMeshAbsent(t *testing.T) {
+    client, err := New(filepath.Join(t.TempDir(), "missing.sock"))
+    if err != nil { t.Fatal(err) }
+    ctx := context.Background()
+    state, err := client.Status(ctx)
+    if state != nil || err != nil { t.Fatalf("unavailable status: %v, %v", state, err) }
+    if _, err := client.Send(ctx, SendRequest{TaskID:"id"}); err == nil { t.Fatal("missing daemon acknowledged send") }
+}

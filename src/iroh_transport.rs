@@ -43,6 +43,8 @@ pub struct Peer {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub relay_policy: Option<Vec<crate::roster::Relay>>,
+    pub services: std::collections::BTreeMap<String, PathBuf>,
     pub status_file: Option<PathBuf>,
     pub relays: Vec<RelayUrl>,
     pub use_n0_public_relays: bool,
@@ -62,6 +64,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            relay_policy: None,
+            services: Default::default(),
             status_file: None,
             relays: vec![],
             use_n0_public_relays: true,
@@ -93,6 +97,7 @@ fn domain_tag(id: &str) -> [u8; 32] {
 }
 
 struct Candidates {
+    roster: crate::roster::Roster,
     domain_tag: [u8; 32],
     ordered_roles: Vec<String>,
     children: std::collections::BTreeMap<EndpointId, String>,
@@ -116,7 +121,8 @@ impl Config {
             None => mesh_path("roster.json")?,
         };
         let roster = crate::roster::Cache { path, key }.startup(self.roster_file.as_deref())?;
-        let mut relays = roster.relays;
+        let verified = roster.clone();
+        let mut relays = self.relay_policy.take().unwrap_or(roster.relays);
         relays.sort_by_key(|r| (r.class, std::cmp::Reverse(r.weight.unwrap_or(1))));
         self.relays = relays
             .into_iter()
@@ -149,6 +155,7 @@ impl Config {
             })
             .collect();
         Ok(Some(Candidates {
+            roster: verified,
             domain_tag: domain_tag(&roster.domain_id),
             ordered_roles: roster.ordered_roles,
             children,
@@ -309,6 +316,7 @@ impl MeshTransport {
             rx,
             started,
             executors.clone(),
+            std::sync::Arc::new(crate::named_service::Services::new(config.services.clone(),config.peers.iter().map(|p| p.node_id).collect())),
         ));
         Ok(Self {
             relay_usage,
@@ -437,6 +445,14 @@ impl MeshTransport {
 
     pub fn bound_sockets(&self) -> Vec<SocketAddr> {
         self.endpoint.bound_sockets()
+    }
+
+    pub fn roster(&self) -> Option<&crate::roster::Roster> {
+        self.candidates.as_ref().map(|c| &c.roster)
+    }
+
+    pub fn connected_relay(&self) -> Option<RelayUrl> {
+        self.endpoint.home_relay_status().get().iter().find(|s| s.is_connected()).map(|s| s.url().clone())
     }
 
     pub fn peer_ids(&self) -> Vec<EndpointId> {
@@ -707,22 +723,34 @@ async fn accept_loop(
     status: watch::Receiver<Status>,
     started: Instant,
     executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    services: std::sync::Arc<crate::named_service::Services>,
 ) {
     while let Some(incoming) = ep.accept().await {
         let gossip = gossip.clone();
         let status = status.clone();
+        let services = services.clone();
         let executors = executors.clone();
         tokio::spawn(async move {
             let conn = incoming.await?;
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                 let gossip = gossip.clone();
                 let conn = conn.clone();
+                let services = services.clone();
                 let executors = executors.clone();
                 let mut snapshot = *status.borrow();
                 snapshot.uptime_s = started.elapsed().as_secs();
                 tokio::spawn(async move {
                     let mut frame = [0; 9];
                     recv.read_exact(&mut frame[..1]).await?;
+                    if frame[0] == RPC {
+                        timeout(crate::named_service::DEADLINE, async {
+                            let bytes = recv.read_to_end(crate::named_service::LIMIT).await?;
+                            let reply = services.call(conn.remote_id(), &bytes).await?;
+                            send.write_all(&reply).await?;
+                            send.finish()?;
+                            Ok::<_, anyhow::Error>(())
+                        }).await??;
+                    }
                     if frame[0] == GOSSIP {
                         gossip.receive(&conn, &mut recv).await?;
                         send.finish()?;
