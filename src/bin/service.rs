@@ -11,6 +11,11 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, 
 use mesh_core::iroh_transport::{run_executor, MeshTransport, TaskDispatchError};
 
 const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
+const MAX_HTTP_BODY: usize = 48 * 1024 * 1024;
+
+fn accepts_http_body(length: usize) -> bool {
+    length <= MAX_HTTP_BODY
+}
 
 #[derive(Deserialize)]
 struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode }
@@ -139,7 +144,7 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
         }
     }
     let length = length.ok_or_else(|| anyhow!("content length required"))?;
-    if length > 128 * 1024 || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
+    if !accepts_http_body(length) || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
     // Never include input, credentials, URLs or parser messages in a public error.
     let task_value = if path == "/v1/task/run" {
@@ -159,6 +164,17 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     stream.write_all(header.as_bytes()).await?; stream.write_all(&body).await?;
     stream.shutdown().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod body_limit_tests {
+    use super::{accepts_http_body, MAX_HTTP_BODY};
+
+    #[test]
+    fn accepts_json_envelope_over_one_megabyte_but_keeps_finite_cap() {
+        assert!(accepts_http_body(1024 * 1024 + 1));
+        assert!(!accepts_http_body(MAX_HTTP_BODY + 1));
+    }
 }
 
 async fn run_task(

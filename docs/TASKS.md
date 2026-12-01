@@ -96,6 +96,28 @@ so the 1.5 second first-response budget only covers acceptance. The task
 deadline covers the subsequent executor run and can be set to 120 seconds for
 STT or 180 seconds for embedding batches.
 
+The service accepts JSON request bodies up to 48 MiB. This leaves room for
+base64 and JSON overhead around the documented 32 MiB task input limit while
+keeping the HTTP parser cap finite.
+
+The parameterized two-node HTTP executor check prints node A's private socket
+path and the returned vector dimensions. Build the binaries first, then run
+the embeddings check with node A empty and node B using Ollama:
+
+```sh
+cargo build --locked --features service --bin mesh-core-service --bin mesh-ping --bin mesh-http-executor
+TASK_CLASS=embed:hf.co/lm-kit/qwen3-embedding-0.6b-gguf:Q5_K_M \
+HTTP_EXECUTOR_URL=http://192.168.2.5:11434/v1/embeddings \
+HTTP_EXECUTOR_MODEL=hf.co/lm-kit/qwen3-embedding-0.6b-gguf:Q5_K_M \
+scripts/task-live-check-http.sh
+```
+
+Use `TASK_BODY_BYTES=1048576` with the same command to exercise an envelope
+containing approximately one MiB of task input. Output includes
+`node_a_socket=...` for a client curl. The STT endpoint may require its
+deployment-specific bearer key. GrepMesh has verified the keyed real STT
+endpoint separately.
+
 ## Consumers
 
 Userio submits attachment OCR as class `ocr:image`. Its local fallback can be
