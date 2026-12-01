@@ -81,8 +81,10 @@ fn dispatch(path: &str, body: &[u8], config: &ExecutorConfig, local_id: &str) ->
             if !matches!(input.mode, Mode::Embedded | Mode::Auto) { return Err(anyhow!("mesh unavailable")); }
             let argv = config.executors.get(&input.task.class).ok_or_else(|| anyhow!("no local executor"))?;
             let command = argv.first().ok_or_else(|| anyhow!("empty executor"))?;
-            let output = std::process::Command::new(command).args(&argv[1..]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).output();
-            let output = output.map_err(|_| anyhow!("executor unavailable"))?;
+            let mut child = std::process::Command::new(command).args(&argv[1..]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().map_err(|_| anyhow!("executor unavailable"))?;
+            use std::io::Write;
+            child.stdin.take().ok_or_else(|| anyhow!("executor stdin unavailable"))?.write_all(&bytes)?;
+            let output = child.wait_with_output()?;
             if !output.status.success() { return Err(anyhow!("executor failed")); }
             Ok(serde_json::to_value(TaskRunResponse { status: "completed", result_base64: data_encoding::BASE64.encode(&output.stdout), served_by: local_id.to_owned() })?)
         }
