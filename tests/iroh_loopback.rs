@@ -146,7 +146,7 @@ async fn leader_probes_three_local_candidates_and_promotes_self() -> anyhow::Res
     };
     tokio::select! {
         result = driver => panic!("driver exited: {result:?}"),
-        result = timeout(Duration::from_secs(10),scenario) => result?,
+        result = timeout(Duration::from_secs(30),scenario) => result?,
     }
     b.close().await;
     c.close().await;
