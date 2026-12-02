@@ -199,3 +199,16 @@ endpoint IDs, ordered multi-role succession and child-domain representatives.
 
 For relay classes, optional weights, operator limits and node usage counters,
 see [Volunteer relays](VOLUNTEER_RELAYS.md).
+
+### Provision an ordered domain
+
+Pass an array of node objects (name, public node_id and optional addrs_hint)
+in succession order. Publish again with the same directory to reuse the
+domain signing key and increment the roster version. The output invitation
+contains the domain public key and signed roster. Deliver it through the
+existing enrollment channel. A joining node verifies it and retains the pin.
+
+    mesh-roster publish owner-dir fleet nodes.json > invitation.json
+    mesh-roster join peer-dir < invitation.json
+
+The Linux meshd archive includes mesh-node and mesh-roster.
