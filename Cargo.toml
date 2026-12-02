@@ -60,3 +60,9 @@ required-features = ["transport-iroh"]
 name = "meshd"
 path = "src/bin/meshd.rs"
 required-features = ["service"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
