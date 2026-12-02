@@ -397,6 +397,10 @@ impl MeshTransport {
             .map(|id| (id, ProbeBudget { last_rtt_ms: None, jitter_ms: 0.0 }))
             .collect();
         let period = Duration::from_millis(settings.interval_ms.get());
+        // Direct-only domains can complete a missed round within their probe interval.
+        let relay_paths = self.config.use_n0_public_relays
+            || !self.config.relays.is_empty()
+            || self.config.peers.iter().any(|peer| peer.relay_url.is_some());
         let start = Instant::now();
         let mut ticks = interval(period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -414,7 +418,7 @@ impl MeshTransport {
                     last_rtt_ms: None,
                     jitter_ms: 0.0,
                 });
-                let timeout_budget = budget.timeout(period);
+                let timeout_budget = if relay_paths { budget.timeout(period) } else { period };
                 async move {
                 let reply = if Some(id) == drop_id {
                     None
