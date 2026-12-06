@@ -40,7 +40,9 @@ Command arguments go inside `invoke`, e.g.
 - A container whose task failed, timed out or was abandoned by its caller is
   removed, because the pool cannot know whether it is still computing. It
   takes no new tasks from then on and is removed once its other in-flight
-  tasks (with `concurrency` above 1) have finished.
+  tasks (with `concurrency` above 1) have finished. The one exception is an
+  HTTP job that answered 4xx with a complete reply: the input was bad, the
+  container is fine, so it stays warm.
 - An unloaded container keeps its VRAM/RAM reserved until `docker rm`
   succeeds; failed removals are retried by the reaper.
 - Workers accept tasks only from roster peers and stop waiting (and free the
