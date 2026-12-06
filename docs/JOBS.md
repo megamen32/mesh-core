@@ -58,3 +58,15 @@ is the idempotency key.
 
 The binary uses `docker` from PATH, or `MESH_DOCKER`. The service account must
 be allowed to run docker.
+
+## Operational notes
+
+- Stopping meshd leaves warm containers running; the next start with job
+  classes removes everything labelled `mesh-core.job=1`. After disabling jobs
+  or rolling back, clean up with
+  `docker rm -f $(docker ps -aq --filter label=mesh-core.job=1)`.
+- HTTP job ports are published on 127.0.0.1 only. Any local process can reach
+  them, bypassing the queue; images that must not be called directly need
+  their own access control.
+- A task frame can be up to ~128 MiB on the wire (JSON byte array), accepted
+  only from roster peers.

@@ -14,6 +14,9 @@ struct State {
     slots: Vec<Slot>,
     serial: u64,
     waiting: BTreeMap<String, u32>,
+    /// Names with a `docker run` still in flight: the daemon may yet create
+    /// them, so "No such container" is not final for these.
+    live: std::collections::BTreeSet<String>,
 }
 
 pub struct Pool {
@@ -138,16 +141,57 @@ impl Pool {
         }
     }
 
-    /// Remove containers; forget their slots only once docker confirms.
+    /// Remove containers one by one; forget a slot only once docker confirms
+    /// its own container is gone and no `docker run` for it is still running.
     async fn remove_confirmed(&self, names: &[String]) -> bool {
-        if names.is_empty() { return true; }
-        let out = Command::new(&self.docker).arg("rm").arg("-f").args(names).output().await;
-        let ok = out.is_ok_and(|o| o.status.success() || String::from_utf8_lossy(&o.stderr).contains("No such container"));
-        if ok {
-            self.state.lock().unwrap().slots.retain(|s| !names.contains(&s.name));
-            self.changed.notify_waiters();
+        let mut all = true;
+        for name in names {
+            let out = Command::new(&self.docker).args(["rm", "-f", name]).output().await;
+            let gone = out.is_ok_and(|o| o.status.success() || String::from_utf8_lossy(&o.stderr).contains("No such container"));
+            let mut state = self.state.lock().unwrap();
+            if gone && !state.live.contains(name) {
+                state.slots.retain(|s| &s.name != name);
+            } else {
+                all = false;
+            }
         }
-        ok
+        self.changed.notify_waiters();
+        all
+    }
+
+    /// Run `docker run` in a task of its own so a cancelled caller cannot
+    /// orphan a container: the name stays live until the CLI exits, and a
+    /// slot retired meanwhile is removed right after.
+    async fn docker_run(self: &Arc<Self>, name: &str, argv: Vec<String>, input: Option<Vec<u8>>) -> Result<std::process::Output> {
+        self.state.lock().unwrap().live.insert(name.to_owned());
+        let pool = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            let output = async {
+                let mut child = Command::new(&pool.docker)
+                    .args(&argv)
+                    .stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()?;
+                let stdin = child.stdin.take();
+                let feed = async move {
+                    if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                        stdin.write_all(&input).await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                };
+                let (_, output) = tokio::try_join!(feed, child.wait_with_output())?;
+                Ok::<_, anyhow::Error>(output)
+            }.await;
+            let retired = {
+                let mut state = pool.state.lock().unwrap();
+                state.live.remove(&name);
+                state.slots.iter().any(|s| s.name == name && s.removing)
+            };
+            if retired { pool.remove_confirmed(&[name]).await; }
+            output
+        }).await?
     }
 
     /// Run one task. The caller bounds it with its deadline; dropping the
@@ -227,25 +271,14 @@ impl Pool {
         }
     }
 
-    async fn run_stdin(&self, class: &JobClass, name: &str, input: &[u8]) -> Result<Vec<u8>> {
-        let mut child = Command::new(&self.docker)
-            .args(docker_run_argv(class, name))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdin = child.stdin.take().context("job stdin")?;
-        let (_, output) = tokio::try_join!(
-            async move { let r = stdin.write_all(input).await; drop(stdin); r },
-            child.wait_with_output(),
-        )?;
+    async fn run_stdin(self: &Arc<Self>, class: &JobClass, name: &str, input: &[u8]) -> Result<Vec<u8>> {
+        let output = self.docker_run(name, docker_run_argv(class, name), Some(input.to_vec())).await?;
         anyhow::ensure!(output.status.success(), "job container failed");
         Ok(output.stdout)
     }
 
-    async fn start_http(&self, class: &JobClass, name: &str, port: u16, health: Option<&str>) -> Result<u16> {
-        let out = Command::new(&self.docker).args(docker_run_argv(class, name)).output().await?;
+    async fn start_http(self: &Arc<Self>, class: &JobClass, name: &str, port: u16, health: Option<&str>) -> Result<u16> {
+        let out = self.docker_run(name, docker_run_argv(class, name), None).await?;
         anyhow::ensure!(out.status.success(), "job container did not start");
         let out = Command::new(&self.docker).args(["port", name, &format!("{port}/tcp")]).output().await?;
         let mapped = String::from_utf8_lossy(&out.stdout);

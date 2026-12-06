@@ -85,8 +85,9 @@ async fn cancelled_task_frees_its_reservation_and_removes_the_container() {
     let log = dir.path().join("log");
     let fake = dir.path().join("docker");
     std::fs::write(&fake, format!(
-        "#!/bin/sh\necho \"$1 $3\" >> {}\ncase \"$1\" in run) sleep 5;; esac\n",
-        log.display()
+        // `rm -f` kills the running "container", which ends its `docker run`.
+        "#!/bin/sh\necho \"$1 $3\" >> {log}\ncase \"$1\" in run) sleep 5 & echo $! > {log}.pid; wait;; rm) kill $(cat {log}.pid) 2>/dev/null; true;; esac\n",
+        log = log.display()
     )).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let pool = Pool::with_docker(BTreeMap::from([("slow".to_string(), class(6000))]),
