@@ -279,7 +279,7 @@ impl Pool {
                     // 4xx: the container is fine, the input is not; but only once the
                     // whole reply is read, so a half-sent body never meets the next task.
                     let drained = reply.bytes().await.is_ok();
-                    lease.remove = code >= 500 || !drained;
+                    lease.remove = !((400..500).contains(&code) && drained);
                     bail!("job container answered {code}");
                 }
                 let body = reply.bytes().await?.to_vec();

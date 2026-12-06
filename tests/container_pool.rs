@@ -127,3 +127,59 @@ async fn stdin_failure_still_waits_for_docker_run_to_exit() {
     assert!(calls.lines().skip(created + 1).any(|l| l == "rm"), "{calls}");
     assert_eq!(pool.queue_len(), 0);
 }
+
+#[tokio::test]
+async fn http_errors_keep_the_container_only_for_a_complete_4xx() {
+    // POST body picks the reply: "400" complete, "302" complete, "slow" a 400 whose body never ends.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let reply = if req.ends_with("slow") {
+                    "HTTP/1.1 400 Bad Request\r\ncontent-length: 100\r\n\r\npartial"
+                } else if req.ends_with("302") {
+                    "HTTP/1.1 302 Found\r\nlocation: /x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 400 Bad Request\r\ncontent-length: 3\r\nconnection: close\r\n\r\nbad"
+                };
+                let _ = s.write_all(reply.as_bytes()).await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let fake = dir.path().join("docker");
+    std::fs::write(&fake, format!(
+        "#!/bin/sh\necho \"$1 $3\" >> {}\ncase \"$1\" in port) echo 127.0.0.1:{port};; esac\n",
+        log.display()
+    )).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let classes = BTreeMap::from([("a".to_string(), http_class(1000, 80))]);
+    let pool = Pool::with_docker(classes, Budget { vram_mb: 8000, ram_mb: 1000 }, fake.to_str().unwrap().into());
+    let removed = |name: &str| std::fs::read_to_string(&log).unwrap().lines().any(|l| l == format!("rm {name}"));
+    let settle = || tokio::time::sleep(std::time::Duration::from_millis(300));
+
+    // Complete 4xx: the input was bad, the container stays warm.
+    assert!(pool.run("a", b"400").await.is_err());
+    settle().await;
+    assert_eq!(pool.warm_classes(), ["a"]);
+    assert!(!removed("meshjob-a-1"));
+
+    // Caller gives up while the 4xx body is still arriving: the container retires.
+    let slow = tokio::time::timeout(std::time::Duration::from_millis(300), pool.run("a", b"slow")).await;
+    assert!(slow.is_err());
+    settle().await;
+    assert!(removed("meshjob-a-1"), "{}", std::fs::read_to_string(&log).unwrap());
+
+    // 3xx is not a client error: the container retires too.
+    assert!(pool.run("a", b"302").await.is_err());
+    settle().await;
+    assert!(removed("meshjob-a-2"), "{}", std::fs::read_to_string(&log).unwrap());
+}
