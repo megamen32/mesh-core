@@ -276,7 +276,10 @@ impl Pool {
                     .send().await.map_err(|_| anyhow!("job container unreachable"))?;
                 if !reply.status().is_success() {
                     let code = reply.status().as_u16();
-                    lease.remove = code >= 500; // 4xx: the container is fine, the input is not.
+                    // 4xx: the container is fine, the input is not; but only once the
+                    // whole reply is read, so a half-sent body never meets the next task.
+                    let drained = reply.bytes().await.is_ok();
+                    lease.remove = code >= 500 || !drained;
                     bail!("job container answered {code}");
                 }
                 let body = reply.bytes().await?.to_vec();
