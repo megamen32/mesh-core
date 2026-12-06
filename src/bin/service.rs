@@ -221,8 +221,13 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
 }
 
 async fn response(stream: &mut UnixStream, status:&str, value:Value) -> Result<()> {
-    let body = serde_json::to_vec(&value)?;
-    if body.len() > 1024 * 1024 { return Err(anyhow!("response too large")); }
+    let mut body = serde_json::to_vec(&value)?;
+    let mut status = status;
+    // Task results may be as large as task inputs; everything else stays small.
+    if body.len() > MAX_TASK_INPUT / 3 * 4 + 64 * 1024 || (body.len() > 1024 * 1024 && value.get("result_base64").is_none()) {
+        status = "200 OK";
+        body = serde_json::to_vec(&json!({"status":"failed","error":"result too large"}))?;
+    }
     let header = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     stream.write_all(header.as_bytes()).await?; stream.write_all(&body).await?;
     stream.shutdown().await?;
@@ -301,7 +306,7 @@ async fn run_task(
                     let transport = transport.context("mesh unavailable")?;
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     let budget = first_response_cap.min(remaining / 4);
-                    let result = transport.run_task(node.parse()?, &task.task_id, &task.class, &input, budget).await;
+                    let result = transport.run_task(node.parse()?, &task.task_id, &task.class, &input, budget, remaining).await;
                     let observed = Instant::now();
                     let (outcome, error) = match &result {
                         Ok(_) => (Some(NodeAttempt::Success), ""),

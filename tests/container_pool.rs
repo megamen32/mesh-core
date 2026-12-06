@@ -78,3 +78,27 @@ async fn http_slots_stay_warm_and_swap_when_vram_is_short() {
     assert_eq!(runs, ["run meshjob-a-1", "run meshjob-b-2"], "{calls}");
     assert!(calls.lines().any(|l| l == "rm meshjob-a-1"), "{calls}");
 }
+
+#[tokio::test]
+async fn cancelled_task_frees_its_reservation_and_removes_the_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let fake = dir.path().join("docker");
+    std::fs::write(&fake, format!(
+        "#!/bin/sh\necho \"$1 $3\" >> {}\ncase \"$1\" in run) sleep 5;; esac\n",
+        log.display()
+    )).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pool = Pool::with_docker(BTreeMap::from([("slow".to_string(), class(6000))]),
+        Budget { vram_mb: 8000, ram_mb: 1000 }, fake.to_str().unwrap().into());
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(300), pool.run("slow", b"x")).await;
+    assert!(cut.is_err());
+    assert_eq!(pool.queue_len(), 0);
+    // The budget comes back once removal is confirmed, so the next task is admitted.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let second = tokio::time::timeout(std::time::Duration::from_millis(300), pool.run("slow", b"y")).await;
+    assert!(second.is_err(), "admitted and running, not refused");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.lines().any(|l| l == "rm meshjob-slow-1"), "{calls}");
+    assert!(calls.lines().any(|l| l == "run meshjob-slow-2"), "{calls}");
+}

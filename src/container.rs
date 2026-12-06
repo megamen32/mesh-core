@@ -29,34 +29,34 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-/// Releases a slot reservation even when the task future is dropped at its deadline.
-struct Lease<'a> {
-    pool: &'a Pool,
+/// Holds one task's claim on a slot. Dropping it (task done, failed, or its
+/// future cancelled at a deadline) either frees the claim or retires the
+/// container, so no path leaks a reservation.
+struct Lease {
+    pool: Arc<Pool>,
     name: String,
+    /// Retire the container on drop: not yet started, cold, or possibly
+    /// still working on a request nobody waits for.
     remove: bool,
 }
-impl Drop for Lease<'_> {
+impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = self.pool.state.lock().unwrap();
-        if self.remove {
-            state.slots.retain(|s| s.name != self.name);
-            // Best effort: a cold or failed container must not outlive its task.
-            let _ = std::process::Command::new(&self.pool.docker)
-                .args(["rm", "-f", &self.name])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        } else if let Some(slot) = state.slots.iter_mut().find(|s| s.name == self.name) {
-            slot.busy = slot.busy.saturating_sub(1);
-            slot.last_used_ms = now_ms();
+        {
+            let mut state = self.pool.state.lock().unwrap();
+            if let Some(slot) = state.slots.iter_mut().find(|s| s.name == self.name) {
+                slot.busy = slot.busy.saturating_sub(1);
+                slot.last_used_ms = now_ms();
+            }
         }
-        drop(state);
+        if self.remove {
+            self.pool.retire(vec![self.name.clone()]);
+        }
         self.pool.changed.notify_waiters();
     }
 }
 
-struct Waiting<'a>(&'a Pool, String);
-impl Drop for Waiting<'_> {
+struct Waiting(Arc<Pool>, String);
+impl Drop for Waiting {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
         if let Some(n) = state.waiting.get_mut(&self.1) { *n = n.saturating_sub(1); }
@@ -84,7 +84,8 @@ impl Pool {
     /// Classes with a running container on this host, advertised for stickiness.
     pub fn warm_classes(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
-        let mut warm: Vec<String> = state.slots.iter().filter(|s| s.port.is_some()).map(|s| s.class.clone()).collect();
+        let mut warm: Vec<String> = state.slots.iter()
+            .filter(|s| s.port.is_some() && !s.removing).map(|s| s.class.clone()).collect();
         warm.sort();
         warm.dedup();
         warm
@@ -114,25 +115,45 @@ impl Pool {
             tokio::time::sleep(Duration::from_secs(10)).await;
             let victims = {
                 let mut state = self.state.lock().unwrap();
-                let victims = plan_reap(&state.slots, &self.classes, now_ms());
-                state.slots.retain(|s| !victims.contains(&s.name));
+                let mut victims = plan_reap(&state.slots, &self.classes, now_ms());
+                victims.extend(state.slots.iter().filter(|s| s.removing).map(|s| s.name.clone()));
+                for slot in state.slots.iter_mut().filter(|s| victims.contains(&s.name)) { slot.removing = true; }
                 victims
             };
-            if !victims.is_empty() {
-                self.remove(&victims).await;
-                self.changed.notify_waiters();
-            }
+            self.remove_confirmed(&victims).await;
         }
     }
 
-    async fn remove(&self, names: &[String]) {
+    /// Mark slots as removing (they keep their resources) and remove them in
+    /// the background; the reaper retries failures.
+    fn retire(self: &Arc<Self>, names: Vec<String>) {
         if names.is_empty() { return; }
-        let _ = Command::new(&self.docker).arg("rm").arg("-f").args(names).output().await;
+        {
+            let mut state = self.state.lock().unwrap();
+            for slot in state.slots.iter_mut().filter(|s| names.contains(&s.name)) { slot.removing = true; }
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let pool = self.clone();
+            runtime.spawn(async move { pool.remove_confirmed(&names).await });
+        }
+    }
+
+    /// Remove containers; forget their slots only once docker confirms.
+    async fn remove_confirmed(&self, names: &[String]) -> bool {
+        if names.is_empty() { return true; }
+        let out = Command::new(&self.docker).arg("rm").arg("-f").args(names).output().await;
+        let ok = out.is_ok_and(|o| o.status.success() || String::from_utf8_lossy(&o.stderr).contains("No such container"));
+        if ok {
+            self.state.lock().unwrap().slots.retain(|s| !names.contains(&s.name));
+            self.changed.notify_waiters();
+        }
+        ok
     }
 
     /// Run one task. The caller bounds it with its deadline; dropping the
-    /// future releases the reservation and removes a cold container.
-    pub async fn run(&self, class_name: &str, input: &[u8]) -> Result<Vec<u8>> {
+    /// future releases the reservation and retires a container that may
+    /// still be working.
+    pub async fn run(self: &Arc<Self>, class_name: &str, input: &[u8]) -> Result<Vec<u8>> {
         let class = self.classes.get(class_name).context("unsupported task class")?;
         {
             let mut state = self.state.lock().unwrap();
@@ -140,8 +161,8 @@ impl Pool {
             if *waiting >= class.max_queue { bail!("job queue full"); }
             *waiting += 1;
         }
-        let waiting = Waiting(self, class_name.to_owned());
-        let (lease, start) = loop {
+        let waiting = Waiting(self.clone(), class_name.to_owned());
+        let (mut lease, evict, start) = loop {
             let notified = self.changed.notified();
             let decision = {
                 let mut state = self.state.lock().unwrap();
@@ -152,12 +173,12 @@ impl Pool {
                         Some((name, Vec::new(), false))
                     }
                     Admit::Start { evict } => {
-                        state.slots.retain(|s| !evict.contains(&s.name));
+                        for slot in state.slots.iter_mut().filter(|s| evict.contains(&s.name)) { slot.removing = true; }
                         state.serial += 1;
                         let name = container_name(class_name, state.serial);
                         state.slots.push(Slot {
                             class: class_name.to_owned(), name: name.clone(), vram_mb: class.vram_mb,
-                            ram_mb: class.ram_mb, busy: 1, last_used_ms: now_ms(), port: None,
+                            ram_mb: class.ram_mb, busy: 1, last_used_ms: now_ms(), port: None, removing: false,
                         });
                         Some((name, evict, true))
                     }
@@ -166,38 +187,42 @@ impl Pool {
                 }
             };
             match decision {
-                Some((name, evict, start)) => {
-                    self.remove(&evict).await;
-                    let cold = matches!(class.invoke, Invoke::Stdin { .. });
-                    break (Lease { pool: self, name, remove: cold }, start);
-                }
+                // The guard exists before any await, so cancellation releases it.
+                Some((name, evict, start)) => break (Lease { pool: self.clone(), name, remove: start }, evict, start),
                 None => notified.await,
             }
         };
         drop(waiting);
+        anyhow::ensure!(self.remove_confirmed(&evict).await, "could not unload idle job container");
         match &class.invoke {
-            Invoke::Stdin { .. } => self.run_stdin(class, &lease.name, input).await,
+            Invoke::Stdin { .. } => {
+                lease.remove = true; // Cold: the container never outlives its task.
+                self.run_stdin(class, &lease.name, input).await
+            }
             Invoke::Http { port, path, content_type, health_path, .. } => {
-                let mut lease = lease;
                 if start {
-                    lease.remove = true; // A failed start must not leave a slot behind.
                     let host_port = self.start_http(class, &lease.name, *port, health_path.as_deref()).await?;
                     if let Some(slot) = self.state.lock().unwrap().slots.iter_mut().find(|s| s.name == lease.name) {
                         slot.port = Some(host_port);
                     }
-                    lease.remove = false;
                 }
                 let host_port = self.state.lock().unwrap().slots.iter()
                     .find(|s| s.name == lease.name).and_then(|s| s.port).context("job slot lost")?;
+                // Until the reply is in, a dropped or failed request retires the container.
+                lease.remove = true;
                 let reply = self.http
                     .post(format!("http://127.0.0.1:{host_port}{path}"))
                     .header("content-type", content_type.as_str())
                     .body(input.to_vec())
                     .send().await.map_err(|_| anyhow!("job container unreachable"))?;
                 if !reply.status().is_success() {
-                    bail!("job container answered {}", reply.status().as_u16());
+                    let code = reply.status().as_u16();
+                    lease.remove = code >= 500; // 4xx: the container is fine, the input is not.
+                    bail!("job container answered {code}");
                 }
-                Ok(reply.bytes().await?.to_vec())
+                let body = reply.bytes().await?.to_vec();
+                lease.remove = false;
+                Ok(body)
             }
         }
     }

@@ -374,6 +374,7 @@ impl MeshTransport {
             started,
             executors.clone(),
             std::sync::Arc::new(crate::named_service::Services::new(config.services.clone(),config.peers.iter().map(|p| p.node_id).collect())),
+            std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),
         ));
         Ok(Self {
             relay_usage,
@@ -801,8 +802,10 @@ async fn accept_loop(
     started: Instant,
     executors: std::sync::Arc<crate::container::Executors>,
     services: std::sync::Arc<crate::named_service::Services>,
+    task_peers: std::sync::Arc<std::collections::BTreeSet<EndpointId>>,
 ) {
     while let Some(incoming) = ep.accept().await {
+        let task_peers = task_peers.clone();
         let gossip = gossip.clone();
         let status = status.clone();
         let services = services.clone();
@@ -814,6 +817,7 @@ async fn accept_loop(
                 let conn = conn.clone();
                 let services = services.clone();
                 let executors = executors.clone();
+                let task_peers = task_peers.clone();
                 let mut snapshot = *status.borrow();
                 snapshot.uptime_s = started.elapsed().as_secs();
                 tokio::spawn(async move {
@@ -841,11 +845,18 @@ async fn accept_loop(
                         send.finish()?;
                     }
                     if frame[0] == TASK {
-                        let request = recv.read_to_end(32 * 1024 * 1024 + 4096).await?;
+                        ensure!(task_peers.contains(&conn.remote_id()), "unlisted task caller");
+                        let request = recv.read_to_end(TASK_WIRE_LIMIT).await?;
                         let request: TaskWire = serde_json::from_slice(&request)?;
                         // JSON whitespace acknowledges receipt without changing the reply format.
                         send.write_all(b" ").await?;
-                        let result = executors.run(&request.class, &request.input).await?;
+                        // Stop waiting (and give up the queue position) once the caller
+                        // cannot use the result any more.
+                        let run = timeout(worker_deadline(request.deadline_ms), executors.run(&request.class, &request.input));
+                        let result = tokio::select! {
+                            result = run => result.map_err(|_| anyhow::anyhow!("task deadline exceeded"))??,
+                            _ = send.stopped() => anyhow::bail!("task caller left"),
+                        };
                         let reply = TaskWireReply { task_id: request.task_id, result };
                         send.write_all(&serde_json::to_vec(&reply)?).await?;
                         send.finish()?;
@@ -859,7 +870,23 @@ async fn accept_loop(
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
-struct TaskWire { task_id: String, class: String, input: Vec<u8> }
+struct TaskWire {
+    task_id: String,
+    class: String,
+    input: Vec<u8>,
+    /// Caller's remaining budget; older callers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_ms: Option<u64>,
+}
+
+/// Task bytes travel as a JSON number array: up to four bytes per input byte.
+const TASK_WIRE_LIMIT: usize = 4 * 32 * 1024 * 1024 + 4096;
+const DEFAULT_WORKER_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_WORKER_DEADLINE: Duration = Duration::from_secs(3600);
+
+fn worker_deadline(deadline_ms: Option<u64>) -> Duration {
+    deadline_ms.map_or(DEFAULT_WORKER_DEADLINE, Duration::from_millis).min(MAX_WORKER_DEADLINE)
+}
 #[derive(serde::Deserialize, serde::Serialize)]
 struct TaskWireReply { task_id: String, result: Vec<u8> }
 
@@ -895,6 +922,7 @@ impl MeshTransport {
         class: &str,
         input: &[u8],
         first_response_budget: Duration,
+        deadline: Duration,
     ) -> std::result::Result<Vec<u8>, TaskDispatchError> {
         let start = async {
             let conn = self.connect_with_routes(node_id, &[], false).await?;
@@ -904,6 +932,7 @@ impl MeshTransport {
                 task_id: task_id.into(),
                 class: class.into(),
                 input: input.to_vec(),
+                deadline_ms: Some(deadline.as_millis() as u64),
             })?).await?;
             send.finish()?;
             let mut first = [0];
@@ -914,7 +943,7 @@ impl MeshTransport {
             .await
             .map_err(|_| TaskDispatchError::FirstResponseTimeout)?
             .map_err(|_| TaskDispatchError::Unreachable)?;
-        let mut bytes = recv.read_to_end(32 * 1024 * 1024 + 4096).await
+        let mut bytes = recv.read_to_end(TASK_WIRE_LIMIT).await
             .map_err(|error| match error {
                 ReadToEndError::Read(ReadError::ConnectionLost(_)) => TaskDispatchError::Unreachable,
                 _ => TaskDispatchError::InvalidResponse,

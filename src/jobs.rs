@@ -79,6 +79,8 @@ pub struct Slot {
     pub last_used_ms: u64,
     /// Host port for HTTP slots once known.
     pub port: Option<u16>,
+    /// Being removed: still holds its resources until docker confirms.
+    pub removing: bool,
 }
 
 /// What the host may hand out to job containers.
@@ -121,13 +123,13 @@ pub fn plan_admit(class_name: &str, class: &JobClass, slots: &[Slot], budget: Bu
     }
     if let Some(slot) = slots
         .iter()
-        .filter(|s| s.class == class_name && s.port.is_some() && s.busy < class.concurrency.max(1))
+        .filter(|s| s.class == class_name && s.port.is_some() && !s.removing && s.busy < class.concurrency.max(1))
         .filter(|_| matches!(class.invoke, Invoke::Http { .. }))
         .min_by_key(|s| (s.busy, s.name.clone()))
     {
         return Admit::Use { name: slot.name.clone() };
     }
-    let mut idle: Vec<&Slot> = slots.iter().filter(|s| s.busy == 0).collect();
+    let mut idle: Vec<&Slot> = slots.iter().filter(|s| s.busy == 0 && !s.removing).collect();
     idle.sort_by_key(|s| (s.class == class_name, s.last_used_ms, s.name.clone()));
     let (taken, evict) = idle.into_iter().fold((used(slots), Vec::new()), |(taken, mut evict), victim| {
         if fits(budget, taken, class) { return (taken, evict); }
@@ -141,7 +143,7 @@ pub fn plan_admit(class_name: &str, class: &JobClass, slots: &[Slot], budget: Bu
 pub fn plan_reap(slots: &[Slot], classes: &BTreeMap<String, JobClass>, now_ms: u64) -> Vec<String> {
     slots
         .iter()
-        .filter(|s| s.busy == 0)
+        .filter(|s| s.busy == 0 && !s.removing)
         .filter(|s| {
             let limit = classes.get(&s.class).map_or(0, |c| c.idle_unload_s);
             now_ms.saturating_sub(s.last_used_ms) >= limit * 1000
@@ -214,7 +216,7 @@ mod tests {
         }
     }
     fn slot(class: &str, name: &str, vram: u64, busy: u32, last: u64) -> Slot {
-        Slot { class: class.into(), name: name.into(), vram_mb: vram, ram_mb: 0, busy, last_used_ms: last, port: Some(1) }
+        Slot { class: class.into(), name: name.into(), vram_mb: vram, ram_mb: 0, busy, last_used_ms: last, port: Some(1), removing: false }
     }
     const GPU: Budget = Budget { vram_mb: 12_000, ram_mb: 64_000 };
 
@@ -241,6 +243,14 @@ mod tests {
     fn least_recently_used_goes_first_and_only_as_needed() {
         let slots = [slot("a", "old", 4000, 0, 1), slot("b", "new", 4000, 0, 9), slot("c", "busy", 3000, 1, 0)];
         assert_eq!(plan_admit("x", &http(4000), &slots, GPU), Admit::Start { evict: vec!["old".into()] });
+    }
+
+    #[test]
+    fn removing_slot_still_holds_its_memory() {
+        let gone = Slot { removing: true, ..slot("gemma", "g", 9000, 0, 5) };
+        assert_eq!(plan_admit("embed", &http(5000), &[gone.clone()], GPU), Admit::Wait);
+        assert_eq!(plan_admit("gemma", &http(9000), &[gone.clone()], GPU), Admit::Wait);
+        assert!(plan_reap(&[gone], &BTreeMap::from([("gemma".to_string(), http(1))]), u64::MAX).is_empty());
     }
 
     #[test]

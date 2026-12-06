@@ -24,8 +24,9 @@ invoke = { kind = "stdin" }   # docker run --rm -i --network none, stdin -> stdo
 ```
 
 Optional per class: `ram_mb`, `concurrency` (tasks per warm container, default
-1), `max_queue` (default 16), `startup_s` (default 300), `docker_args`, `env`,
-`args`. Set `task_max_deadline_s` (default 30) for long speech or LLM tasks.
+1), `max_queue` (default 16), `startup_s` (default 300), `docker_args`, `env`.
+Command arguments go inside `invoke`, e.g.
+`invoke = { kind = "stdin", args = ["tr", "a-z", "A-Z"] }`. Set `task_max_deadline_s` (default 30) for long speech or LLM tasks.
 
 ## Behaviour
 
@@ -36,6 +37,14 @@ Optional per class: `ram_mb`, `concurrency` (tasks per warm container, default
   least recently used first. Busy containers are never stopped: the task waits
   in this host's queue. This lets models that do not fit together (gemma and
   embeddings, diarization and STT) take turns on one GPU.
+- A container whose task failed, timed out or was abandoned by its caller is
+  removed, because the pool cannot know whether it is still computing. With
+  `concurrency` above 1 this also aborts its other in-flight tasks; their
+  callers see a failure and retry like any `Unknown` outcome.
+- An unloaded container keeps its VRAM/RAM reserved until `docker rm`
+  succeeds; failed removals are retried by the reaper.
+- Workers accept tasks only from roster peers and stop waiting (and free the
+  queue position) when the caller's deadline passes or the caller disconnects.
 - Idle containers past `idle_unload_s` are unloaded. Containers labelled
   `mesh-core.job=1` left by an earlier process are removed at start.
 - Load gossip carries `classes_supported`, `queue_len` (waiting + running) and
