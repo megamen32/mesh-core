@@ -65,10 +65,14 @@ impl Drop for Waiting<'_> {
 
 impl Pool {
     pub fn new(classes: BTreeMap<String, JobClass>, budget: Budget) -> Arc<Self> {
+        Self::with_docker(classes, budget, std::env::var("MESH_DOCKER").unwrap_or_else(|_| "docker".into()))
+    }
+
+    pub fn with_docker(classes: BTreeMap<String, JobClass>, budget: Budget, docker: String) -> Arc<Self> {
         Arc::new(Self {
             classes,
             budget,
-            docker: std::env::var("MESH_DOCKER").unwrap_or_else(|_| "docker".into()),
+            docker,
             state: Mutex::default(),
             changed: Notify::new(),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
