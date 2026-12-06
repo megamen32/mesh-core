@@ -880,7 +880,9 @@ struct TaskWire {
 }
 
 /// Task bytes travel as a JSON number array: up to four bytes per input byte.
-const TASK_WIRE_LIMIT: usize = 4 * 32 * 1024 * 1024 + 4096;
+/// The 64 KiB headroom covers metadata even fully escaped (task_id 512 and
+/// class 256 bytes at up to 6 bytes each as `\uXXXX`).
+const TASK_WIRE_LIMIT: usize = 4 * 32 * 1024 * 1024 + 64 * 1024;
 const DEFAULT_WORKER_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_WORKER_DEADLINE: Duration = Duration::from_secs(3600);
 
