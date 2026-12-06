@@ -280,7 +280,7 @@ impl Pool {
                     // whole reply is read, so a half-sent body never meets the next task.
                     // Other failures retire at once, so the caller still has time to try another node.
                     if (400..500).contains(&code) {
-                        lease.remove = !drain(reply).await;
+                        lease.remove = !tokio::time::timeout(Duration::from_secs(5), drain(reply)).await.unwrap_or(false);
                     }
                     bail!("job container answered {code}");
                 }
@@ -352,7 +352,7 @@ impl Executors {
     }
 }
 
-/// Reads and discards an error reply, up to 1 MiB; true only when it ended cleanly.
+/// Reads and discards an error reply, up to 1 MiB (callers also bound it to 5 s); true only when it ended cleanly.
 async fn drain(mut reply: reqwest::Response) -> bool {
     let mut left: usize = 1 << 20;
     loop {
