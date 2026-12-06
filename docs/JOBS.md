@@ -31,8 +31,10 @@ Command arguments go inside `invoke`, e.g.
 ## Behaviour
 
 - `http` classes start once and stay warm; each task is one POST to the
-  container's loopback port. `stdin` classes are cold per task and have no
-  network.
+  container's loopback port. The reply must come when the work is done: the
+  pool treats any 2xx as the finished result and reuses or unloads the slot
+  right after it, so images must not answer 202 and keep working. `stdin`
+  classes are cold per task and have no network.
 - When a new class does not fit `job_budget`, idle containers are unloaded,
   least recently used first. Busy containers are never stopped: the task waits
   in this host's queue. This lets models that do not fit together (gemma and
@@ -69,6 +71,11 @@ be allowed to run docker.
   `docker rm -f $(docker ps -aq --filter label=mesh-core.job=1)`.
 - HTTP job ports are published on 127.0.0.1 only. Any local process can reach
   them, bypassing the queue; images that must not be called directly need
-  their own access control.
+  their own access control. A warm slot remembers its host port, not the
+  container's identity; a container stopped outside meshd is noticed only
+  when a request to it fails.
+- The pool's reaper and load updater live as long as the process. meshd
+  exits with its transport; an embedding program that closes the transport
+  but keeps its runtime should not start a second pool in the same process.
 - A task frame can be up to ~128 MiB on the wire (JSON byte array), accepted
   only from roster peers.

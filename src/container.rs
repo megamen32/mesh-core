@@ -278,8 +278,10 @@ impl Pool {
                     let code = reply.status().as_u16();
                     // 4xx: the container is fine, the input is not; but only once the
                     // whole reply is read, so a half-sent body never meets the next task.
-                    let drained = reply.bytes().await.is_ok();
-                    lease.remove = !((400..500).contains(&code) && drained);
+                    // Other failures retire at once, so the caller still has time to try another node.
+                    if (400..500).contains(&code) {
+                        lease.remove = !drain(reply).await;
+                    }
                     bail!("job container answered {code}");
                 }
                 let body = reply.bytes().await?.to_vec();
@@ -347,5 +349,17 @@ impl Executors {
         }
         let argv = self.argv.get(class).context("unsupported task class")?;
         crate::iroh_transport::run_executor(argv, input).await
+    }
+}
+
+/// Reads and discards an error reply, up to 1 MiB; true only when it ended cleanly.
+async fn drain(mut reply: reqwest::Response) -> bool {
+    let mut left: usize = 1 << 20;
+    loop {
+        match reply.chunk().await {
+            Ok(None) => return true,
+            Ok(Some(c)) if c.len() <= left => left -= c.len(),
+            _ => return false,
+        }
     }
 }
