@@ -284,7 +284,7 @@ impl Pool {
                     }
                     bail!("job container answered {code}");
                 }
-                let body = reply.bytes().await?.to_vec();
+                let body = read_capped(reply, MAX_RESULT).await?;
                 lease.remove = false;
                 Ok(body)
             }
@@ -350,6 +350,19 @@ impl Executors {
         let argv = self.argv.get(class).context("unsupported task class")?;
         crate::iroh_transport::run_executor(argv, input).await
     }
+}
+
+/// Largest result a job may return; matches the task input limit.
+const MAX_RESULT: usize = 32 << 20;
+
+/// Reads a reply into memory, failing (and so retiring the container) past `cap` bytes.
+async fn read_capped(mut reply: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(c) = reply.chunk().await? {
+        anyhow::ensure!(body.len() + c.len() <= cap, "job result larger than {cap} bytes");
+        body.extend_from_slice(&c);
+    }
+    Ok(body)
 }
 
 /// Reads and discards an error reply, up to 1 MiB (callers also bound it to 5 s); true only when it ended cleanly.
