@@ -244,7 +244,9 @@ async fn run_task(
 ) -> Option<Result<Value>> {
     let request: TaskRunRequest = serde_json::from_slice(body).ok()?;
     let task = request.task;
-    if task.task_id.is_empty() || task.class.is_empty() || task.deadline_s == 0 {
+    // Bounded metadata keeps every admitted task inside the TASK wire limit.
+    if task.task_id.is_empty() || task.class.is_empty() || task.deadline_s == 0
+        || task.task_id.len() > 512 || task.class.len() > 256 {
         return None;
     }
     let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
