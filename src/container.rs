@@ -71,7 +71,10 @@ impl Drop for Waiting {
 
 impl Pool {
     pub fn new(classes: BTreeMap<String, JobClass>, budget: Budget) -> Arc<Self> {
-        Self::with_docker(classes, budget, std::env::var("MESH_DOCKER").unwrap_or_else(|_| "docker".into()))
+        let pool = Self::with_docker(classes, budget, std::env::var("MESH_DOCKER").unwrap_or_else(|_| "docker".into()));
+        // Names never repeat across restarts, so a pool cannot remove a container it did not create.
+        pool.state.lock().unwrap().serial = now_ms().saturating_mul(1000);
+        pool
     }
 
     pub fn with_docker(classes: BTreeMap<String, JobClass>, budget: Budget, docker: String) -> Arc<Self> {
@@ -81,7 +84,7 @@ impl Pool {
             docker,
             state: Mutex::default(),
             changed: Notify::new(),
-            http: reqwest::Client::builder().no_proxy().build().expect("http client"),
+            http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),
         })
     }
 
