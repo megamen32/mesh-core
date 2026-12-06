@@ -59,6 +59,19 @@ pub struct Config {
     pub leader: crate::leader::Settings,
     #[serde(default)]
     pub executors: std::collections::BTreeMap<String, Vec<String>>,
+    /// Containerized job classes this host serves (see `jobs`).
+    #[serde(default)]
+    pub jobs: std::collections::BTreeMap<String, crate::jobs::JobClass>,
+    /// Share of this host given to job containers.
+    #[serde(default)]
+    pub job_budget: JobBudget,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct JobBudget { pub vram_mb: u64, pub ram_mb: u64 }
+impl Default for JobBudget {
+    fn default() -> Self { Self { vram_mb: 0, ram_mb: 16 * 1024 } }
 }
 
 impl Default for Config {
@@ -79,6 +92,8 @@ impl Default for Config {
             load_interval_secs: 5.try_into().unwrap(),
             leader: Default::default(),
             executors: std::collections::BTreeMap::new(),
+            jobs: std::collections::BTreeMap::new(),
+            job_budget: JobBudget::default(),
         }
     }
 }
@@ -230,7 +245,7 @@ pub struct MeshTransport {
     status: watch::Sender<Status>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
-    executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    pub executors: std::sync::Arc<crate::container::Executors>,
     active_relay: Option<watch::Receiver<RelayUrl>>,
     accept: JoinHandle<()>,
     policy: Option<JoinHandle<()>>,
@@ -324,7 +339,11 @@ impl MeshTransport {
             uptime_s: 0,
             load: Load::default(),
         });
-        let executors = std::sync::Arc::new(config.executors.clone());
+        let executors = std::sync::Arc::new(crate::container::Executors::new(
+            config.executors.clone(),
+            config.jobs.clone(),
+            crate::jobs::Budget { vram_mb: config.job_budget.vram_mb, ram_mb: config.job_budget.ram_mb },
+        ));
         let load_gossip = std::sync::Arc::new(crate::load_gossip::LoadGossip::new(
             endpoint.id(),
             config.peers.iter().map(|p| p.node_id).filter(|id| {
@@ -334,7 +353,20 @@ impl MeshTransport {
             }),
             Duration::from_secs(config.load_interval_secs.get()),
         ));
-        load_gossip.set_classes_supported(executors.keys().cloned().collect());
+        load_gossip.set_classes_supported(executors.classes());
+        if let Some(pool) = executors.pool.clone() {
+            pool.cleanup_orphans().await;
+            tokio::spawn(pool.clone().reap_loop());
+            let gossip = load_gossip.clone();
+            let period = Duration::from_secs(config.load_interval_secs.get());
+            tokio::spawn(async move {
+                loop {
+                    gossip.set_queue_len(pool.queue_len());
+                    gossip.set_warm_classes(pool.warm_classes());
+                    tokio::time::sleep(period).await;
+                }
+            });
+        }
         let accept = tokio::spawn(accept_loop(
             endpoint.clone(),
             load_gossip.clone(),
@@ -767,7 +799,7 @@ async fn accept_loop(
     gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     status: watch::Receiver<Status>,
     started: Instant,
-    executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    executors: std::sync::Arc<crate::container::Executors>,
     services: std::sync::Arc<crate::named_service::Services>,
 ) {
     while let Some(incoming) = ep.accept().await {
@@ -813,8 +845,7 @@ async fn accept_loop(
                         let request: TaskWire = serde_json::from_slice(&request)?;
                         // JSON whitespace acknowledges receipt without changing the reply format.
                         send.write_all(b" ").await?;
-                        let argv = executors.get(&request.class).context("unsupported task class")?;
-                        let result = run_executor(argv, &request.input).await?;
+                        let result = executors.run(&request.class, &request.input).await?;
                         let reply = TaskWireReply { task_id: request.task_id, result };
                         send.write_all(&serde_json::to_vec(&reply)?).await?;
                         send.finish()?;

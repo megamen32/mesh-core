@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::Semaphore, time::{timeout, timeout_at}};
 use mesh_core::iroh_transport::{run_executor, MeshTransport, TaskDispatchError};
+use mesh_core::jobs::{order_candidates, Candidate};
 
 const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
 
@@ -24,7 +25,14 @@ struct ExecutorConfig {
     task_first_response_ms: u32,
     #[serde(default = "default_cooldown_ms")]
     task_cooldown_ms: u32,
+    /// Upper bound for a task's `deadline_s` (speech and LLM jobs need minutes).
+    #[serde(default = "default_max_deadline_s")]
+    task_max_deadline_s: u64,
 }
+
+fn default_max_deadline_s() -> u64 { 30 }
+/// Node that last completed each class: repeats stay there while it serves.
+type Sticky = Mutex<std::collections::HashMap<String, String>>;
 
 fn default_first_response_ms() -> u32 { 1500 }
 fn default_cooldown_ms() -> u32 { 30_000 }
@@ -35,6 +43,7 @@ impl Default for ExecutorConfig {
             executors: Default::default(),
             task_first_response_ms: default_first_response_ms(),
             task_cooldown_ms: default_cooldown_ms(),
+            task_max_deadline_s: default_max_deadline_s(),
         }
     }
 }
@@ -104,7 +113,7 @@ fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
     }
 }
 
-async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>) -> Result<()> {
+async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
     let peer_uid = stream.peer_cred()?.uid();
@@ -180,7 +189,8 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     }
     anyhow::ensure!(method == "POST", "unsupported method");
     let length = length.ok_or_else(|| anyhow!("content length required"))?;
-    if length > 128 * 1024 || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
+    let limit = if path == "/v1/task/run" { MAX_TASK_INPUT / 3 * 4 + 64 * 1024 } else { 128 * 1024 };
+    if length > limit || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
     // Never include input, credentials, URLs or parser messages in a public error.
     if path == "/v1/send" {
@@ -197,7 +207,7 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
         };
     }
     let task_value = if path == "/v1/task/run" {
-        run_task(&body, &config, &local_id, transport.as_ref().as_deref(), &health).await
+        run_task(&body, &config, &local_id, transport.as_ref().as_deref(), &health, &sticky).await
     } else { None };
     let (status, value) = match task_value {
         Some(Ok(value)) => ("200 OK", value),
@@ -225,6 +235,7 @@ async fn run_task(
     local_id: &str,
     transport: Option<&MeshTransport>,
     health: &Mutex<NodeHealth>,
+    sticky: &Sticky,
 ) -> Option<Result<Value>> {
     let request: TaskRunRequest = serde_json::from_slice(body).ok()?;
     let task = request.task;
@@ -234,17 +245,26 @@ async fn run_task(
     let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
     if input.len() > MAX_TASK_INPUT { return Some(Err(anyhow!("task input too large"))); }
     let deadline = tokio::time::Instant::now()
-        + Duration::from_secs(task.deadline_s.min(30));
+        + Duration::from_secs(task.deadline_s.min(config.task_max_deadline_s));
     let cooldown = Duration::from_millis(config.task_cooldown_ms.into());
     let first_response_cap = Duration::from_millis(config.task_first_response_ms.into());
     let mut nodes = Vec::new();
     if let Some(transport) = transport.filter(|_| request.mode != Mode::Embedded) {
         let local = transport.node_id();
-        let mut candidates: Vec<iroh::EndpointId> = transport.load_gossip.table.snapshot()
+        let capable: Vec<Candidate> = transport.load_gossip.table.snapshot()
             .into_iter()
             .filter(|(load, _, stale)| !stale && load.classes_supported.contains(&task.class))
-            .filter_map(|(load, _, _)| load.node_id.parse().ok())
-            .filter(|node| *node != local)
+            .filter(|(load, _, _)| load.node_id != local.to_string())
+            .map(|(load, _, _)| Candidate {
+                warm: load.warm_classes.contains(&task.class),
+                queue_len: load.queue_len,
+                node_id: load.node_id,
+            })
+            .collect();
+        let preferred = sticky.lock().unwrap().get(&task.class).cloned();
+        let mut candidates: Vec<iroh::EndpointId> = order_candidates(&capable, preferred.as_deref())
+            .into_iter()
+            .filter_map(|node| node.parse().ok())
             .collect();
         for peer in transport.peer_ids() {
             if peer != local && !candidates.contains(&peer) {
@@ -266,8 +286,14 @@ async fn run_task(
             );
             match step {
                 Step::RunLocal => {
-                    let argv = config.executors.get(&task.class).context("no local executor")?;
-                    let result = run_executor(argv, &input).await.map_err(|_| anyhow!("executor failed"))?;
+                    let result = match transport {
+                        Some(mesh) => mesh.executors.run(&task.class, &input).await,
+                        None => {
+                            let argv = config.executors.get(&task.class).context("no local executor")?;
+                            run_executor(argv, &input).await
+                        }
+                    };
+                    let result = result.map_err(|e| anyhow!("executor failed: {e}"))?;
                     return task_response(&result, local_id);
                 }
                 Step::Fail { reason } => return Err(anyhow!(last_error.unwrap_or(reason))),
@@ -292,6 +318,7 @@ async fn run_task(
                         *health = update_health(&health, &[(node.clone(), observed, outcome)], observed, cooldown);
                     }
                     if let Ok(result) = result {
+                        sticky.lock().unwrap().insert(task.class.clone(), node.clone());
                         return task_response(&result, &node);
                     }
                     last_error = Some(error.to_owned());
@@ -345,6 +372,8 @@ fn serve(socket:PathBuf, config:ExecutorConfig, mesh:Option<mesh_core::iroh_tran
         return Err(anyhow!("task_first_response_ms must be positive"));
     }
     let health = Arc::new(Mutex::new(NodeHealth::new()));
+    let sticky: Arc<Sticky> = Arc::default();
+    let request_budget = Duration::from_secs(config.task_max_deadline_s.max(25) + 5);
     let local_id = Arc::new(std::env::var("MESH_NODE_ID").unwrap_or_else(|_| "local".into()));
     let parent = socket.parent().ok_or_else(|| anyhow!("private parent required"))?;
     let metadata = std::fs::symlink_metadata(parent)?;
@@ -393,9 +422,10 @@ fn serve(socket:PathBuf, config:ExecutorConfig, mesh:Option<mesh_core::iroh_tran
                 let transport = transport.clone();
                 let health = health.clone();
                 let view = view.clone();
+                let sticky = sticky.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(Duration::from_secs(30), handle(stream, uid, config, local_id, transport, health, view)).await;
+                    let _ = timeout(request_budget, handle(stream, uid, config, local_id, transport, health, view, sticky)).await;
                 });
             }
             #[allow(unreachable_code)]
@@ -424,7 +454,7 @@ mod tests {
         let caller = stream.peer_cred().unwrap().uid();
         if caller == 0 { return; } // Root is explicitly allowed for every owner.
         let result = handle(stream, caller ^ 1, Arc::default(), Arc::default(),
-            Arc::new(None), Arc::default(), Arc::default()).await;
+            Arc::new(None), Arc::default(), Arc::default(), Arc::default()).await;
         assert_eq!(result.unwrap_err().to_string(), "foreign Unix peer");
     }
     #[test]

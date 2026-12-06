@@ -1,0 +1,51 @@
+# Containerized job classes
+
+A host can serve task classes from container images instead of local argv
+executors. Classes travel through the existing `/v1/task/run` path: the caller
+picks a node from load gossip, the node runs the class from its own queue.
+
+## Host configuration (meshd TOML)
+
+```toml
+[job_budget]            # share of this host given to job containers
+vram_mb = 11000
+ram_mb = 24000
+
+[jobs."stt:whisper"]
+image = "ghcr.io/example/whisper:gpu"
+vram_mb = 6000
+idle_unload_s = 900     # unload after 15 idle minutes
+invoke = { kind = "http", port = 9000, path = "/asr", health_path = "/health" }
+
+[jobs."ocr:image"]
+image = "ghcr.io/example/ocr:cpu"
+ram_mb = 2048
+invoke = { kind = "stdin" }   # docker run --rm -i --network none, stdin -> stdout
+```
+
+Optional per class: `ram_mb`, `concurrency` (tasks per warm container, default
+1), `max_queue` (default 16), `startup_s` (default 300), `docker_args`, `env`,
+`args`. Set `task_max_deadline_s` (default 30) for long speech or LLM tasks.
+
+## Behaviour
+
+- `http` classes start once and stay warm; each task is one POST to the
+  container's loopback port. `stdin` classes are cold per task and have no
+  network.
+- When a new class does not fit `job_budget`, idle containers are unloaded,
+  least recently used first. Busy containers are never stopped: the task waits
+  in this host's queue. This lets models that do not fit together (gemma and
+  embeddings, diarization and STT) take turns on one GPU.
+- Idle containers past `idle_unload_s` are unloaded. Containers labelled
+  `mesh-core.job=1` left by an earlier process are removed at start.
+- Load gossip carries `classes_supported`, `queue_len` (waiting + running) and
+  `warm_classes`. Callers try the node that last served the class first
+  (sticky), then warm nodes, then shorter queues. A failed node falls to the
+  existing cooldown and retry rules.
+
+All decisions are pure functions in `src/jobs.rs`; `src/container.rs` only runs
+docker and HTTP. Duplicate execution stays possible (see TASKS.md): `task_id`
+is the idempotency key.
+
+The binary uses `docker` from PATH, or `MESH_DOCKER`. The service account must
+be allowed to run docker.

@@ -39,6 +39,9 @@ impl LoadGossip {
     pub fn set_queue_len(&self, len: u32) {
         self.collector.lock().unwrap().set_queue_len(len);
     }
+    pub fn set_warm_classes(&self, classes: Vec<String>) {
+        self.collector.lock().unwrap().set_warm_classes(classes);
+    }
     pub fn set_classes_supported(&self, classes: Vec<String>) {
         self.collector
             .lock()

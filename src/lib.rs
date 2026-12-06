@@ -5,6 +5,9 @@ pub mod topology_cache;
 pub mod request;
 pub mod placement;
 pub mod task;
+pub mod jobs;
+#[cfg(feature = "transport-iroh")]
+pub mod container;
 
 #[cfg(feature = "transport")]
 pub mod transport;
