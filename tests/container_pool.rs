@@ -103,3 +103,27 @@ async fn cancelled_task_frees_its_reservation_and_removes_the_container() {
     assert!(calls.lines().any(|l| l == "rm meshjob-slow-1"), "{calls}");
     assert!(calls.lines().any(|l| l == "run meshjob-slow-2"), "{calls}");
 }
+
+#[tokio::test]
+async fn stdin_failure_still_waits_for_docker_run_to_exit() {
+    // The CLI closes stdin at once (the write fails), then "creates" the container later.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let fake = dir.path().join("docker");
+    std::fs::write(&fake, format!(
+        "#!/bin/sh\ncase \"$1\" in run) exec 0<&-; sleep 0.3; echo created >> {log};; rm) echo rm >> {log};; esac\n",
+        log = log.display()
+    )).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pool = Pool::with_docker(BTreeMap::from([("up".to_string(), class(1))]),
+        Budget { vram_mb: 8000, ram_mb: 1000 }, fake.to_str().unwrap().into());
+    let result = pool.run("up", &vec![b'x'; 4 * 1024 * 1024]).await;
+    assert!(result.is_err());
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let created = calls.lines().position(|l| l == "created").expect("docker run finished");
+    // The slot is retired only after the run exited, so removal follows creation.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.lines().skip(created + 1).any(|l| l == "rm"), "{calls}");
+    assert_eq!(pool.queue_len(), 0);
+}
