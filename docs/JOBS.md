@@ -38,9 +38,9 @@ Command arguments go inside `invoke`, e.g.
   in this host's queue. This lets models that do not fit together (gemma and
   embeddings, diarization and STT) take turns on one GPU.
 - A container whose task failed, timed out or was abandoned by its caller is
-  removed, because the pool cannot know whether it is still computing. With
-  `concurrency` above 1 this also aborts its other in-flight tasks; their
-  callers see a failure and retry like any `Unknown` outcome.
+  removed, because the pool cannot know whether it is still computing. It
+  takes no new tasks from then on and is removed once its other in-flight
+  tasks (with `concurrency` above 1) have finished.
 - An unloaded container keeps its VRAM/RAM reserved until `docker rm`
   succeeds; failed removals are retried by the reaper.
 - Workers accept tasks only from roster peers and stop waiting (and free the

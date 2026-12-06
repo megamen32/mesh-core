@@ -44,14 +44,17 @@ struct Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        {
+        // One lock: no other request can pick the slot between release and retirement.
+        let drained = {
             let mut state = self.pool.state.lock().unwrap();
-            if let Some(slot) = state.slots.iter_mut().find(|s| s.name == self.name) {
+            state.slots.iter_mut().find(|s| s.name == self.name).is_some_and(|slot| {
                 slot.busy = slot.busy.saturating_sub(1);
                 slot.last_used_ms = now_ms();
-            }
-        }
-        if self.remove {
+                slot.removing |= self.remove;
+                slot.removing && slot.busy == 0
+            })
+        };
+        if drained {
             self.pool.retire(vec![self.name.clone()]);
         }
         self.pool.changed.notify_waiters();
@@ -119,7 +122,7 @@ impl Pool {
             let victims = {
                 let mut state = self.state.lock().unwrap();
                 let mut victims = plan_reap(&state.slots, &self.classes, now_ms());
-                victims.extend(state.slots.iter().filter(|s| s.removing).map(|s| s.name.clone()));
+                victims.extend(state.slots.iter().filter(|s| s.removing && s.busy == 0).map(|s| s.name.clone()));
                 for slot in state.slots.iter_mut().filter(|s| victims.contains(&s.name)) { slot.removing = true; }
                 victims
             };
@@ -129,12 +132,15 @@ impl Pool {
 
     /// Mark slots as removing (they keep their resources) and remove them in
     /// the background; the reaper retries failures.
+    /// Slots with tasks still running are only marked; the last lease to
+    /// drain removes them.
     fn retire(self: &Arc<Self>, names: Vec<String>) {
-        if names.is_empty() { return; }
-        {
+        let names: Vec<String> = {
             let mut state = self.state.lock().unwrap();
             for slot in state.slots.iter_mut().filter(|s| names.contains(&s.name)) { slot.removing = true; }
-        }
+            state.slots.iter().filter(|s| names.contains(&s.name) && s.busy == 0).map(|s| s.name.clone()).collect()
+        };
+        if names.is_empty() { return; }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let pool = self.clone();
             runtime.spawn(async move { pool.remove_confirmed(&names).await });
