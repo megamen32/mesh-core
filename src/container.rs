@@ -152,10 +152,13 @@ impl Pool {
     async fn remove_confirmed(&self, names: &[String]) -> bool {
         let mut all = true;
         for name in names {
+            // Only a removal that starts after `docker run` exited is final;
+            // the run's own exit path removes a retired slot again.
+            let started_live = self.state.lock().unwrap().live.contains(name);
             let out = Command::new(&self.docker).args(["rm", "-f", name]).output().await;
             let gone = out.is_ok_and(|o| o.status.success() || String::from_utf8_lossy(&o.stderr).contains("No such container"));
             let mut state = self.state.lock().unwrap();
-            if gone && !state.live.contains(name) {
+            if gone && !started_live && !state.live.contains(name) {
                 state.slots.retain(|s| &s.name != name);
             } else {
                 all = false;
