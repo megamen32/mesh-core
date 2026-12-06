@@ -190,7 +190,10 @@ impl Pool {
                     }
                     Ok::<_, std::io::Error>(())
                 };
-                let (_, output) = tokio::try_join!(feed, child.wait_with_output())?;
+                // Wait for the CLI even if feeding stdin fails: it may still create the container.
+                let (fed, output) = tokio::join!(feed, child.wait_with_output());
+                let output = output?;
+                fed?;
                 Ok::<_, anyhow::Error>(output)
             }.await;
             let retired = {
