@@ -133,14 +133,15 @@ async fn http_errors_keep_the_container_only_for_a_complete_4xx() {
     // POST body picks the reply: "400" complete, "302" complete, "slow" a 400 whose body never ends.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let partial_sent = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = partial_sent.clone();
     tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         loop {
             let (mut s, _) = listener.accept().await.unwrap();
+            let signal = signal.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0; 4096];
-                let n = s.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let req = read_request(&mut s).await;
                 let reply = if req.ends_with("slow") {
                     "HTTP/1.1 400 Bad Request\r\ncontent-length: 100\r\n\r\npartial"
                 } else if req.ends_with("302") {
@@ -149,6 +150,8 @@ async fn http_errors_keep_the_container_only_for_a_complete_4xx() {
                     "HTTP/1.1 400 Bad Request\r\ncontent-length: 3\r\nconnection: close\r\n\r\nbad"
                 };
                 let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.flush().await;
+                if req.ends_with("slow") { signal.notify_one(); }
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             });
         }
@@ -173,8 +176,11 @@ async fn http_errors_keep_the_container_only_for_a_complete_4xx() {
     assert!(!removed("meshjob-a-1"));
 
     // Caller gives up while the 4xx body is still arriving: the container retires.
-    let slow = tokio::time::timeout(std::time::Duration::from_millis(300), pool.run("a", b"slow")).await;
-    assert!(slow.is_err());
+    // Cancel only after the server has sent the 400 head and part of its body.
+    tokio::select! {
+        _ = pool.run("a", b"slow") => panic!("a body that never ends cannot complete"),
+        _ = async { partial_sent.notified().await; settle().await } => {}
+    }
     settle().await;
     assert!(removed("meshjob-a-1"), "{}", std::fs::read_to_string(&log).unwrap());
 
@@ -182,4 +188,21 @@ async fn http_errors_keep_the_container_only_for_a_complete_4xx() {
     assert!(pool.run("a", b"302").await.is_err());
     settle().await;
     assert!(removed("meshjob-a-2"), "{}", std::fs::read_to_string(&log).unwrap());
+}
+
+/// Reads one HTTP request (head plus content-length body) and returns it as text.
+async fn read_request(s: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&buf).to_string();
+        if let Some(end) = text.find("\r\n\r\n") {
+            let len = text[..end].lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len { return text; }
+        }
+        match s.read(&mut chunk).await { Ok(0) | Err(_) => return text, Ok(n) => buf.extend_from_slice(&chunk[..n]) }
+    }
 }
