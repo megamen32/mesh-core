@@ -59,6 +59,19 @@ pub struct Config {
     pub leader: crate::leader::Settings,
     #[serde(default)]
     pub executors: std::collections::BTreeMap<String, Vec<String>>,
+    /// Containerized job classes this host serves (see `jobs`).
+    #[serde(default)]
+    pub jobs: std::collections::BTreeMap<String, crate::jobs::JobClass>,
+    /// Share of this host given to job containers.
+    #[serde(default)]
+    pub job_budget: JobBudget,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct JobBudget { pub vram_mb: u64, pub ram_mb: u64 }
+impl Default for JobBudget {
+    fn default() -> Self { Self { vram_mb: 0, ram_mb: 16 * 1024 } }
 }
 
 impl Default for Config {
@@ -79,6 +92,8 @@ impl Default for Config {
             load_interval_secs: 5.try_into().unwrap(),
             leader: Default::default(),
             executors: std::collections::BTreeMap::new(),
+            jobs: std::collections::BTreeMap::new(),
+            job_budget: JobBudget::default(),
         }
     }
 }
@@ -230,7 +245,7 @@ pub struct MeshTransport {
     status: watch::Sender<Status>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
-    executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    pub executors: std::sync::Arc<crate::container::Executors>,
     active_relay: Option<watch::Receiver<RelayUrl>>,
     accept: JoinHandle<()>,
     policy: Option<JoinHandle<()>>,
@@ -324,7 +339,11 @@ impl MeshTransport {
             uptime_s: 0,
             load: Load::default(),
         });
-        let executors = std::sync::Arc::new(config.executors.clone());
+        let executors = std::sync::Arc::new(crate::container::Executors::new(
+            config.executors.clone(),
+            config.jobs.clone(),
+            crate::jobs::Budget { vram_mb: config.job_budget.vram_mb, ram_mb: config.job_budget.ram_mb },
+        ));
         let load_gossip = std::sync::Arc::new(crate::load_gossip::LoadGossip::new(
             endpoint.id(),
             config.peers.iter().map(|p| p.node_id).filter(|id| {
@@ -334,7 +353,20 @@ impl MeshTransport {
             }),
             Duration::from_secs(config.load_interval_secs.get()),
         ));
-        load_gossip.set_classes_supported(executors.keys().cloned().collect());
+        load_gossip.set_classes_supported(executors.classes());
+        if let Some(pool) = executors.pool.clone() {
+            pool.cleanup_orphans().await;
+            tokio::spawn(pool.clone().reap_loop());
+            let gossip = load_gossip.clone();
+            let period = Duration::from_secs(config.load_interval_secs.get());
+            tokio::spawn(async move {
+                loop {
+                    gossip.set_queue_len(pool.queue_len());
+                    gossip.set_warm_classes(pool.warm_classes());
+                    tokio::time::sleep(period).await;
+                }
+            });
+        }
         let accept = tokio::spawn(accept_loop(
             endpoint.clone(),
             load_gossip.clone(),
@@ -342,6 +374,7 @@ impl MeshTransport {
             started,
             executors.clone(),
             std::sync::Arc::new(crate::named_service::Services::new(config.services.clone(),config.peers.iter().map(|p| p.node_id).collect())),
+            std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),
         ));
         Ok(Self {
             relay_usage,
@@ -767,10 +800,12 @@ async fn accept_loop(
     gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     status: watch::Receiver<Status>,
     started: Instant,
-    executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    executors: std::sync::Arc<crate::container::Executors>,
     services: std::sync::Arc<crate::named_service::Services>,
+    task_peers: std::sync::Arc<std::collections::BTreeSet<EndpointId>>,
 ) {
     while let Some(incoming) = ep.accept().await {
+        let task_peers = task_peers.clone();
         let gossip = gossip.clone();
         let status = status.clone();
         let services = services.clone();
@@ -782,6 +817,7 @@ async fn accept_loop(
                 let conn = conn.clone();
                 let services = services.clone();
                 let executors = executors.clone();
+                let task_peers = task_peers.clone();
                 let mut snapshot = *status.borrow();
                 snapshot.uptime_s = started.elapsed().as_secs();
                 tokio::spawn(async move {
@@ -809,12 +845,18 @@ async fn accept_loop(
                         send.finish()?;
                     }
                     if frame[0] == TASK {
-                        let request = recv.read_to_end(32 * 1024 * 1024 + 4096).await?;
+                        ensure!(task_peers.contains(&conn.remote_id()), "unlisted task caller");
+                        let request = recv.read_to_end(TASK_WIRE_LIMIT).await?;
                         let request: TaskWire = serde_json::from_slice(&request)?;
                         // JSON whitespace acknowledges receipt without changing the reply format.
                         send.write_all(b" ").await?;
-                        let argv = executors.get(&request.class).context("unsupported task class")?;
-                        let result = run_executor(argv, &request.input).await?;
+                        // Stop waiting (and give up the queue position) once the caller
+                        // cannot use the result any more.
+                        let run = timeout(worker_deadline(request.deadline_ms), executors.run(&request.class, &request.input));
+                        let result = tokio::select! {
+                            result = run => result.map_err(|_| anyhow::anyhow!("task deadline exceeded"))??,
+                            _ = send.stopped() => anyhow::bail!("task caller left"),
+                        };
                         let reply = TaskWireReply { task_id: request.task_id, result };
                         send.write_all(&serde_json::to_vec(&reply)?).await?;
                         send.finish()?;
@@ -828,7 +870,25 @@ async fn accept_loop(
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
-struct TaskWire { task_id: String, class: String, input: Vec<u8> }
+struct TaskWire {
+    task_id: String,
+    class: String,
+    input: Vec<u8>,
+    /// Caller's remaining budget; older callers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_ms: Option<u64>,
+}
+
+/// Task bytes travel as a JSON number array: up to four bytes per input byte.
+/// The 64 KiB headroom covers metadata even fully escaped (task_id 512 and
+/// class 256 bytes at up to 6 bytes each as `\uXXXX`).
+const TASK_WIRE_LIMIT: usize = 4 * 32 * 1024 * 1024 + 64 * 1024;
+const DEFAULT_WORKER_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_WORKER_DEADLINE: Duration = Duration::from_secs(3600);
+
+fn worker_deadline(deadline_ms: Option<u64>) -> Duration {
+    deadline_ms.map_or(DEFAULT_WORKER_DEADLINE, Duration::from_millis).min(MAX_WORKER_DEADLINE)
+}
 #[derive(serde::Deserialize, serde::Serialize)]
 struct TaskWireReply { task_id: String, result: Vec<u8> }
 
@@ -864,6 +924,7 @@ impl MeshTransport {
         class: &str,
         input: &[u8],
         first_response_budget: Duration,
+        deadline: Duration,
     ) -> std::result::Result<Vec<u8>, TaskDispatchError> {
         let start = async {
             let conn = self.connect_with_routes(node_id, &[], false).await?;
@@ -873,6 +934,7 @@ impl MeshTransport {
                 task_id: task_id.into(),
                 class: class.into(),
                 input: input.to_vec(),
+                deadline_ms: Some(deadline.as_millis() as u64),
             })?).await?;
             send.finish()?;
             let mut first = [0];
@@ -883,7 +945,7 @@ impl MeshTransport {
             .await
             .map_err(|_| TaskDispatchError::FirstResponseTimeout)?
             .map_err(|_| TaskDispatchError::Unreachable)?;
-        let mut bytes = recv.read_to_end(32 * 1024 * 1024 + 4096).await
+        let mut bytes = recv.read_to_end(TASK_WIRE_LIMIT).await
             .map_err(|error| match error {
                 ReadToEndError::Read(ReadError::ConnectionLost(_)) => TaskDispatchError::Unreachable,
                 _ => TaskDispatchError::InvalidResponse,

@@ -40,6 +40,9 @@ pub struct NodeLoad {
     pub queue_len: u32,
     pub classes_supported: Vec<String>,
     pub reachable_via: Option<ReachableVia>,
+    /// Job classes with a running container here; older nodes omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warm_classes: Vec<String>,
 }
 
 pub struct LoadTable {
@@ -305,6 +308,7 @@ pub struct Collector {
     cached: Option<(Instant, NodeLoad)>,
     queue_len: u32,
     classes_supported: Vec<String>,
+    warm_classes: Vec<String>,
 }
 impl Collector {
     pub fn new(node_id: String, period: Duration) -> Self {
@@ -315,6 +319,7 @@ impl Collector {
             cached: None,
             queue_len: 0,
             classes_supported: vec![],
+            warm_classes: vec![],
         }
     }
     pub fn set_queue_len(&mut self, len: u32) {
@@ -322,6 +327,9 @@ impl Collector {
     }
     pub fn set_classes_supported(&mut self, classes: Vec<String>) {
         self.classes_supported = classes;
+    }
+    pub fn set_warm_classes(&mut self, classes: Vec<String>) {
+        self.warm_classes = classes;
     }
     pub fn collect(&mut self) -> NodeLoad {
         let now = Instant::now();
@@ -363,6 +371,7 @@ impl Collector {
             queue_len: self.queue_len,
             classes_supported: self.classes_supported.clone(),
             reachable_via: None,
+            warm_classes: self.warm_classes.clone(),
         };
         self.cached = Some((now, load.clone()));
         load
@@ -411,6 +420,7 @@ mod tests {
             queue_len: 2,
             classes_supported: vec!["ocr".into()],
             reachable_via: Some(ReachableVia::Relay),
+            warm_classes: vec![],
         };
         let decoded = serde_json::from_slice(&serde_json::to_vec(&load).unwrap()).unwrap();
         assert_eq!(load, decoded);

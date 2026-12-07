@@ -1,0 +1,378 @@
+//! Effects edge for containerized job classes: docker CLI, HTTP, clocks.
+//! Every decision comes from the pure planner in `jobs`.
+use crate::jobs::{container_name, docker_run_argv, plan_admit, plan_reap, Admit, Budget, Invoke, JobClass, Slot};
+use anyhow::{anyhow, bail, Context, Result};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{io::AsyncWriteExt, process::Command, sync::Notify};
+
+#[derive(Default)]
+struct State {
+    slots: Vec<Slot>,
+    serial: u64,
+    waiting: BTreeMap<String, u32>,
+    /// Names with a `docker run` still in flight: the daemon may yet create
+    /// them, so "No such container" is not final for these.
+    live: std::collections::BTreeSet<String>,
+}
+
+pub struct Pool {
+    classes: BTreeMap<String, JobClass>,
+    budget: Budget,
+    docker: String,
+    state: Mutex<State>,
+    changed: Notify,
+    http: reqwest::Client,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// Holds one task's claim on a slot. Dropping it (task done, failed, or its
+/// future cancelled at a deadline) either frees the claim or retires the
+/// container, so no path leaks a reservation.
+struct Lease {
+    pool: Arc<Pool>,
+    name: String,
+    /// Retire the container on drop: not yet started, cold, or possibly
+    /// still working on a request nobody waits for.
+    remove: bool,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // One lock: no other request can pick the slot between release and retirement.
+        let drained = {
+            let mut state = self.pool.state.lock().unwrap();
+            state.slots.iter_mut().find(|s| s.name == self.name).is_some_and(|slot| {
+                slot.busy = slot.busy.saturating_sub(1);
+                slot.last_used_ms = now_ms();
+                slot.removing |= self.remove;
+                slot.removing && slot.busy == 0
+            })
+        };
+        if drained {
+            self.pool.retire(vec![self.name.clone()]);
+        }
+        self.pool.changed.notify_waiters();
+    }
+}
+
+struct Waiting(Arc<Pool>, String);
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        if let Some(n) = state.waiting.get_mut(&self.1) { *n = n.saturating_sub(1); }
+    }
+}
+
+impl Pool {
+    pub fn new(classes: BTreeMap<String, JobClass>, budget: Budget) -> Arc<Self> {
+        let pool = Self::with_docker(classes, budget, std::env::var("MESH_DOCKER").unwrap_or_else(|_| "docker".into()));
+        // Names never repeat across restarts, so a pool cannot remove a container it did not create.
+        pool.state.lock().unwrap().serial = now_ms().saturating_mul(1000);
+        pool
+    }
+
+    pub fn with_docker(classes: BTreeMap<String, JobClass>, budget: Budget, docker: String) -> Arc<Self> {
+        Arc::new(Self {
+            classes,
+            budget,
+            docker,
+            state: Mutex::default(),
+            changed: Notify::new(),
+            http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),
+        })
+    }
+
+    pub fn classes(&self) -> Vec<String> { self.classes.keys().cloned().collect() }
+
+    /// Classes with a running container on this host, advertised for stickiness.
+    pub fn warm_classes(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let mut warm: Vec<String> = state.slots.iter()
+            .filter(|s| s.port.is_some() && !s.removing).map(|s| s.class.clone()).collect();
+        warm.sort();
+        warm.dedup();
+        warm
+    }
+
+    pub fn queue_len(&self) -> u32 {
+        let state = self.state.lock().unwrap();
+        state.waiting.values().sum::<u32>() + state.slots.iter().map(|s| s.busy).sum::<u32>()
+    }
+
+    /// Remove leftovers of an earlier process before serving.
+    pub async fn cleanup_orphans(&self) {
+        let out = Command::new(&self.docker)
+            .args(["ps", "-aq", "--filter", "label=mesh-core.job=1"])
+            .output().await;
+        if let Ok(out) = out {
+            let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_owned).collect();
+            if !ids.is_empty() {
+                let _ = Command::new(&self.docker).arg("rm").arg("-f").args(&ids).output().await;
+            }
+        }
+    }
+
+    /// Unload idle containers past their class limit, forever.
+    pub async fn reap_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let victims = {
+                let mut state = self.state.lock().unwrap();
+                let mut victims = plan_reap(&state.slots, &self.classes, now_ms());
+                victims.extend(state.slots.iter().filter(|s| s.removing && s.busy == 0).map(|s| s.name.clone()));
+                for slot in state.slots.iter_mut().filter(|s| victims.contains(&s.name)) { slot.removing = true; }
+                victims
+            };
+            self.remove_confirmed(&victims).await;
+        }
+    }
+
+    /// Mark slots as removing (they keep their resources) and remove them in
+    /// the background; the reaper retries failures.
+    /// Slots with tasks still running are only marked; the last lease to
+    /// drain removes them.
+    fn retire(self: &Arc<Self>, names: Vec<String>) {
+        let names: Vec<String> = {
+            let mut state = self.state.lock().unwrap();
+            for slot in state.slots.iter_mut().filter(|s| names.contains(&s.name)) { slot.removing = true; }
+            state.slots.iter().filter(|s| names.contains(&s.name) && s.busy == 0).map(|s| s.name.clone()).collect()
+        };
+        if names.is_empty() { return; }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let pool = self.clone();
+            runtime.spawn(async move { pool.remove_confirmed(&names).await });
+        }
+    }
+
+    /// Remove containers one by one; forget a slot only once docker confirms
+    /// its own container is gone and no `docker run` for it is still running.
+    async fn remove_confirmed(&self, names: &[String]) -> bool {
+        let mut all = true;
+        for name in names {
+            // Only a removal that starts after `docker run` exited is final;
+            // the run's own exit path removes a retired slot again.
+            let started_live = self.state.lock().unwrap().live.contains(name);
+            let out = Command::new(&self.docker).args(["rm", "-f", name]).output().await;
+            let gone = out.is_ok_and(|o| o.status.success() || String::from_utf8_lossy(&o.stderr).contains("No such container"));
+            let mut state = self.state.lock().unwrap();
+            if gone && !started_live && !state.live.contains(name) {
+                state.slots.retain(|s| &s.name != name);
+            } else {
+                all = false;
+            }
+        }
+        self.changed.notify_waiters();
+        all
+    }
+
+    /// Run `docker run` in a task of its own so a cancelled caller cannot
+    /// orphan a container: the name stays live until the CLI exits, and a
+    /// slot retired meanwhile is removed right after.
+    async fn docker_run(self: &Arc<Self>, name: &str, argv: Vec<String>, input: Option<Vec<u8>>) -> Result<std::process::Output> {
+        self.state.lock().unwrap().live.insert(name.to_owned());
+        let pool = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            let output = async {
+                let mut child = Command::new(&pool.docker)
+                    .args(&argv)
+                    .stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()?;
+                let stdin = child.stdin.take();
+                let feed = async move {
+                    if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                        stdin.write_all(&input).await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                };
+                // Wait for the CLI even if feeding stdin fails: it may still create the container.
+                let (fed, output) = tokio::join!(feed, child.wait_with_output());
+                let output = output?;
+                fed?;
+                Ok::<_, anyhow::Error>(output)
+            }.await;
+            let retired = {
+                let mut state = pool.state.lock().unwrap();
+                state.live.remove(&name);
+                state.slots.iter().any(|s| s.name == name && s.removing)
+            };
+            if retired { pool.remove_confirmed(&[name]).await; }
+            output
+        }).await?
+    }
+
+    /// Run one task. The caller bounds it with its deadline; dropping the
+    /// future releases the reservation and retires a container that may
+    /// still be working.
+    pub async fn run(self: &Arc<Self>, class_name: &str, input: &[u8]) -> Result<Vec<u8>> {
+        let class = self.classes.get(class_name).context("unsupported task class")?;
+        {
+            let mut state = self.state.lock().unwrap();
+            let waiting = state.waiting.entry(class_name.to_owned()).or_default();
+            if *waiting >= class.max_queue { bail!("job queue full"); }
+            *waiting += 1;
+        }
+        let waiting = Waiting(self.clone(), class_name.to_owned());
+        let (mut lease, evict, start) = loop {
+            let notified = self.changed.notified();
+            let decision = {
+                let mut state = self.state.lock().unwrap();
+                match plan_admit(class_name, class, &state.slots, self.budget) {
+                    Admit::Use { name } => {
+                        let slot = state.slots.iter_mut().find(|s| s.name == name).expect("planned slot");
+                        slot.busy += 1;
+                        Some((name, Vec::new(), false))
+                    }
+                    Admit::Start { evict } => {
+                        for slot in state.slots.iter_mut().filter(|s| evict.contains(&s.name)) { slot.removing = true; }
+                        state.serial += 1;
+                        let name = container_name(class_name, state.serial);
+                        state.slots.push(Slot {
+                            class: class_name.to_owned(), name: name.clone(), vram_mb: class.vram_mb,
+                            ram_mb: class.ram_mb, busy: 1, last_used_ms: now_ms(), port: None, removing: false,
+                        });
+                        Some((name, evict, true))
+                    }
+                    Admit::Wait => None,
+                    Admit::Never => bail!("job class does not fit this host"),
+                }
+            };
+            match decision {
+                // The guard exists before any await, so cancellation releases it.
+                Some((name, evict, start)) => break (Lease { pool: self.clone(), name, remove: start }, evict, start),
+                None => notified.await,
+            }
+        };
+        drop(waiting);
+        anyhow::ensure!(self.remove_confirmed(&evict).await, "could not unload idle job container");
+        match &class.invoke {
+            Invoke::Stdin { .. } => {
+                lease.remove = true; // Cold: the container never outlives its task.
+                self.run_stdin(class, &lease.name, input).await
+            }
+            Invoke::Http { port, path, content_type, health_path, .. } => {
+                if start {
+                    let host_port = self.start_http(class, &lease.name, *port, health_path.as_deref()).await?;
+                    if let Some(slot) = self.state.lock().unwrap().slots.iter_mut().find(|s| s.name == lease.name) {
+                        slot.port = Some(host_port);
+                    }
+                }
+                let host_port = self.state.lock().unwrap().slots.iter()
+                    .find(|s| s.name == lease.name).and_then(|s| s.port).context("job slot lost")?;
+                // Until the reply is in, a dropped or failed request retires the container.
+                lease.remove = true;
+                let reply = self.http
+                    .post(format!("http://127.0.0.1:{host_port}{path}"))
+                    .header("content-type", content_type.as_str())
+                    .body(input.to_vec())
+                    .send().await.map_err(|_| anyhow!("job container unreachable"))?;
+                if !reply.status().is_success() {
+                    let code = reply.status().as_u16();
+                    // 4xx: the container is fine, the input is not; but only once the
+                    // whole reply is read, so a half-sent body never meets the next task.
+                    // Other failures retire at once, so the caller still has time to try another node.
+                    if (400..500).contains(&code) {
+                        lease.remove = !tokio::time::timeout(Duration::from_secs(5), drain(reply)).await.unwrap_or(false);
+                    }
+                    bail!("job container answered {code}");
+                }
+                let body = read_capped(reply, MAX_RESULT).await?;
+                lease.remove = false;
+                Ok(body)
+            }
+        }
+    }
+
+    async fn run_stdin(self: &Arc<Self>, class: &JobClass, name: &str, input: &[u8]) -> Result<Vec<u8>> {
+        let output = self.docker_run(name, docker_run_argv(class, name), Some(input.to_vec())).await?;
+        anyhow::ensure!(output.status.success(), "job container failed");
+        Ok(output.stdout)
+    }
+
+    async fn start_http(self: &Arc<Self>, class: &JobClass, name: &str, port: u16, health: Option<&str>) -> Result<u16> {
+        let out = self.docker_run(name, docker_run_argv(class, name), None).await?;
+        anyhow::ensure!(out.status.success(), "job container did not start");
+        let out = Command::new(&self.docker).args(["port", name, &format!("{port}/tcp")]).output().await?;
+        let mapped = String::from_utf8_lossy(&out.stdout);
+        let host_port: u16 = mapped.lines().next()
+            .and_then(|l| l.rsplit(':').next()).and_then(|p| p.trim().parse().ok())
+            .context("job container port unknown")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(class.startup_s);
+        loop {
+            let ready = match health {
+                Some(path) => self.http.get(format!("http://127.0.0.1:{host_port}{path}"))
+                    .timeout(Duration::from_secs(2)).send().await
+                    .is_ok_and(|r| r.status().is_success()),
+                // docker-proxy accepts TCP before the app listens, so require an HTTP answer.
+                None => self.http.get(format!("http://127.0.0.1:{host_port}/"))
+                    .timeout(Duration::from_secs(2)).send().await.is_ok(),
+            };
+            if ready { return Ok(host_port); }
+            if tokio::time::Instant::now() >= deadline { bail!("job container not ready"); }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+/// Every way this host can serve a task class.
+pub struct Executors {
+    pub argv: BTreeMap<String, Vec<String>>,
+    pub pool: Option<Arc<Pool>>,
+}
+
+impl Executors {
+    pub fn new(argv: BTreeMap<String, Vec<String>>, jobs: BTreeMap<String, JobClass>, budget: Budget) -> Self {
+        let pool = (!jobs.is_empty()).then(|| Pool::new(jobs, budget));
+        Self { argv, pool }
+    }
+
+    pub fn classes(&self) -> Vec<String> {
+        let mut classes: Vec<String> = self.argv.keys().cloned()
+            .chain(self.pool.iter().flat_map(|p| p.classes()))
+            .collect();
+        classes.sort();
+        classes.dedup();
+        classes
+    }
+
+    pub async fn run(&self, class: &str, input: &[u8]) -> Result<Vec<u8>> {
+        if let Some(pool) = self.pool.as_ref().filter(|p| p.classes.contains_key(class)) {
+            return pool.run(class, input).await;
+        }
+        let argv = self.argv.get(class).context("unsupported task class")?;
+        crate::iroh_transport::run_executor(argv, input).await
+    }
+}
+
+/// Largest result a job may return; matches the task input limit.
+const MAX_RESULT: usize = 32 << 20;
+
+/// Reads a reply into memory, failing (and so retiring the container) past `cap` bytes.
+async fn read_capped(mut reply: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(c) = reply.chunk().await? {
+        anyhow::ensure!(body.len() + c.len() <= cap, "job result larger than {cap} bytes");
+        body.extend_from_slice(&c);
+    }
+    Ok(body)
+}
+
+/// Reads and discards an error reply, up to 1 MiB (callers also bound it to 5 s); true only when it ended cleanly.
+async fn drain(mut reply: reqwest::Response) -> bool {
+    let mut left: usize = 1 << 20;
+    loop {
+        match reply.chunk().await {
+            Ok(None) => return true,
+            Ok(Some(c)) if c.len() <= left => left -= c.len(),
+            _ => return false,
+        }
+    }
+}
