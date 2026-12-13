@@ -16,6 +16,17 @@ Add the library to a Rust application:
 cargo add mesh-core --git https://github.com/megamen32/mesh-core.git
 ```
 
+For example, construct a local topology and inspect its known host IDs:
+
+```rust
+use mesh_core::topology::Topology;
+
+let topology = Topology::new("local-node", vec![]);
+assert_eq!(topology.known_host_ids().collect::<Vec<_>>(), vec!["local-node"]);
+```
+
+This example does not discover peers or start a service.
+
 This is an extraction in progress. Fleet-wide adoption and failover are not
 accepted yet. Applications retain authentication, tool names and business state.
 See [architecture and adoption status](docs/ARCHITECTURE.md) and the
