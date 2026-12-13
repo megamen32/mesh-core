@@ -43,6 +43,21 @@ transport, route-policy decisions and platform device adapters. Packet queues,
 replay, backpressure and ambiguous delivery need explicit bounds. Review the
 result and third-party licenses before committing to an implementation.
 
+### Independent products and optional reuse
+
+The standalone CLI must continue managing its own routes, and the standalone
+mesh VPN must work without installing that CLI or any other VPN product. Each
+product owns its own authorization, routing and security policy. If a reviewed
+implementation proves portable and suitable, an optional shared Rust library
+may provide interface lifecycle and recovery primitives only; this is a reuse
+candidate, not a dependency, implementation or compatibility claim. Verify
+ownership, licensing and platform support before adopting any shared code.
+
+A route conflict must fail closed rather than overwrite another product's route.
+Stop, failure recovery and healing must remove or restore only state owned by
+that instance and preserve unrelated routes and DNS. Test conflicts and recovery
+with two isolated instances, including a third unrelated route that survives.
+
 ## T8 task placement
 
 The [TaskSpec and placement API](ARCHITECTURE.md#stateless-task-placement)
