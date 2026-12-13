@@ -53,7 +53,17 @@ may provide interface lifecycle and recovery primitives only; this is a reuse
 candidate, not a dependency, implementation or compatibility claim. Verify
 ownership, licensing and platform support before adopting any shared code.
 
-A route conflict must fail closed rather than overwrite another product's route.
+The independent Rust CLI `bez` observes macOS tunnel and process snapshots;
+observation alone is not authority over kernel routes. Its recovery selects
+and confirms Xray outbounds, with cooldown, rollback readback and native-job
+ownership checks. No generic cross-product CIDR ownership or lifecycle API is
+verified. Consider a shared **pure** library only after separate evidence; do
+not import one product's policy or require either installation for the other.
+
+A route operation needs an explicit owner and generation. Reject overlapping
+prefixes and fail closed on conflict rather than overwrite another product's
+route. Check current ownership and state before rollback; never undo another
+generation's changes.
 Stop, failure recovery and healing must remove or restore only state owned by
 that instance and preserve unrelated routes and DNS. Test conflicts and recovery
 with two isolated instances, including a third unrelated route that survives.
