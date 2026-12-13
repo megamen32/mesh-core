@@ -20,4 +20,5 @@ This is an extraction in progress. Fleet-wide adoption and failover are not
 accepted yet. Applications retain authentication, tool names and business state.
 See [architecture and adoption status](docs/ARCHITECTURE.md) and the
 [roadmap](docs/ROADMAP.md). For the origin, current integrations and a staged
-migration proposal, see [Why Mesh Core](docs/WHY.md).
+migration proposal, see [Why Mesh Core](docs/WHY.md) and the
+[internet overlay decision](docs/ADR-internet-overlay.md).
