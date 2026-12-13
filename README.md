@@ -1,5 +1,16 @@
 # Mesh Core
 
+[Русский](README.ru.md) · [简体中文](README.zh.md) · [Architecture](docs/ARCHITECTURE.md)
+
+```mermaid
+flowchart LR
+  A[Application] --> M[Mesh Core]
+  M --> D[Direct peer]
+  M --> R[Relay path]
+  M --> T[Task executor]
+  T --> L[Local fallback]
+```
+
 Shared Rust topology, routing and peer transport extracted from GrepMesh.
 
 - Keeps one implementation of host selection and the one-hop loop fence.
@@ -16,7 +27,7 @@ Add the library to a Rust application:
 cargo add mesh-core --git https://github.com/megamen32/mesh-core.git
 ```
 
-For example, construct a local topology and inspect its known host IDs:
+Inside `fn main()`, construct a topology and check that only your own node is known:
 
 ```rust
 use mesh_core::topology::Topology;
@@ -25,7 +36,7 @@ let topology = Topology::new("local-node", vec![]);
 assert_eq!(topology.known_host_ids().collect::<Vec<_>>(), vec!["local-node"]);
 ```
 
-This example does not discover peers or start a service.
+This example does not discover peers or start a service. See [tasks and OCR](docs/TASKS.md) and [membership](docs/ROSTER.md). The network operates at the application layer, not as a system VPN.
 
 This is an extraction in progress. Fleet-wide adoption and failover are not
 accepted yet. Applications retain authentication, tool names and business state.
