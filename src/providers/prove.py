@@ -20,7 +20,9 @@ args = ['--pull=never','--read-only','--cap-drop=ALL','--security-opt=no-new-pri
 args += ['--ulimit','core=0:0','-e','MODEL_REVISION='+manifest['revision']]
 if workload=='embeddings' or workload.startswith('gemma4:'):
     # Keep CPU inference from spawning one thread per physical host core.
-    args += ['--cpuset-cpus='+','.join(map(str,sorted(os.sched_getaffinity(0))[:2]))]
+    cores = 6 if workload.startswith('gemma4:') else 2
+    args[args.index('--cpus=2')] = f'--cpus={cores}'
+    args += ['--cpuset-cpus='+','.join(map(str,sorted(os.sched_getaffinity(0))[:cores]))]
     args += ['-e','HOME=/tmp','-e','OLLAMA_MODELS=/models','-e','OLLAMA_NUM_PARALLEL=1','-e','OLLAMA_CONTEXT_LENGTH=4096','-e','GOMAXPROCS=2']
 for mount in mounts:
     args += ['--mount','type=bind,src='+mount.split(':')[0]+',dst='+mount.split(':')[1]+',readonly']
@@ -28,7 +30,7 @@ cid = docker('run','-d','--name',name,*args,'-p','127.0.0.1::8080',image)
 try:
     port = int(docker('port',cid,'8080/tcp').split(':')[-1])
     url = f'http://127.0.0.1:{port}'
-    deadline = time.monotonic()+250
+    deadline = time.monotonic()+360
     while True:
         try:
             state=json.load(urllib.request.urlopen(url+'/readyz',timeout=2))
@@ -43,6 +45,7 @@ try:
     assert docker('inspect','--format','{{.Id}}',name)==cid
     print('same container',cid[:12],flush=True)
 except BaseException:
+    print('container state:', docker('inspect','--format','{{.State.Status}} {{.State.ExitCode}} oom={{.State.OOMKilled}}',cid))
     logs=sp.run(['docker','logs',cid],stdout=sp.PIPE,stderr=sp.STDOUT,text=True).stdout.splitlines()
     print('\n'.join([s[:300] for s in logs if any(k in s.lower() for k in ('error','failed','fatal','panic','denied','signal'))][:10]+logs[-3:]))
     raise
