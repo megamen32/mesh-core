@@ -1,6 +1,7 @@
 #![cfg(all(unix,feature="transport-iroh"))]
 use mesh_core::{workload_snapshot::Identity,workload_handover::Store};
 use ed25519_dalek::SigningKey;
+use mesh_core::workload_runtime::Policy;
 
 fn root()->tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -13,13 +14,67 @@ fn db(dir:&std::path::Path)->Vec<u8>{
     std::fs::read(path).unwrap()
 }
 fn identity()->Identity {Identity{tenant:"qa".into(),class:"fixture:db".into(),revision:"v1".into(),format:"sqlite".into(),version:1}}
+// Invoke each step in a separate process. Only peer.pub and packet files cross hosts.
+#[tokio::test]
+#[ignore = "requires two private roots and the operator-built SQLite fixture"]
+async fn offline_host_step() -> anyhow::Result<()> {
+    use std::{env,fs,path::PathBuf};
+    let dir = PathBuf::from(env::var("MESH_QA_ROOT")?);
+    let step = env::var("MESH_QA_STEP")?;
+    let image = env::var("MESH_SQLITE_FIXTURE_IMAGE")?;
+    if step == "key" {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
+        assert!(dir.is_absolute() && dir.metadata()?.mode() & 0o077 == 0);
+        let mut seed = [0;32];
+        getrandom::fill(&mut seed)?;
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(dir.join("key"))?.write_all(&seed)?;
+        fs::write(dir.join("node.pub"),SigningKey::from_bytes(&seed).verifying_key().as_bytes())?;
+        return Ok(());
+    }
+    let key = SigningKey::from_bytes(fs::read(dir.join("key"))?.as_slice().try_into()?);
+    let peer = ed25519_dalek::VerifyingKey::from_bytes(fs::read(dir.join("peer.pub"))?.as_slice().try_into()?)?;
+    let mut store = Store::open(&dir,identity(),"physical-qa",key.verifying_key())?;
+    let (manifest,policy) = fixture(image)?;
+    let epoch = if step == "receive" {2} else {3};
+    match step.as_str() {
+        "seed" => store.initialize(&db(&dir))?,
+        "export" => fs::write(dir.join("out.packet"),store.export(&key,peer)?)?,
+        "fenced" => {
+            assert!(store.read().is_err());
+            assert!(store.start(&manifest,&policy).await.is_err());
+            assert_eq!(store.export(&key,peer)?,fs::read(dir.join("out.packet"))?);
+        }
+        "receive" | "return" => {
+            let bytes=fs::read(dir.join("in.packet"))?;
+            assert!(store.consume(&bytes,peer,epoch)?);
+            assert!(!store.consume(&bytes,peer,epoch)?);
+        }
+        "write" | "read" => {
+            let writer=store.start(&manifest,&policy).await?;
+            let client=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build()?;
+            let response=if step=="write" {client.post(format!("{}/write",writer.endpoint()))}
+                else {client.get(format!("{}/value",writer.endpoint()))}.send().await;
+            let value=match response.and_then(|r| r.error_for_status()) {Ok(r)=>r.text().await,Err(e)=>Err(e)};
+            store.stop(&mesh_core::sticky::Action::Stop{instance:writer.id().into()}).await?;
+            assert_eq!(value?,"updated");
+        }
+        _ => anyhow::bail!("unknown QA step"),
+    }
+    println!("{step} verified");
+    Ok(())
+}
 
+fn fixture(image:String)->anyhow::Result<(Vec<u8>,mesh_core::workload_runtime::Policy)> {
+    let manifest=serde_json::to_vec(&serde_json::json!({"version":1,"class":"fixture:db","revision":"v1","image":image,"state":{"durable":{"format":"sqlite","version":1}},"api":{"profile":"generic-http","port":8080,"readiness_path":"/readyz","bindings":[{"method":"GET","path":"/value"}]},"lifecycle":{"idle_ttl_ms":5000,"cache_ttl_ms":5000}}))?;
+    let policy=Policy{trusted_images:[image].into(),environment:Default::default(),memory_mb:256,cpus:1,pids:32,tmpfs_mb:16};
+    Ok((manifest,policy))
+}
 #[tokio::test]
 async fn real_writer_blocks_transfer_until_verified_stop()->anyhow::Result<()> {
     let Ok(image)=std::env::var("MESH_SQLITE_FIXTURE_IMAGE") else {return Ok(())};
-    use mesh_core::workload_runtime::Policy;
-    let manifest=serde_json::to_vec(&serde_json::json!({"version":1,"class":"fixture:db","revision":"v1","image":image,"state":{"durable":{"format":"sqlite","version":1}},"api":{"profile":"generic-http","port":8080,"readiness_path":"/readyz","bindings":[{"method":"GET","path":"/value"}]},"lifecycle":{"idle_ttl_ms":5000,"cache_ttl_ms":5000}}))?;
-    let policy=Policy{trusted_images:[image].into(),environment:Default::default(),memory_mb:256,cpus:1,pids:32,tmpfs_mb:16};
+    let (manifest,policy)=fixture(image)?;
     let a=root();let key=SigningKey::from_bytes(&[1;32]);let dest=SigningKey::from_bytes(&[2;32]);
     let b=tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir_in("/dev/shm")?;
     use std::os::unix::fs::MetadataExt;
