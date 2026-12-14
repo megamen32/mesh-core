@@ -127,10 +127,13 @@ As of this spec, isolated evidence includes direct SDK checks for the five
 example providers, two-node streaming and an OCR SDK mesh fixture, a generic
 HTTP fixture, and an isolated managed-volume persistence fixture. The downloader
 owner reports an unmodified client mesh retrieval in its own isolated harness.
-The provider owner also reports isolated standalone and two-node mesh GigaAM
-OpenAI SDK JSON/SSE success for a short Russian sentence; a longer two-sentence
-sample omitted its first sentence. These do not prove general transcription
-quality. Neither harness proves the full standalone service, gateway restart
+The provider owner reports isolated standalone and two-node mesh GigaAM
+OpenAI SDK JSON, verbose-segment and SSE success for the original two-sentence
+Russian fixture with VAD on and off, using WhisperServer revision
+`78820d101fae67b5b47856e953b9ba43ccc071ba` and bounded quiet-gap splitting.
+The bare model had dropped the first sentence; the bounded split is a necessary
+part of this evidence. Readiness is `/health`, not `/v1/models`. This does not
+prove general transcription quality. Neither harness proves the full standalone service, gateway restart
 recovery, shared Gemma runtime, or fenced stateful handover.
 The current scheduler and upstream job pool coexist; the production lifecycle
 and streaming edge still need unification. See [TASKS](TASKS.md),
