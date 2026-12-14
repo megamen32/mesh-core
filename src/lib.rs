@@ -11,6 +11,8 @@ pub mod progress_priors;
 pub mod lazy_jobs;
 #[cfg(feature = "service")]
 pub mod gateway;
+#[cfg(feature = "service")]
+pub mod ocr_worker;
 #[cfg(feature = "transport-iroh")]
 pub mod container;
 pub mod sticky;

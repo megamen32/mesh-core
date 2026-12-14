@@ -45,3 +45,30 @@ Catalog presence is not readiness. The GigaAM QA adapter uses two existing
 iroh endpoints and the workload stream protocol. This does not depend on a
 future standalone meshd API. Neither the legacy named JSON RPC nor a roster
 entry constitutes workload authorization. No public or fleet endpoint is implied.
+
+## OCR task compatibility
+
+For GrepMesh and UserIO, start `mesh-core-service --socket /absolute/private/core.sock --config /absolute/ocr.json`
+in a private directory with mode 0700. Example operator configuration:
+
+```json
+{
+  "executors": {"ocr:image": ["/absolute/mesh-core-service", "--ocr-worker", "127.0.0.1:8080"]},
+  "job_policies": {"ocr:image": {"side_effect_free": true, "streaming": false, "cacheable": false, "max_attempts": 2}}
+}
+```
+
+Use the actual pinned local OCR provider address. Check `/readyz` for class
+`ocr` and `ready: true`. `POST /v1/task/run` accepts the existing task with
+class `ocr:image`, mode `auto` and standard base64 raw bytes in `input_base64`.
+Task IDs are opaque: either consumer's stable ID format works. On success HTTP
+200 contains `status: completed`, `result_base64` (UTF-8 text in page order,
+joined with newlines) and `served_by`. No durable lookup exists for this route.
+The purity declaration is for the job policy; it does not enable retries on
+the legacy socket, and raw media is not eligible for JSON speculation.
+
+The worker recognizes PNG and JPEG signatures (up to 24 MiB minus 1 KiB) and
+PDF (16 MiB, at most 32 pages). The provider also limits PNG to 16 megapixels.
+These are stricter than the 32 MiB task transport. It posts an inline data URI
+to `/v1/ocr` once, with a 28-second timeout. No remote media URLs are fetched.
+The worker command is operator configuration, never a manifest field.

@@ -5,6 +5,32 @@ use std::{io::{BufRead, BufReader, Read, Write}, net::TcpStream, os::unix::fs::P
 struct Daemon(Child);
 
 #[test]
+fn ocr_worker_translates_raw_input_and_returns_only_text() -> anyhow::Result<()> {
+    let listener=std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let mut child=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--ocr-worker").arg(listener.local_addr()?.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?);
+    child.0.stdin.take().unwrap().write_all(b"%PDF-test")?;
+    let until=Instant::now()+Duration::from_secs(3);
+    let mut socket=loop {
+        if let Ok((s,_))=listener.accept(){break s;}
+        anyhow::ensure!(child.0.try_wait()?.is_none() && Instant::now()<until,"worker did not contact OCR provider");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut reader=BufReader::new(&socket);
+    let mut lines=reader.by_ref().lines();
+    assert_eq!(lines.next().unwrap()?,"POST /v1/ocr HTTP/1.1");
+    let mut len=0;
+    for line in lines { let line=line?; if line.is_empty(){break;} if let Some(v)=line.to_lowercase().strip_prefix("content-length: "){len=v.parse()?;} }
+    let mut body=vec![0;len];reader.read_exact(&mut body)?;
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body)?["document"]["document_url"],"data:application/pdf;base64,JVBERi10ZXN0");
+    let reply=r#"{"model":"ocr","pages":[{"index":0,"markdown":"first"},{"index":1,"markdown":"second"}]}"#;
+    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len())?;
+    let mut text=String::new(); child.0.stdout.take().unwrap().read_to_string(&mut text)?;
+    assert!(child.0.wait()?.success()); assert_eq!(text,"first\nsecond"); Ok(())
+}
+
+#[test]
 fn standalone_gateway_catalog_requires_authorization() -> anyhow::Result<()> {
     let dir=tempfile::tempdir()?;
     let config=dir.path().join("gateway.json");

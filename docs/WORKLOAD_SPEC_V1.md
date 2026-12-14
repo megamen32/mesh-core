@@ -40,6 +40,28 @@ No consumer migration is implied by this decision. See the [boundary assessment]
 
 ## Standalone portability and HTTP compatibility
 
+### Consumer contract: Local / HTTP / mesh-core
+
+The application requests an operation (for example OCR, embedding or
+transcription) with its input, options, deadline and stable operation identity.
+It consumes a typed result or stream, or a failure distinguished as unavailable
+before dispatch, rejected, or outcome unknown. This is a semantic contract, not
+a new mandatory wire envelope. Preserve each application's existing input and
+result shapes, model semantics, access checks and streaming behavior.
+
+| Operator-selected backend | Contract |
+|---|---|
+| Local | Invoke an installed implementation directly on one machine. No daemon or network required. |
+| HTTP | Use the configured compatible HTTP API with its existing client and credentials. No mesh-core runtime, socket, membership or client rewrite required. |
+| mesh-core | Delegate placement and execution to the compute service; it may run locally or use optional peer transport. |
+
+Selection is explicit; this table is not a fallback sequence. Only proven
+pre-dispatch unavailability permits switching backends automatically. After a
+possible send, retain UNKNOWN and reconcile using the selected backend's
+receipts or lookup where available. Do not retry across backends. Only mesh-core
+may speculate within its explicit purity and attempt policy. Legacy task IDs
+are correlation, not durable receipts. See [OCR compatibility](COMPUTE_GATEWAY.md#ocr-task-compatibility).
+
 An independent operator must be able to configure and run mesh-core compute on
 one machine with local providers, without `meshd`, network membership, a signed
 roster, peers, relays, owner-operated domains, credentials or private services.
