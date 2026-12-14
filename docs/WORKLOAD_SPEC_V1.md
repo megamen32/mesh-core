@@ -5,6 +5,38 @@ implemented. This document distinguishes the target contract from current proof.
 It applies to trusted, operator-managed nodes; public rollout requires a separate
 deployment decision. Existing applications retain their authorization and data.
 
+## Product and process boundary (owner decision)
+
+The target `meshd` is networking and cryptographic peer identity only: peer
+discovery, authenticated connections, and direct or relay transport. Identity
+proves which peer is connected; it does not grant application access. GPTAdmin
+uses `meshd` directly for Hub ID connectivity alongside its existing domain
+access, with application grants checked separately. Neither route replaces or
+implies the other's authorization.
+
+GrepMesh, BezHarness and UserIO use **mesh-core distributed compute**, which in
+turn uses `meshd` for peer connectivity. Placement, gateway, scheduler,
+executor, workloads, jobs and their state are mesh-core responsibilities, never
+`meshd` roles; in particular there is no `meshd all` compute mode. This is the
+target boundary, not a claim that the current consumers already use it.
+
+```mermaid
+flowchart LR
+  G[GPTAdmin] -->|Hub ID connectivity| N[meshd: network and peer identity]
+  G -->|domain access| D[Domain route]
+  A[GrepMesh] --> C[mesh-core distributed compute]
+  B[BezHarness] --> C
+  U[UserIO] --> C
+  C --> N
+  N --> P[Authenticated peers: direct or relay]
+```
+
+**Current wiring differs:** `src/bin/meshd.rs` includes `service.rs`, and the
+current shared service and `iroh_transport` also contain compute, jobs, load and
+workload handling. Existing optional GPTAdmin mesh-core socket integration is
+not proof that direct Hub ID access via a networking-only `meshd` is implemented.
+No consumer migration is implied by this decision. See the [boundary assessment](ARCHITECTURE.md#target-boundary-and-extraction-assessment).
+
 ## Workloads and catalog
 
 A workload is a digest-pinned container plus a versioned JSON manifest declaring
@@ -34,7 +66,8 @@ durable instance data is never disposable cache.
 
 ## Process topology and lifecycle
 
-One Rust binary supports gateway, scheduler, executor and combined modes. A
+One mesh-core Rust compute binary supports gateway, scheduler, executor and
+combined compute modes; these are not `meshd` modes. A
 stable authenticated ingress points to blue/green gateway instances. Drain an
 old gateway: do not accept new work and allow existing SSE/download streams to
 finish. Gateways may restart without resubmitting accepted work; clients reconnect

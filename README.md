@@ -2,14 +2,22 @@
 
 [Русский](README.ru.md) · [简体中文](README.zh.md) · [Architecture](docs/ARCHITECTURE.md) · [Workload spec v1](docs/WORKLOAD_SPEC_V1.md)
 
+**Target architecture** (not yet the deployed wiring):
+
 ```mermaid
 flowchart LR
-  A[Application] --> M[Mesh Core]
-  M --> D[Direct peer]
-  M --> R[Relay path]
-  M --> T[Task executor]
-  T --> L[Local fallback]
+  G[GPTAdmin] -->|Hub ID| N[meshd: networking and identity]
+  G -->|domain access| D[Domain route]
+  A[GrepMesh] --> C[mesh-core distributed compute]
+  B[BezHarness] --> C
+  U[UserIO] --> C
+  C --> N
+  N --> P[Direct or relay peer]
 ```
+
+Application grants remain separate from peer identity. The current daemon still
+embeds compute functionality; the separation above is a target, not a completed
+migration. See the [boundary assessment](docs/ARCHITECTURE.md#target-boundary-and-extraction-assessment).
 
 Shared Rust topology, routing and peer transport extracted from GrepMesh.
 

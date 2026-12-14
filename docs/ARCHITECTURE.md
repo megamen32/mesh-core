@@ -1,5 +1,40 @@
 # Shared implementation and boundaries
 
+## Target boundary and extraction assessment
+
+The owner-approved boundary is specified in [workload spec v1](WORKLOAD_SPEC_V1.md#product-and-process-boundary-owner-decision).
+`meshd` is networking and cryptographic peer identity only. GPTAdmin connects
+through it directly by Hub ID alongside domain access; application grants stay
+with the application. GrepMesh, BezHarness and UserIO use mesh-core distributed
+compute, which uses `meshd`. Compute roles and an all-in-one compute mode belong
+to mesh-core, never to `meshd`.
+
+**Today, not the target:** both binaries are in this repository and Cargo package.
+`src/bin/meshd.rs` includes `src/bin/service.rs`; the `service` feature includes
+`transport-iroh`. That shared service exposes placement, task and job APIs as
+well as networking. `src/iroh_transport.rs` configures and starts executors,
+load gossip, named services and workload streams alongside the endpoint, and
+dispatches those protocols. The existing GPTAdmin optional socket integration
+described in [WHY](WHY.md) is not evidence of direct Hub ID connectivity using
+the proposed network-only interface. The other target consumer paths likewise
+require separate verification and integration.
+
+**Standalone repository assessment:** a separate `meshd` repository is a
+plausible future boundary, but moving only the binary would retain the current
+dependency on mesh-core compute and would not achieve independence. First define
+a small versioned local API for peer identity, discovery and authenticated
+connections, including lifecycle and compatibility; separate network identity,
+roster, key storage, relay and transport code from compute-specific dispatch,
+gossip, placement, containers and workloads. Mesh-core must depend on that
+network interface, not the reverse; GPTAdmin may use it directly, with its own
+grants. Audit named-service protocol ownership and existing clients before
+cutover, and prove equivalent real consumer paths without changing authorization,
+identity keys or user data. The precise protocol and packaging remain design
+work. No repository move or downstream migration is authorized by this update.
+
+The sections below describe the **existing implementation**, including combined
+behavior that must not be mistaken for the target separation.
+
 The original modules come from GrepMesh; EXTRACTION.json records the source
 commit and MIT provenance. Public module names remain compatible through reexports.
 
