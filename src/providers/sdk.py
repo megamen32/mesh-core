@@ -38,7 +38,7 @@ def picture(raw):
     return {'type':'image_url','image_url':{'url':data('image/png',raw)}}
 
 def chat(parts, stream=False):
-    res = client.chat.completions.create(model=model, messages=[{'role':'user','content':parts}], stream=stream, max_tokens=128)
+    res = client.chat.completions.create(model=model, messages=[{'role':'user','content':parts}], stream=stream, max_tokens=8 if 'vision' in sys.argv else 128)
     if not stream:
         return res.choices[0].message.content
     chunks = [c.choices[0] for c in res if c.choices]

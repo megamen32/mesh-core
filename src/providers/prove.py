@@ -20,7 +20,7 @@ args = ['--pull=never','--read-only','--cap-drop=ALL','--security-opt=no-new-pri
 args += ['--ulimit','core=0:0','-e','MODEL_REVISION='+manifest['revision']]
 if workload=='embeddings' or workload.startswith('gemma4:'):
     # Keep CPU inference from spawning one thread per physical host core.
-    cores = 6 if workload.startswith('gemma4:') else 2
+    cores = {'gemma4:vision':16, 'gemma4:text':6}.get(workload,2)
     args[args.index('--cpus=2')] = f'--cpus={cores}'
     args += ['--cpuset-cpus='+','.join(map(str,sorted(os.sched_getaffinity(0))[:cores]))]
     args += ['-e','HOME=/tmp','-e','OLLAMA_MODELS=/models','-e','OLLAMA_NUM_PARALLEL=1','-e','OLLAMA_CONTEXT_LENGTH=4096','-e','GOMAXPROCS=2']
