@@ -11,7 +11,8 @@ flowchart LR
   A[GrepMesh] --> C[mesh-core distributed compute]
   B[BezHarness] --> C
   U[UserIO] --> C
-  C --> N
+  C -->|single machine| L[Local provider]
+  C -->|optional peer transport| N
   N --> P[Direct or relay peer]
 ```
 

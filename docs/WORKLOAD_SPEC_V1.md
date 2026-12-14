@@ -27,7 +27,8 @@ flowchart LR
   A[GrepMesh] --> C[mesh-core distributed compute]
   B[BezHarness] --> C
   U[UserIO] --> C
-  C --> N
+  C -->|single machine| L[Local provider]
+  C -->|optional peer transport| N
   N --> P[Authenticated peers: direct or relay]
 ```
 
@@ -36,6 +37,23 @@ current shared service and `iroh_transport` also contain compute, jobs, load and
 workload handling. Existing optional GPTAdmin mesh-core socket integration is
 not proof that direct Hub ID access via a networking-only `meshd` is implemented.
 No consumer migration is implied by this decision. See the [boundary assessment](ARCHITECTURE.md#target-boundary-and-extraction-assessment).
+
+## Standalone portability and HTTP compatibility
+
+An independent operator must be able to configure and run mesh-core compute on
+one machine with local providers, without `meshd`, network membership, a signed
+roster, peers, relays, owner-operated domains, credentials or private services.
+Provider manifests, trusted images, endpoints, model IDs and access policy are
+local operator choices. A local-only configuration must not attempt discovery
+or contact an owner service. Local authorization and image approval still apply.
+
+Prefer compatible HTTP APIs for clients. Native mesh transport is optional and
+can extend placement to peers behind the same API. Choosing local execution is
+explicit configuration, never an implicit retry after an uncertain remote call.
+Keep the existing HTTP contracts at `whisper.bezrabotnyi.com`,
+`download.bezrabotnyi.com` and `gemma.bezrabotnyi.com` compatible for existing
+clients, including authentication, response formats, streams and artifact URLs.
+These are deployment examples, not required endpoints or defaults.
 
 ## Workloads and catalog
 
@@ -154,7 +172,12 @@ Acceptance requires isolated real application paths, not just status or mocks:
 5. Cache opt-in/isolation/bypass and bounded speculative first-valid winner.
 6. Instance data survives container removal/recreation; planned cross-node
    snapshot handover survives crashes and replay attempts, rejects missing,
-   corrupt, wrong-target or stale transfers, and never starts two writers.
+    corrupt, wrong-target or stale transfers, and never starts two writers.
+7. With peer networking disabled, no roster and no access to owner services,
+   an independent operator can configure a local provider, list its model and
+   complete a real request using an unchanged compatible HTTP client. Separately
+   verify the same client contract with mesh placement enabled; a mesh-only
+   success does not prove single-machine portability.
 
 As of this spec, isolated evidence includes direct SDK checks for the five
 example providers, two-node streaming and an OCR SDK mesh fixture, a generic

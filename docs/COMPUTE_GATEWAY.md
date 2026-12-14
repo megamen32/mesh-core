@@ -17,7 +17,10 @@ socket must be dedicated to that principal because the scheduler sees its Unix U
 ```
 
 Replace placeholders with operator-approved values. Each route is a grant for
-the whole manifest; the endpoint must be a trusted local mesh adapter. The
+the whole manifest. Choose a trusted loopback HTTP provider for single-machine
+compute or a local mesh adapter for peer execution. The gateway itself needs no
+roster or `meshd`. Omit `job_socket` when only provider HTTP routes are needed.
+See [standalone portability](WORKLOAD_SPEC_V1.md#standalone-portability-and-http-compatibility). The
 gateway validates manifest pins, not the identity of the process behind a port.
 There is no direct fallback or replay. A missing reply or 502 after dispatch
 requires reconciliation. Requests are limited to 2 MiB, responses to 32 MiB,
