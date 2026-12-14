@@ -1,5 +1,40 @@
 # Shared task execution
 
+## Sticky workload lifecycle (in development)
+
+The `sticky` library exposes a deterministic scheduler and per-node, per-class,
+per-revision preparation state; it is not yet wired to mesh task delivery or a
+container runtime. A caller supplies monotonic timestamps and authorized,
+compatible nodes. Ready instances with spare capacity are preferred over
+prepared nodes; starts for the same node/class/revision are coalesced. Busy
+instances are not stopped, and a lost in-flight task is reported unknown rather
+than replayed. Idle TTL is configured per class and begins after last completion.
+
+Verified artifacts and dependencies are `loaded`, and a ready runtime is
+`active`. Stopping an idle runtime returns it to `loaded`; it does not delete
+model files. An independent per-class cache TTL can identify unused, owned,
+non-shared cache for eviction; state changes to `not_loaded` only after a
+confirmed eviction or invalidation. Partial downloads and missing dependencies
+are reported separately. Shared read-only model stores are never candidates.
+The optional `workload_stream` transport forwards only declared class and
+method/path combinations to an operator-configured Unix socket, for configured
+mesh peers. It streams bounded responses without automatic retry. A separate
+runtime must execute scheduler effects, own the socket and container lifecycle,
+and hold capacity until the response ends. The production runtime, cache
+deletion and durable-state snapshot/restore are not yet integrated.
+
+Workloads use a versioned JSON definition with a pinned image, API bindings,
+readiness path and lifecycle TTLs. The local operator separately allowlists
+images. Optional durable-state declarations are distinct from disposable cache;
+cache keys include tenant, class, revision, canonical JSON input and options and
+require deterministic opt-in. The declaration alone does not provide durable
+storage or fencing.
+`workload_snapshot::{seal, verify}` provides a bounded, identity-bound portable
+envelope with corruption detection. The caller must capture a consistent snapshot
+and enforce an external single-writer fence; checksums do not authenticate a
+snapshot or constitute a lease. No stateful workload can safely be launched or
+migrated by this library until those runtime operations are implemented.
+
 `mesh-core` exposes one small task contract for applications that need work
 performed locally or by a private fleet node. Applications keep a thin client
 and may provide a small local executor. Heavy implementations, such as OCR,

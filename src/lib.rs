@@ -5,6 +5,11 @@ pub mod topology_cache;
 pub mod request;
 pub mod placement;
 pub mod task;
+pub mod sticky;
+pub mod workload;
+pub mod workload_snapshot;
+#[cfg(all(unix, feature = "transport-iroh"))]
+pub mod workload_stream;
 
 #[cfg(feature = "transport")]
 pub mod transport;

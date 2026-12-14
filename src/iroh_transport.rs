@@ -27,6 +27,8 @@ pub const GOSSIP: u8 = 1;
 pub const RPC: u8 = 2;
 pub const BULK: u8 = 3;
 pub const TASK: u8 = 4;
+#[cfg(unix)]
+pub const WORKLOAD_STREAM: u8 = 5;
 const ATTEMPT: Duration = Duration::from_secs(10);
 
 #[cfg(target_os = "android")]
@@ -45,6 +47,8 @@ pub struct Peer {
 pub struct Config {
     pub relay_policy: Option<Vec<crate::roster::Relay>>,
     pub services: std::collections::BTreeMap<String, PathBuf>,
+    #[cfg(unix)]
+    pub workload_services: std::collections::BTreeMap<String, crate::workload_stream::Service>,
     pub status_file: Option<PathBuf>,
     pub relays: Vec<RelayUrl>,
     pub use_n0_public_relays: bool,
@@ -66,6 +70,8 @@ impl Default for Config {
         Self {
             relay_policy: None,
             services: Default::default(),
+            #[cfg(unix)]
+            workload_services: Default::default(),
             status_file: None,
             relays: vec![],
             use_n0_public_relays: true,
@@ -342,6 +348,10 @@ impl MeshTransport {
             started,
             executors.clone(),
             std::sync::Arc::new(crate::named_service::Services::new(config.services.clone(),config.peers.iter().map(|p| p.node_id).collect())),
+            #[cfg(unix)]
+            std::sync::Arc::new(config.workload_services.clone()),
+            #[cfg(unix)]
+            std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),
         ));
         Ok(Self {
             relay_usage,
@@ -765,12 +775,20 @@ async fn accept_loop(
     started: Instant,
     executors: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
     services: std::sync::Arc<crate::named_service::Services>,
+    #[cfg(unix)]
+    workload_services: std::sync::Arc<std::collections::BTreeMap<String, crate::workload_stream::Service>>,
+    #[cfg(unix)]
+    workload_peers: std::sync::Arc<std::collections::BTreeSet<EndpointId>>,
 ) {
     while let Some(incoming) = ep.accept().await {
         let gossip = gossip.clone();
         let status = status.clone();
         let services = services.clone();
         let executors = executors.clone();
+        #[cfg(unix)]
+        let workload_services = workload_services.clone();
+        #[cfg(unix)]
+        let workload_peers = workload_peers.clone();
         tokio::spawn(async move {
             let conn = incoming.await?;
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -778,11 +796,20 @@ async fn accept_loop(
                 let conn = conn.clone();
                 let services = services.clone();
                 let executors = executors.clone();
+                #[cfg(unix)]
+                let workload_services = workload_services.clone();
+                #[cfg(unix)]
+                let workload_peers = workload_peers.clone();
                 let mut snapshot = *status.borrow();
                 snapshot.uptime_s = started.elapsed().as_secs();
                 tokio::spawn(async move {
                     let mut frame = [0; 9];
                     recv.read_exact(&mut frame[..1]).await?;
+                    #[cfg(unix)]
+                    if frame[0] == WORKLOAD_STREAM {
+                        crate::workload_stream::serve(conn.remote_id(), &workload_peers, &workload_services, send, recv).await?;
+                        return Ok::<_, anyhow::Error>(());
+                    }
                     if frame[0] == RPC {
                         timeout(crate::named_service::DEADLINE, async {
                             let bytes = recv.read_to_end(crate::named_service::LIMIT).await?;
