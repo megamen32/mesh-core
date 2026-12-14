@@ -12,6 +12,18 @@ fn class(vram: u64) -> JobClass {
 }
 
 #[tokio::test]
+async fn startup_reconciliation_does_not_remove_unowned_containers() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let fake = dir.path().join("docker");
+    std::fs::write(&fake, format!("#!/bin/sh\necho \"$1\" >> {}\ncase \"$1\" in ps) echo foreign;; esac\n", log.display())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pool = Pool::with_docker(BTreeMap::new(), Budget::default(), fake.to_str().unwrap().into());
+    pool.cleanup_orphans().await;
+    assert!(!std::fs::read_to_string(&log).unwrap().lines().any(|line| line == "rm"));
+}
+
+#[tokio::test]
 async fn stdin_jobs_run_through_docker_and_respect_vram() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
@@ -38,6 +50,53 @@ async fn stdin_jobs_run_through_docker_and_respect_vram() {
 
 fn http_class(vram: u64, port: u16) -> JobClass {
     JobClass { invoke: Invoke::Http { port, path: "/run".into(), content_type: "text/plain".into(), health_path: None, args: vec![] }, ..class(vram) }
+}
+
+#[tokio::test]
+async fn cancelled_caller_does_not_stop_a_busy_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let fake = dir.path().join("docker");
+    std::fs::write(&fake, format!("#!/bin/sh\necho \"$1\" >> {0}\ncase \"$1\" in run) sleep 0.6; echo finished >> {0};; esac\n", log.display())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pool = Pool::with_docker(BTreeMap::from([("slow".to_string(), class(1))]), Budget { vram_mb:100, ram_mb:1000 }, fake.to_str().unwrap().into());
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), pool.run("slow", b"x")).await.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(pool.queue_len(), 1, "running work must retain its reservation");
+    assert!(!std::fs::read_to_string(&log).unwrap().lines().any(|line| line == "rm"));
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert_eq!(pool.queue_len(), 0);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let finished = calls.lines().position(|line| line == "finished").unwrap();
+    if let Some(removed) = calls.lines().position(|line| line == "rm") { assert!(removed > finished); }
+}
+
+#[tokio::test]
+async fn truncated_response_quarantines_instance_without_stopping_or_replaying() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let request = read_request(&mut socket).await;
+                if request.starts_with("GET") { let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await; }
+                else { let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial").await; }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let fake = dir.path().join("docker");
+    std::fs::write(&fake, format!("#!/bin/sh\necho \"$1 $3\" >> {}\ncase \"$1\" in port) echo 127.0.0.1:{port};; esac\n", log.display())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pool = Pool::with_docker(BTreeMap::from([("a".to_string(), http_class(1, 80))]), Budget { vram_mb:100, ram_mb:1000 }, fake.to_str().unwrap().into());
+    assert!(pool.run("a", b"x").await.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(pool.queue_len(), 1);
+    assert!(!std::fs::read_to_string(&log).unwrap().lines().any(|line| line.starts_with("rm ")));
+    server.abort();
 }
 
 #[tokio::test]
@@ -80,28 +139,26 @@ async fn http_slots_stay_warm_and_swap_when_vram_is_short() {
 }
 
 #[tokio::test]
-async fn cancelled_task_frees_its_reservation_and_removes_the_container() {
+async fn cancelled_queued_task_does_not_run_later() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
     let fake = dir.path().join("docker");
     std::fs::write(&fake, format!(
-        // `rm -f` kills the running "container", which ends its `docker run`.
-        "#!/bin/sh\necho \"$1 $3\" >> {log}\ncase \"$1\" in run) sleep 5 & echo $! > {log}.pid; wait;; rm) kill $(cat {log}.pid) 2>/dev/null; true;; esac\n",
+        "#!/bin/sh\necho \"$1 $3\" >> {log}\ncase \"$1\" in run) sleep 0.6;; esac\n",
         log = log.display()
     )).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let pool = Pool::with_docker(BTreeMap::from([("slow".to_string(), class(6000))]),
         Budget { vram_mb: 8000, ram_mb: 1000 }, fake.to_str().unwrap().into());
-    let cut = tokio::time::timeout(std::time::Duration::from_millis(300), pool.run("slow", b"x")).await;
-    assert!(cut.is_err());
+    let first_pool = pool.clone();
+    let first = tokio::spawn(async move { first_pool.run("slow", b"x").await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), pool.run("slow", b"y")).await.is_err());
+    first.await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(pool.queue_len(), 0);
-    // The budget comes back once removal is confirmed, so the next task is admitted.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let second = tokio::time::timeout(std::time::Duration::from_millis(300), pool.run("slow", b"y")).await;
-    assert!(second.is_err(), "admitted and running, not refused");
     let calls = std::fs::read_to_string(&log).unwrap();
-    assert!(calls.lines().any(|l| l == "rm meshjob-slow-1"), "{calls}");
-    assert!(calls.lines().any(|l| l == "run meshjob-slow-2"), "{calls}");
+    assert_eq!(calls.lines().filter(|l| l.starts_with("run ")).count(), 1, "{calls}");
 }
 
 #[tokio::test]
@@ -175,19 +232,19 @@ async fn http_errors_keep_the_container_only_for_a_complete_4xx() {
     assert_eq!(pool.warm_classes(), ["a"]);
     assert!(!removed("meshjob-a-1"));
 
-    // Caller gives up while the 4xx body is still arriving: the container retires.
-    // Cancel only after the server has sent the 400 head and part of its body.
+    // Complete 3xx is a failure, but the reply has finished so retirement is safe.
+    assert!(pool.run("a", b"302").await.is_err());
+    settle().await;
+    assert!(removed("meshjob-a-1"), "{}", std::fs::read_to_string(&log).unwrap());
+
+    // A caller leaving during an incomplete reply must not stop potentially busy work.
     tokio::select! {
         _ = pool.run("a", b"slow") => panic!("a body that never ends cannot complete"),
         _ = async { partial_sent.notified().await; settle().await } => {}
     }
-    settle().await;
-    assert!(removed("meshjob-a-1"), "{}", std::fs::read_to_string(&log).unwrap());
-
-    // 3xx is not a client error: the container retires too.
-    assert!(pool.run("a", b"302").await.is_err());
-    settle().await;
-    assert!(removed("meshjob-a-2"), "{}", std::fs::read_to_string(&log).unwrap());
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(!removed("meshjob-a-2"), "{}", std::fs::read_to_string(&log).unwrap());
+    assert_eq!(pool.queue_len(), 1, "unknown work retains its reservation");
 }
 
 /// Reads one HTTP request (head plus content-length body) and returns it as text.

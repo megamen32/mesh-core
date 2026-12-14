@@ -2,7 +2,7 @@
 use crate::quality::{Load, Policy, Reply, Status};
 use anyhow::{ensure, Context, Result};
 use iroh::{
-    endpoint::{presets, Connection, ReadError, ReadToEndError, TransportAddrUsage},
+    endpoint::{presets, Connection, TransportAddrUsage},
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher,
 };
@@ -933,6 +933,7 @@ pub enum TaskDispatchError {
     Unreachable,
     FirstResponseTimeout,
     InvalidResponse,
+    Unknown,
 }
 
 impl MeshTransport {
@@ -945,9 +946,17 @@ impl MeshTransport {
         first_response_budget: Duration,
         deadline: Duration,
     ) -> std::result::Result<Vec<u8>, TaskDispatchError> {
-        let start = async {
+        let started = Instant::now();
+        let preflight = async {
             let conn = self.connect_with_routes(node_id, &[], false).await?;
-            let (mut send, mut recv) = conn.open_bi().await?;
+            let (send, recv) = conn.open_bi().await?;
+            Ok::<_, anyhow::Error>((conn, send, recv))
+        };
+        let (conn, mut send, mut recv) = timeout(first_response_budget, preflight)
+            .await
+            .map_err(|_| TaskDispatchError::FirstResponseTimeout)?
+            .map_err(|_| TaskDispatchError::Unreachable)?;
+        let send_and_ack = async {
             send.write_u8(TASK).await?;
             send.write_all(&serde_json::to_vec(&TaskWire {
                 task_id: task_id.into(),
@@ -958,25 +967,23 @@ impl MeshTransport {
             send.finish()?;
             let mut first = [0];
             recv.read_exact(&mut first).await?;
-            Ok::<_, anyhow::Error>((conn, recv, first[0]))
+            Ok::<_, anyhow::Error>(first[0])
         };
-        let (_conn, mut recv, first) = timeout(first_response_budget, start)
+        let first = timeout(first_response_budget.saturating_sub(started.elapsed()), send_and_ack)
             .await
-            .map_err(|_| TaskDispatchError::FirstResponseTimeout)?
-            .map_err(|_| TaskDispatchError::Unreachable)?;
+            .map_err(|_| TaskDispatchError::Unknown)?
+            .map_err(|_| TaskDispatchError::Unknown)?;
+        let _conn = conn;
         let mut bytes = recv.read_to_end(TASK_WIRE_LIMIT).await
-            .map_err(|error| match error {
-                ReadToEndError::Read(ReadError::ConnectionLost(_)) => TaskDispatchError::Unreachable,
-                _ => TaskDispatchError::InvalidResponse,
-            })?;
+            .map_err(|_| TaskDispatchError::Unknown)?;
         // Older workers start their response with the JSON body.
         if first != b' ' {
             bytes.insert(0, first);
         }
         let reply: TaskWireReply = serde_json::from_slice(&bytes)
-            .map_err(|_| TaskDispatchError::InvalidResponse)?;
+            .map_err(|_| TaskDispatchError::Unknown)?;
         if reply.task_id != task_id {
-            return Err(TaskDispatchError::InvalidResponse);
+            return Err(TaskDispatchError::Unknown);
         }
         Ok(reply.result)
     }

@@ -41,9 +41,12 @@ struct Lease {
     /// Retire the container on drop: not yet started, cold, or possibly
     /// still working on a request nobody waits for.
     remove: bool,
+    /// An incomplete response has unknown execution state; retain the slot.
+    hold_unknown: bool,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.hold_unknown { return; }
         // One lock: no other request can pick the slot between release and retirement.
         let drained = {
             let mut state = self.pool.state.lock().unwrap();
@@ -105,16 +108,14 @@ impl Pool {
         state.waiting.values().sum::<u32>() + state.slots.iter().map(|s| s.busy).sum::<u32>()
     }
 
-    /// Remove leftovers of an earlier process before serving.
+    /// Discover old labels, but do not assume their owner or busy state.
     pub async fn cleanup_orphans(&self) {
         let out = Command::new(&self.docker)
             .args(["ps", "-aq", "--filter", "label=mesh-core.job=1"])
             .output().await;
         if let Ok(out) = out {
-            let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_owned).collect();
-            if !ids.is_empty() {
-                let _ = Command::new(&self.docker).arg("rm").arg("-f").args(&ids).output().await;
-            }
+            let count = String::from_utf8_lossy(&out.stdout).split_whitespace().count();
+            if count > 0 { eprintln!("mesh-core: {count} previously labelled containers left untouched for reconciliation"); }
         }
     }
 
@@ -209,11 +210,9 @@ impl Pool {
         }).await?
     }
 
-    /// Run one task. The caller bounds it with its deadline; dropping the
-    /// future releases the reservation and retires a container that may
-    /// still be working.
+    /// Once admitted, work keeps its reservation even if the caller disconnects.
     pub async fn run(self: &Arc<Self>, class_name: &str, input: &[u8]) -> Result<Vec<u8>> {
-        let class = self.classes.get(class_name).context("unsupported task class")?;
+        let class = self.classes.get(class_name).context("unsupported task class")?.clone();
         {
             let mut state = self.state.lock().unwrap();
             let waiting = state.waiting.entry(class_name.to_owned()).or_default();
@@ -221,11 +220,11 @@ impl Pool {
             *waiting += 1;
         }
         let waiting = Waiting(self.clone(), class_name.to_owned());
-        let (mut lease, evict, start) = loop {
+        let (lease, evict, start) = loop {
             let notified = self.changed.notified();
             let decision = {
                 let mut state = self.state.lock().unwrap();
-                match plan_admit(class_name, class, &state.slots, self.budget) {
+                match plan_admit(class_name, &class, &state.slots, self.budget) {
                     Admit::Use { name } => {
                         let slot = state.slots.iter_mut().find(|s| s.name == name).expect("planned slot");
                         slot.busy += 1;
@@ -247,28 +246,35 @@ impl Pool {
             };
             match decision {
                 // The guard exists before any await, so cancellation releases it.
-                Some((name, evict, start)) => break (Lease { pool: self.clone(), name, remove: start }, evict, start),
+                Some((name, evict, start)) => break (Lease { pool: self.clone(), name, remove: start, hold_unknown:false }, evict, start),
                 None => notified.await,
             }
         };
         drop(waiting);
+        let pool = self.clone();
+        let input = input.to_vec();
+        tokio::spawn(async move { pool.run_admitted(class, input, lease, evict, start).await }).await?
+    }
+
+    async fn run_admitted(self: &Arc<Self>, class: JobClass, input: Vec<u8>, mut lease: Lease, evict: Vec<String>, start: bool) -> Result<Vec<u8>> {
         anyhow::ensure!(self.remove_confirmed(&evict).await, "could not unload idle job container");
         match &class.invoke {
             Invoke::Stdin { .. } => {
                 lease.remove = true; // Cold: the container never outlives its task.
-                self.run_stdin(class, &lease.name, input).await
+                self.run_stdin(&class, &lease.name, &input).await
             }
             Invoke::Http { port, path, content_type, health_path, .. } => {
                 if start {
-                    let host_port = self.start_http(class, &lease.name, *port, health_path.as_deref()).await?;
+                    let host_port = self.start_http(&class, &lease.name, *port, health_path.as_deref()).await?;
                     if let Some(slot) = self.state.lock().unwrap().slots.iter_mut().find(|s| s.name == lease.name) {
                         slot.port = Some(host_port);
                     }
                 }
                 let host_port = self.state.lock().unwrap().slots.iter()
                     .find(|s| s.name == lease.name).and_then(|s| s.port).context("job slot lost")?;
-                // Until the reply is in, a dropped or failed request retires the container.
-                lease.remove = true;
+                // A failed or truncated response does not prove execution stopped.
+                lease.remove = false;
+                lease.hold_unknown = true;
                 let reply = self.http
                     .post(format!("http://127.0.0.1:{host_port}{path}"))
                     .header("content-type", content_type.as_str())
@@ -276,15 +282,12 @@ impl Pool {
                     .send().await.map_err(|_| anyhow!("job container unreachable"))?;
                 if !reply.status().is_success() {
                     let code = reply.status().as_u16();
-                    // 4xx: the container is fine, the input is not; but only once the
-                    // whole reply is read, so a half-sent body never meets the next task.
-                    // Other failures retire at once, so the caller still has time to try another node.
-                    if (400..500).contains(&code) {
-                        lease.remove = !tokio::time::timeout(Duration::from_secs(5), drain(reply)).await.unwrap_or(false);
-                    }
+                    let complete = tokio::time::timeout(Duration::from_secs(5), drain(reply)).await.unwrap_or(false);
+                    if complete { lease.hold_unknown = false; lease.remove = !(400..500).contains(&code); }
                     bail!("job container answered {code}");
                 }
                 let body = read_capped(reply, MAX_RESULT).await?;
+                lease.hold_unknown = false;
                 lease.remove = false;
                 Ok(body)
             }

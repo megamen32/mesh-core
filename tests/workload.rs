@@ -1,4 +1,4 @@
-use mesh_core::workload::{cache_key, parse_manifest, Policy};
+use mesh_core::workload::{cache_key, parse_manifest, CacheAccess, Policy};
 
 const FIXTURE: &str = r#"{
   "version": 1,
@@ -48,17 +48,23 @@ fn optional_state_separates_required_durable_data_from_deterministic_cache() {
 #[test]
 fn deterministic_cache_key_is_tenant_revision_input_and_options_scoped() {
     let policy = Policy { trusted_images: ["example/echo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()].into() };
-    let json = FIXTURE.replace("\"version\": 1,", "\"version\": 1, \"state\": {\"cache\": {\"deterministic\": true}},");
+    let json = FIXTURE.replace("\"version\": 1,", "\"version\": 1, \"state\": {\"cache\": {\"deterministic\": true}},").replace("\"path\": \"/echo\"}", "\"path\": \"/echo\", \"operation_id\": \"echo\", \"deterministic_cache\": true}");
     let m = parse_manifest(json.as_bytes(), &policy).unwrap();
+    let access = CacheAccess { method:"POST".into(), path:"/echo".into(), operation_id:"echo".into(), authorized:true, streaming:false, state_dependent:false, complete:true };
     let input = serde_json::json!({"b":2,"a":1});
     let options = serde_json::json!({"quality":1});
-    let key = cache_key(&m, "tenant-a", &input, &options).unwrap();
-    assert_eq!(key, cache_key(&m, "tenant-a", &serde_json::json!({"a":1,"b":2}), &options).unwrap());
-    assert_ne!(key, cache_key(&m, "tenant-b", &input, &options).unwrap());
-    assert_ne!(key, cache_key(&m, "tenant-a", &input, &serde_json::json!({"quality":2})).unwrap());
+    let key = cache_key(&m, &access, "tenant-a", &input, &options).unwrap();
+    assert_eq!(key, cache_key(&m, &access, "tenant-a", &serde_json::json!({"a":1,"b":2}), &options).unwrap());
+    assert_ne!(key, cache_key(&m, &access, "tenant-b", &input, &options).unwrap());
+    assert_ne!(key, cache_key(&m, &access, "tenant-a", &input, &serde_json::json!({"quality":2})).unwrap());
     let mut revision = m.clone(); revision.revision = "v2".into();
-    assert_ne!(key, cache_key(&revision, "tenant-a", &input, &options).unwrap());
-    assert!(cache_key(&parse_manifest(FIXTURE.as_bytes(), &policy).unwrap(), "tenant-a", &input, &options).is_err());
+    assert_ne!(key, cache_key(&revision, &access, "tenant-a", &input, &options).unwrap());
+    let mut image = m.clone(); image.image = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+    assert_ne!(key, cache_key(&image, &access, "tenant-a", &input, &options).unwrap());
+    let mut stateful = m.clone();
+    stateful.state.as_mut().unwrap().durable = Some(mesh_core::workload::Durable { format:"sqlite".into(), version:1 });
+    assert!(cache_key(&stateful, &access, "tenant-a", &input, &options).unwrap().is_none());
+    assert!(cache_key(&parse_manifest(FIXTURE.as_bytes(), &policy).unwrap(), &access, "tenant-a", &input, &options).unwrap().is_none());
 }
 
 #[test]
@@ -74,7 +80,9 @@ fn sixth_http_container_runs_from_manifest_and_reuses_warm_instance() {
     let output = Command::new("docker").args(["build", "--network=none", "--pull=false", "-q", "tests/fixtures/echo"]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let mut owned = Cleanup { image: String::from_utf8(output.stdout).unwrap().trim().into(), container: String::new() };
-    let manifest = FIXTURE.replace("example/echo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &owned.image);
+    let manifest = FIXTURE.replace("example/echo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &owned.image)
+        .replace("\"version\": 1,", "\"version\": 1, \"state\": {\"cache\": {\"deterministic\": true}},")
+        .replace("\"path\": \"/echo\"}", "\"path\": \"/echo\", \"operation_id\": \"echo\", \"deterministic_cache\": true}");
     let policy = Policy { trusted_images: [owned.image.clone()].into() };
     let spec = parse_manifest(manifest.as_bytes(), &policy).unwrap();
     let mut scheduler = Scheduler::new([(spec.class.clone(), spec.lifecycle.idle_ttl_ms)].into());
@@ -111,6 +119,31 @@ fn sixth_http_container_runs_from_manifest_and_reuses_warm_instance() {
     let (next, actions) = transition(scheduler, Event::Submit { task:make_task("two"), node:"local".into(), now:3 }); scheduler = next;
     assert!(matches!(actions.as_slice(), [Action::Dispatch { instance, .. }] if instance == &owned.container)); request();
     let (next, _) = transition(scheduler, Event::Completed { instance:owned.container.clone(), task_id:"two".into(), now:4 }); scheduler = next;
-    let (_, actions) = transition(scheduler, Event::Tick { now:1004 });
+    let root = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cache = mesh_core::workload_cache::Cache::open(root.path()).unwrap();
+    let access = CacheAccess { method:"POST".into(), path:"/echo".into(), operation_id:"echo".into(), authorized:true, streaming:false, state_dependent:false, complete:true };
+    let input = serde_json::json!({"value":"ping"}); let options = serde_json::json!({});
+    let mut executions = 0;
+    for now in [5, 6] {
+        if cache.get(&spec, &access, "tenant-a", &input, &options, now).unwrap().is_none() {
+            let (next, actions) = transition(scheduler, Event::Submit { task:make_task("three"), node:"local".into(), now }); scheduler = next;
+            assert!(matches!(actions.as_slice(), [Action::Dispatch { instance, .. }] if instance == &owned.container));
+            request(); executions += 1;
+            cache.put(&spec, &access, "tenant-a", &input, &options, b"ping", now).unwrap();
+            let (next, _) = transition(scheduler, Event::Completed { instance:owned.container.clone(), task_id:"three".into(), now }); scheduler = next;
+        }
+    }
+    assert_eq!(executions, 1);
+    let (_, actions) = transition(scheduler, Event::Tick { now:1005 });
     assert_eq!(actions, vec![Action::Stop { instance:owned.container.clone() }]);
+    assert!(Command::new("docker").args(["rm", "-f", &owned.container]).status().unwrap().success());
+    owned.container.clear();
+    drop(cache);
+    let cache = mesh_core::workload_cache::Cache::open(root.path()).unwrap();
+    assert_eq!(cache.get(&spec, &access, "tenant-a", &input, &options, 7).unwrap(), Some(b"ping".to_vec()));
+    assert!(cache.get(&spec, &access, "tenant-b", &input, &options, 7).unwrap().is_none());
+    let mut other_revision = spec.clone(); other_revision.revision = "v2".into();
+    assert!(cache.get(&other_revision, &access, "tenant-a", &input, &options, 7).unwrap().is_none());
 }

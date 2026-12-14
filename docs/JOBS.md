@@ -39,36 +39,34 @@ Command arguments go inside `invoke`, e.g.
   least recently used first. Busy containers are never stopped: the task waits
   in this host's queue. This lets models that do not fit together (gemma and
   embeddings, diarization and STT) take turns on one GPU.
-- A container whose task failed, timed out or was abandoned by its caller is
-  removed, because the pool cannot know whether it is still computing. It
-  takes no new tasks from then on and is removed once its other in-flight
-  tasks (with `concurrency` above 1) have finished. The one exception is an
-  HTTP job that answered 4xx with a complete reply: the input was bad, the
-  container is fine, so it stays warm.
+- Admitted work retains its reservation if the caller leaves. An incomplete
+  response has an unknown outcome: its reservation is quarantined rather than
+  stopping or reusing a potentially busy container. A complete HTTP 4xx keeps
+  the container warm; a complete non-4xx failure may retire it after work ends.
 - An unloaded container keeps its VRAM/RAM reserved until `docker rm`
   succeeds; failed removals are retried by the reaper.
-- Workers accept tasks only from roster peers and stop waiting (and free the
-  queue position) when the caller's deadline passes or the caller disconnects.
-- Idle containers past `idle_unload_s` are unloaded. Containers labelled
-  `mesh-core.job=1` left by an earlier process are removed at start.
+- Workers accept tasks only from roster peers. A caller that leaves before
+  admission loses its queue position; admitted work continues until resolved.
+- Idle containers past `idle_unload_s` are unloaded. On restart, previously
+  labelled containers are reported but not removed without ownership and busy
+  state reconciliation.
 - Load gossip carries `classes_supported`, `queue_len` (waiting + running) and
   `warm_classes`. Callers try the node that last served the class first
   (sticky), then warm nodes, then shorter queues. A failed node falls to the
   existing cooldown and retry rules.
 
 All decisions are pure functions in `src/jobs.rs`; `src/container.rs` only runs
-docker and HTTP. Duplicate execution stays possible (see TASKS.md): `task_id`
-is the idempotency key.
+docker and HTTP. Unknown outcomes are not automatically replayed (see TASKS.md);
+`task_id` remains the caller's idempotency key.
 
 The binary uses `docker` from PATH, or `MESH_DOCKER`. The service account must
 be allowed to run docker.
 
 ## Operational notes
 
-- Stopping meshd leaves warm containers running; the next start with job
-  classes removes everything labelled `mesh-core.job=1`. After disabling jobs
-  or rolling back, clean up with
-  `docker rm -f $(docker ps -aq --filter label=mesh-core.job=1)`.
+- Stopping meshd leaves warm containers running. A subsequent start does not
+  delete them automatically; reconcile ownership, active work and retained data
+  before any manual cleanup.
 - HTTP job ports are published on 127.0.0.1 only. Any local process can reach
   them, bypassing the queue; images that must not be called directly need
   their own access control. A warm slot remembers its host port, not the

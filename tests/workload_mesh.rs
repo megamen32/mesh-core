@@ -1,7 +1,7 @@
 #![cfg(all(unix, feature = "transport-iroh"))]
 
-use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
-use mesh_core::workload_stream::{open, Binding, Request, Service};
+use mesh_core::iroh_transport::{Config, MeshTransport, Peer, TaskDispatchError};
+use mesh_core::workload_stream::{open, Binding, CacheConfig, Request, Service};
 use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::UnixListener, sync::oneshot, time::{timeout, Duration}};
 
@@ -26,7 +26,7 @@ async fn declared_authorized_stream_is_incremental_and_never_replayed() -> anyho
         let _ = wait.await;
         let _ = stream.write_all(b"data: last\n\n").await;
     });
-    let service = Service { socket, bindings: vec![Binding { method: "POST".into(), path: "/v1/chat/completions".into() }] };
+    let service = Service { socket, bindings: vec![Binding { method: "POST".into(), path: "/v1/chat/completions".into() }], cache:None };
     let server = MeshTransport::start(Config { key_path: Some(dir.path().join("server.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers: vec![Peer { node_id:client_key.public(), addresses:vec![], relay_url:None }], workload_services:BTreeMap::from([("vision".into(), service)]), ..Default::default() }).await?;
     let client = MeshTransport::start(Config { key_path:Some(dir.path().join("client.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:server.node_id(), addresses:server.bound_sockets(), relay_url:None }], ..Default::default() }).await?;
     let outsider = MeshTransport::start(Config { key_path:Some(dir.path().join("outsider.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:server.node_id(), addresses:server.bound_sockets(), relay_url:None }], ..Default::default() }).await?;
@@ -49,5 +49,64 @@ async fn declared_authorized_stream_is_incremental_and_never_replayed() -> anyho
     provider.await?;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     client.close().await; server.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn authorized_mesh_cache_skips_only_opted_in_operation() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let client_key = iroh::SecretKey::generate();
+    std::fs::write(dir.path().join("client.key"), client_key.to_bytes())?;
+    let socket = dir.path().join("cache-provider.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let provider = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut header=Vec::new();
+                while !header.ends_with(b"\r\n\r\n") { let mut b=[0]; if stream.read_exact(&mut b).await.is_err() { return; } header.push(b[0]); }
+                let head = String::from_utf8_lossy(&header);
+                let len = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                let mut body=vec![0;len]; if stream.read_exact(&mut body).await.is_err() { return; }
+                count.fetch_add(1, Ordering::SeqCst);
+                let reply: &[u8] = if head.starts_with("POST /partial ") { b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{}" } else { b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" };
+                let _ = stream.write_all(reply).await;
+            });
+        }
+    });
+    let image = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let manifest = format!(r#"{{"version":1,"class":"fixture","revision":"v1","image":"{image}","api":{{"profile":"generic-http","port":8080,"readiness_path":"/readyz","bindings":[{{"method":"POST","path":"/cached","operation_id":"cached","deterministic_cache":true}},{{"method":"POST","path":"/live","operation_id":"live"}},{{"method":"POST","path":"/partial","operation_id":"partial","deterministic_cache":true}}]}},"lifecycle":{{"idle_ttl_ms":10,"cache_ttl_ms":10000}},"state":{{"cache":{{"deterministic":true}}}}}}"#);
+    let cache = CacheConfig { manifest_json:manifest, trusted_images:[image.into()].into(), tenants:BTreeMap::from([(client_key.public().to_string(), "tenant-a".into())]), root:dir.path().to_owned() };
+    let service = Service { socket, bindings:vec![Binding { method:"POST".into(),path:"/cached".into() }, Binding { method:"POST".into(),path:"/live".into() }, Binding { method:"POST".into(),path:"/partial".into() }], cache:Some(cache) };
+    let server = MeshTransport::start(Config { key_path:Some(dir.path().join("server.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:client_key.public(),addresses:vec![],relay_url:None }], workload_services:BTreeMap::from([("fixture".into(),service)]), ..Default::default() }).await?;
+    let client = MeshTransport::start(Config { key_path:Some(dir.path().join("client.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:server.node_id(),addresses:server.bound_sockets(),relay_url:None }], ..Default::default() }).await?;
+    for (path, body) in [("/cached", "{}"), ("/cached", "{}"), ("/live", "{}"), ("/live", "{}"), ("/partial", "{}"), ("/partial", "{}"), ("/cached", "{\"stream\":true}"), ("/cached", "{\"stream\":true}")] {
+        let mut response = open(&client, server.node_id(), Request { class:"fixture".into(), method:"POST".into(), path:path.into(), content_type:"application/json".into(), body:body.as_bytes().to_vec() }).await?;
+        let mut bytes=Vec::new(); while let Some(chunk)=response.next_chunk().await? { bytes.extend(chunk); }
+        assert!(bytes.ends_with(b"{}"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
+    provider.abort(); client.close().await; server.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_task_disconnect_reports_unknown_not_unreachable() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let client_key = iroh::SecretKey::generate();
+    std::fs::write(dir.path().join("client.key"), client_key.to_bytes())?;
+    let server = MeshTransport::start(Config { key_path:Some(dir.path().join("server.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:client_key.public(),addresses:vec![],relay_url:None }], executors:BTreeMap::from([("slow".into(), vec!["/bin/sleep".into(), "1".into()])]), ..Default::default() }).await?;
+    let client = Arc::new(MeshTransport::start(Config { key_path:Some(dir.path().join("client.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:server.node_id(),addresses:server.bound_sockets(),relay_url:None }], ..Default::default() }).await?);
+    let peer = server.node_id();
+    let worker = client.clone();
+    let call = tokio::spawn(async move { worker.run_task(peer,"once","slow",b"",Duration::from_secs(2),Duration::from_secs(3)).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.close().await;
+    assert!(matches!(timeout(Duration::from_secs(5), call).await??, Err(TaskDispatchError::Unknown)));
+    if let Ok(client) = Arc::try_unwrap(client) { client.close().await; }
     Ok(())
 }

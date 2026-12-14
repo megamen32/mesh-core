@@ -26,9 +26,18 @@ deletion and durable-state snapshot/restore are not yet integrated.
 Workloads use a versioned JSON definition with a pinned image, API bindings,
 readiness path and lifecycle TTLs. The local operator separately allowlists
 images. Optional durable-state declarations are distinct from disposable cache;
-cache keys include tenant, class, revision, canonical JSON input and options and
-require deterministic opt-in. The declaration alone does not provide durable
-storage or fencing.
+cache keys include tenant, class, revision, method, route, operation ID,
+canonical JSON input and options. Cache is disabled unless both the workload
+and the specific operation opt in. For example:
+
+```json
+{"method":"POST","path":"/embed","operation_id":"embed-v1","deterministic_cache":true}
+```
+
+The operator must authorize a request before lookup. Streaming,
+state-dependent and incomplete responses bypass result caching. Cache files are
+operator-owned and independent of container removal. The optional durable-state
+declaration alone does not provide durable state storage or fencing.
 `workload_snapshot::{seal, verify}` provides a bounded, identity-bound portable
 envelope with corruption detection. The caller must capture a consistent snapshot
 and enforce an external single-writer fence; checksums do not authenticate a
@@ -71,10 +80,10 @@ unreachable, has no capable node, or exhausts its finite attempts.
 
 The pure planner chooses `RunLocal`, `Dispatch { node }`, or `Fail { reason }`
 from the mode, task, capability snapshot, and attempt log. The executor layer
-owns sockets, process execution, iroh streams, and clocks. A timeout or dropped
-stream is `Unknown`, so it is retried on another node or locally. A task may
-execute twice. `task_id` is the idempotency key and consumers must make
-duplicate execution harmless. A completed result for an already completed
+owns sockets, process execution, iroh streams, and clocks. A failure before
+transmission may be retried; once transmission starts, a timeout or dropped
+stream is `Unknown` and is not automatically replayed. `task_id` remains an
+idempotency key; callers must reconcile unknown outcomes. A completed result for an already completed
 `task_id` is ignored by reconciliation.
 
 The service uses a single deadline across remote attempts and local execution.

@@ -318,7 +318,7 @@ async fn run_task(
                         Err(TaskDispatchError::FirstResponseTimeout) => (
                             Some(NodeAttempt::FirstResponseTimeout), "mesh task first response timeout",
                         ),
-                        Err(TaskDispatchError::InvalidResponse) => (None, "mesh task response failed"),
+                        Err(TaskDispatchError::InvalidResponse | TaskDispatchError::Unknown) => return Err(anyhow!("mesh task outcome unknown; not retried")),
                     };
                     if let Some(outcome) = outcome {
                         let mut health = health.lock().unwrap();

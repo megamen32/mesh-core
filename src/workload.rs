@@ -39,7 +39,28 @@ pub struct Api {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Binding { pub method: String, pub path: String }
+pub struct Binding {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub deterministic_cache: bool,
+    #[serde(default)]
+    pub state_dependent: bool,
+}
+
+/// Authorization and response status are observations from the trusted edge.
+#[derive(Clone, Debug)]
+pub struct CacheAccess {
+    pub method: String,
+    pub path: String,
+    pub operation_id: String,
+    pub authorized: bool,
+    pub streaming: bool,
+    pub state_dependent: bool,
+    pub complete: bool,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +88,13 @@ pub fn parse_manifest(bytes: &[u8], policy: &Policy) -> Result<Manifest> {
     ensure!(digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()) && policy.trusted_images.contains(&m.image), "untrusted image");
     ensure!(m.api.port != 0 && valid_path(&m.api.readiness_path) && !m.api.bindings.is_empty() && m.api.bindings.len() <= 64, "invalid API contract");
     ensure!(m.api.bindings.iter().all(|b| matches!(b.method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH") && valid_path(&b.path)), "invalid binding");
+    let mut routes = BTreeSet::new();
+    let mut operations = BTreeSet::new();
+    for binding in &m.api.bindings {
+        ensure!(routes.insert((&binding.method, &binding.path)), "duplicate route");
+        if let Some(id) = &binding.operation_id { ensure!(valid_name(id) && operations.insert(id), "invalid or duplicate operation id"); }
+        ensure!(!binding.deterministic_cache || binding.operation_id.is_some(), "cacheable operation requires an id");
+    }
     ensure!(m.lifecycle.idle_ttl_ms > 0 && m.lifecycle.cache_ttl_ms > 0, "invalid lifecycle");
     if let Some(state) = &m.state {
         ensure!(state.durable.is_some() || state.cache.is_some(), "empty state declaration");
@@ -77,16 +105,21 @@ pub fn parse_manifest(bytes: &[u8], policy: &Policy) -> Result<Manifest> {
 }
 
 /// Deterministic cache identities never cross tenant, revision, input or options.
-pub fn cache_key(manifest: &Manifest, tenant: &str, input: &serde_json::Value, options: &serde_json::Value) -> Result<String> {
+pub fn cache_key(manifest: &Manifest, access: &CacheAccess, tenant: &str, input: &serde_json::Value, options: &serde_json::Value) -> Result<Option<String>> {
     use sha2::{Digest, Sha256};
+    ensure!(access.authorized, "workload access denied");
     ensure!(valid_name(tenant), "invalid tenant");
-    ensure!(manifest.state.as_ref().and_then(|s| s.cache.as_ref()).is_some_and(|c| c.deterministic), "cache is not enabled");
+    let binding = manifest.api.bindings.iter().find(|b| b.method == access.method && b.path == access.path && b.operation_id.as_deref() == Some(&access.operation_id));
+    if !binding.is_some_and(|b| b.deterministic_cache && !b.state_dependent)
+        || !manifest.state.as_ref().and_then(|s| s.cache.as_ref()).is_some_and(|c| c.deterministic)
+        || manifest.state.as_ref().and_then(|s| s.durable.as_ref()).is_some()
+        || access.streaming || access.state_dependent || !access.complete { return Ok(None); }
     let input = serde_json::to_vec(input)?;
     let options = serde_json::to_vec(options)?;
     let mut hash = Sha256::new();
-    for part in [tenant.as_bytes(), manifest.class.as_bytes(), manifest.revision.as_bytes(), input.as_slice(), options.as_slice()] {
+    for part in [tenant.as_bytes(), manifest.class.as_bytes(), manifest.revision.as_bytes(), manifest.image.as_bytes(), access.method.as_bytes(), access.path.as_bytes(), access.operation_id.as_bytes(), input.as_slice(), options.as_slice()] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    Ok(data_encoding::HEXLOWER.encode(&hash.finalize()))
+    Ok(Some(data_encoding::HEXLOWER.encode(&hash.finalize())))
 }

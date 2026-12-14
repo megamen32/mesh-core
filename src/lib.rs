@@ -10,6 +10,8 @@ pub mod jobs;
 pub mod container;
 pub mod sticky;
 pub mod workload;
+#[cfg(unix)]
+pub mod workload_cache;
 pub mod workload_snapshot;
 #[cfg(all(unix, feature = "transport-iroh"))]
 pub mod workload_stream;
