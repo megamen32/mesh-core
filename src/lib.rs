@@ -6,6 +6,11 @@ pub mod request;
 pub mod placement;
 pub mod task;
 pub mod jobs;
+pub mod progress_priors;
+#[cfg(unix)]
+pub mod lazy_jobs;
+#[cfg(feature = "service")]
+pub mod gateway;
 #[cfg(feature = "transport-iroh")]
 pub mod container;
 pub mod sticky;

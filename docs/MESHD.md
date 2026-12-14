@@ -1,5 +1,11 @@
 # One mesh daemon per host
 
+> **Current implementation, not target architecture.** The owner-approved
+> target limits `meshd` to networking and cryptographic peer identity; compute
+> APIs and roles belong to mesh-core. Direct GPTAdmin Hub ID connectivity and
+> the separation described in [the spec](WORKLOAD_SPEC_V1.md#product-and-process-boundary-owner-decision)
+> are not yet established by the combined behavior documented below.
+
 `meshd` owns one iroh endpoint, the verified roster and cache, succession
 rounds, load collection and gossip. GPTAdmin, Agent Herder and GrepMesh can
 share its HTTP/1.1 Unix socket. The products retain authorization, routing
@@ -16,10 +22,34 @@ is optional. Adoption by those products is a separate rollout.
 | GET /v1/owner?role=NAME | URL-encoded role and its `owner` record. An unknown role returns null. |
 | POST /v1/send | Sends JSON to a single named service on a roster peer. Returns the service's JSON reply. |
 | POST /v1/normalize, /v1/place, /v1/topology, /v1/task/run | Existing private core contracts, including the caller-supplied placement snapshot. |
+| GET /v1/models | Operator-approved, policy-allowed catalog models; does not launch a container. |
+| POST /v1/jobs | When configured, persist and start a bounded detached task; async replies `202` with `Location`, hybrid waits for the caller-specified bound. |
+| GET /v1/jobs/{id} | Owner-scoped job status and completed result. |
+| GET /v1/jobs/{id}/events | Owner-scoped SSE progress; resume using `cursor` or `Last-Event-ID`. |
+| GET /v1/priors?node=...&class=...&revision=...&stage=execution | Measured completed-job duration estimate for a policy-allowed class, or null when no observations exist. |
 
 The default system socket is `/run/mesh-core-USER/core.sock`. The directory
 has mode 0700, the socket 0600. The listener checks the kernel peer UID for
 the socket owner or root. The private socket is never a network listener.
+
+The optional job store is configured by `job_state_dir`, an existing absolute
+private directory, and `job_policies`, a map from permitted task class to
+explicit side-effect, streaming, cache and attempt policy. Optional
+`catalog_manifests` are absolute JSON paths and `catalog_trusted_images` is the
+operator's image allowlist. Only classes present in `job_policies` contribute
+model IDs. Jobs use the authenticated Unix peer UID for ownership; the same
+owner and task id with different request data is rejected as a conflict.
+
+The mesh-core service persists acceptance before detached execution. A separate gateway
+can reconnect by `Location` after restarting; completed results and event cursors
+survive daemon restart. Queued or running jobs found after a daemon restart are
+marked `unknown` and are **not** automatically re-executed. The [standalone compute gateway](COMPUTE_GATEWAY.md)
+runs in `mesh-core-service`. External provider progress polling and cross-host
+durable-state handover remain pending; see [workload spec v1](WORKLOAD_SPEC_V1.md).
+The currently recorded prior is the winning attempt's observed total execution
+duration, keyed by actual reported node, class and unambiguous manifest revision;
+it is not a prediction of individual upstream phases. A job with no reliable
+node or revision does not contribute a sample.
 
 Node consumers use `new MeshCoreClient(path)` and `status()`, `peers()`,
 `loads()`, `owner(role)` and `send(request)`. Go exposes `New(path)` with

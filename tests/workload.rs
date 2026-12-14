@@ -1,4 +1,4 @@
-use mesh_core::workload::{cache_key, parse_manifest, CacheAccess, Policy};
+use mesh_core::workload::{binding_matches, cache_key, parse_manifest, CacheAccess, Policy};
 
 const FIXTURE: &str = r#"{
   "version": 1,
@@ -8,6 +8,16 @@ const FIXTURE: &str = r#"{
   "api": {"profile": "generic-http", "port": 8080, "readiness_path": "/readyz", "bindings": [{"method": "POST", "path": "/echo"}]},
   "lifecycle": {"idle_ttl_ms": 1000, "cache_ttl_ms": 2000}
 }"#;
+
+#[test]
+fn declared_dynamic_routes_accept_safe_ids_and_cursor_but_not_traversal() {
+    assert!(binding_matches("/api/v1/jobs/{id}", "/api/v1/jobs/abc-123"));
+    assert!(binding_matches("/api/v1/jobs/{id}/events", "/api/v1/jobs/abc-123/events?cursor=4"));
+    assert!(binding_matches("/api/v1/artifacts/{id}/content/{filename}", "/api/v1/artifacts/a/content/file.mp4"));
+    assert!(!binding_matches("/api/v1/jobs/{id}", "/api/v1/jobs/../secret"));
+    assert!(!binding_matches("/api/v1/jobs/{id}", "/api/v1/jobs/a%2fb"));
+    assert!(!binding_matches("/api/v1/jobs/{id}", "/api/v1/jobs/.."));
+}
 
 #[test]
 fn sixth_workload_is_declared_without_scheduler_code() {

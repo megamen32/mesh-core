@@ -25,6 +25,14 @@ fn checksum(id: &Identity, bytes: &[u8]) -> Result<String> {
     Ok(data_encoding::HEXLOWER.encode(&hash.finalize()))
 }
 
+/// Deterministic identity for an operator-managed Docker volume, never a host path.
+pub fn managed_volume_name(id: &Identity, instance: &str) -> Result<String> {
+    validate(id)?;
+    ensure!(!instance.is_empty() && instance.len() <= 256 && !instance.bytes().any(|b| b.is_ascii_control()), "invalid instance");
+    let hash = checksum(id, instance.as_bytes())?;
+    Ok(format!("mesh-state-{}", &hash[..32]))
+}
+
 /// Seal bytes already captured consistently while an external writer fence is held.
 pub fn seal(id: &Identity, bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     validate(id)?;

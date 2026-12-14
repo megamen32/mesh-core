@@ -41,7 +41,7 @@ async fn ocr_openai_sdk_through_two_mesh_nodes() -> anyhow::Result<()> {
         }
     });
     let bindings = [("GET", "/v1/models"), ("POST", "/v1/chat/completions"), ("POST", "/v1/ocr")].into_iter().map(|(method,path)| Binding { method:method.into(), path:path.into() }).collect();
-    let server = MeshTransport::start(Config { key_path:Some(dir.path().join("server.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:key.public(), addresses:vec![], relay_url:None }], workload_services:BTreeMap::from([("ocr".into(), Service { socket:socket_path, bindings, cache:None })]), ..Default::default() }).await?;
+    let server = MeshTransport::start(Config { key_path:Some(dir.path().join("server.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:key.public(), addresses:vec![], relay_url:None }], workload_services:BTreeMap::from([("ocr".into(), Service { socket:socket_path, bindings, cache:None, external_authority:None })]), ..Default::default() }).await?;
     let client = Arc::new(MeshTransport::start(Config { key_path:Some(dir.path().join("client.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:server.node_id(), addresses:server.bound_sockets(), relay_url:None }], ..Default::default() }).await?);
     let edge = TcpListener::bind("127.0.0.1:0").await?;
     let edge_address = edge.local_addr()?;

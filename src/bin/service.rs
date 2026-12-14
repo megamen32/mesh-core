@@ -7,13 +7,13 @@ use mesh_core::placement::{place, retry_plan, HopInfo, PlacementNode, TaskSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::Semaphore, time::{timeout, timeout_at}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::{Semaphore, watch}, time::{timeout, timeout_at}};
 use mesh_core::iroh_transport::{run_executor, MeshTransport, TaskDispatchError};
 use mesh_core::jobs::{order_candidates, Candidate};
 
 const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode }
 #[derive(Serialize)]
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
@@ -28,7 +28,31 @@ struct ExecutorConfig {
     /// Upper bound for a task's `deadline_s` (speech and LLM jobs need minutes).
     #[serde(default = "default_max_deadline_s")]
     task_max_deadline_s: u64,
+    #[serde(default)]
+    job_state_dir: Option<PathBuf>,
+    #[serde(default)]
+    job_policies: std::collections::BTreeMap<String, mesh_core::lazy_jobs::Policy>,
+    #[serde(default)]
+    job_speculation: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    catalog_manifests: Vec<PathBuf>,
+    #[serde(default)]
+    catalog_trusted_images: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    catalog: Vec<mesh_core::workload::Manifest>,
+    #[serde(skip)]
+    lazy: Option<Arc<LazyRuntime>>,
 }
+
+struct LazyRuntime { store: Arc<mesh_core::lazy_jobs::Store>, slots: Arc<Semaphore>, attempts: Arc<Semaphore>, changed: watch::Sender<u64> }
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum JobResponseMode { Async, Hybrid { wait_ms:u64 } }
+impl Default for JobResponseMode { fn default() -> Self { Self::Async } }
+
+#[derive(Deserialize)]
+struct JobSubmit { task: RunTaskSpec, input_base64:String, mode:Mode, #[serde(default)] response:JobResponseMode }
 
 fn default_max_deadline_s() -> u64 { 30 }
 /// Node that last completed each class: repeats stay there while it serves.
@@ -44,6 +68,13 @@ impl Default for ExecutorConfig {
             task_first_response_ms: default_first_response_ms(),
             task_cooldown_ms: default_cooldown_ms(),
             task_max_deadline_s: default_max_deadline_s(),
+            job_state_dir: None,
+            job_policies: Default::default(),
+            job_speculation: Default::default(),
+            catalog_manifests: vec![],
+            catalog_trusted_images: Default::default(),
+            catalog: vec![],
+            lazy: None,
         }
     }
 }
@@ -133,6 +164,7 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     if parts.next() != Some("HTTP/1.1") || parts.next().is_some() { return Err(anyhow!("invalid request line")); }
     let mut length = None;
     let mut content_type = None;
+    let mut last_event_id = None;
     for line in lines.filter(|s| !s.is_empty()) {
         let (name, value) = line.split_once(':').ok_or_else(|| anyhow!("invalid header"))?;
         match name.to_ascii_lowercase().as_str() {
@@ -145,11 +177,53 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
                 content_type = Some(value.trim());
             }
             "transfer-encoding" => return Err(anyhow!("chunked request unsupported")),
+            "last-event-id" => {
+                if last_event_id.is_some() { return Err(anyhow!("duplicate event cursor")); }
+                last_event_id = Some(value.trim());
+            }
             _ => (),
         }
     }
     if method == "GET" {
         anyhow::ensure!(length.unwrap_or(0) == 0, "unexpected GET body");
+        if path == "/v1/models" {
+            let mut names=std::collections::BTreeSet::new();
+            for manifest in &config.catalog {
+                if config.job_policies.contains_key(&manifest.class) { names.extend(manifest.api.models.iter().cloned()); }
+            }
+            let data:Vec<_>=names.into_iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"mesh"})).collect();
+            return response(&mut stream,"200 OK",json!({"object":"list","data":data})).await;
+        }
+        if let Some(query) = path.strip_prefix("/v1/priors?") {
+            let Some(lazy)=&config.lazy else { return response(&mut stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
+            let mut fields=std::collections::BTreeMap::new();
+            for (key,value) in url::form_urlencoded::parse(query.as_bytes()) {
+                if fields.insert(key.into_owned(),value.into_owned()).is_some() { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_prior_query"})).await; }
+            }
+            if fields.len()!=4 || ["node","class","revision","stage"].iter().any(|key|fields.get(*key).is_none_or(|v|v.is_empty() || v.len()>256)) { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_prior_query"})).await; }
+            if !config.job_policies.contains_key(&fields["class"]) { return response(&mut stream,"403 Forbidden",json!({"error":"operation_not_allowed"})).await; }
+            let key=mesh_core::progress_priors::Key { node:fields["node"].clone(),class:fields["class"].clone(),revision:fields["revision"].clone(),stage:fields["stage"].clone() };
+            let estimate=lazy.store.history()?.estimate(&key);
+            let value=estimate.map_or(json!({"estimate":null}),|e|json!({"kind":"observed_estimate","samples":e.samples,"mean_ms":e.mean_ms}));
+            return response(&mut stream,"200 OK",value).await;
+        }
+        if let Some(id) = path.strip_prefix("/v1/jobs/") {
+            let Some(lazy) = &config.lazy else { return response(&mut stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
+            let owner = format!("uid:{peer_uid}");
+            let (id, query) = id.split_once('?').map_or((id,""), |(id,q)|(id,q));
+            if let Some(id) = id.strip_suffix("/events") {
+                let query_cursor = url::form_urlencoded::parse(query.as_bytes()).find(|(k,_)| k == "cursor").map(|(_,v)|v.into_owned());
+                let raw = last_event_id.or(query_cursor.as_deref()).unwrap_or("0");
+                if last_event_id.is_some() && query_cursor.as_deref().is_some_and(|q| q != raw) { return response(&mut stream,"400 Bad Request",json!({"error":"cursor_conflict"})).await; }
+                let Ok(cursor) = raw.parse::<u64>() else { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_cursor"})).await; };
+                return job_events(&mut stream,lazy,&owner,id,cursor).await;
+            }
+            if !query.is_empty() { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_job_query"})).await; }
+            return match lazy.store.load(&owner, id) {
+                Ok(job) => response(&mut stream,"200 OK",job_view(&job)).await,
+                Err(_) => response(&mut stream,"404 Not Found",json!({"error":"job_not_found"})).await,
+            };
+        }
         let Some(mesh) = transport.as_ref().as_ref() else {
             return response(&mut stream, "503 Service Unavailable", json!({"error":"mesh_unavailable"})).await;
         };
@@ -189,9 +263,12 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     }
     anyhow::ensure!(method == "POST", "unsupported method");
     let length = length.ok_or_else(|| anyhow!("content length required"))?;
-    let limit = if path == "/v1/task/run" { MAX_TASK_INPUT / 3 * 4 + 64 * 1024 } else { 128 * 1024 };
+    let limit = if path == "/v1/task/run" || path == "/v1/jobs" { MAX_TASK_INPUT / 3 * 4 + 64 * 1024 } else { 128 * 1024 };
     if length > limit || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
+    if path == "/v1/jobs" {
+        return submit_job(&mut stream, peer_uid, &body, config.clone(), local_id.clone(), transport.clone(), health.clone(), sticky.clone()).await;
+    }
     // Never include input, credentials, URLs or parser messages in a public error.
     if path == "/v1/send" {
         #[derive(Deserialize)]
@@ -220,11 +297,139 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     response(&mut stream,status,value).await
 }
 
+async fn job_events(stream:&mut UnixStream, lazy:&LazyRuntime, owner:&str, id:&str, mut cursor:u64) -> Result<()> {
+    let mut changed=lazy.changed.subscribe();
+    let initial=match lazy.store.load(owner,id) { Ok(job)=>job, Err(_)=>return response(stream,"404 Not Found",json!({"error":"job_not_found"})).await };
+    if initial.events_after(cursor).is_err() { return response(stream,"409 Conflict",json!({"error":"cursor_unavailable"})).await; }
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").await?;
+    loop {
+        let job=lazy.store.load(owner,id)?;
+        let events=match job.events_after(cursor) {
+            Ok(events)=>events,
+            Err(_)=> { stream.write_all(b"event: error\ndata: {\"code\":\"cursor_unavailable\"}\n\n").await?; break; }
+        };
+        for event in events {
+            cursor=event.cursor;
+            let kind=match event.phase.as_str() { "done"=>"done", "error"|"unknown"=>"error", "cancelled"=>"cancelled", _=>"progress" };
+            let data=serde_json::to_string(&event)?;
+            stream.write_all(format!("id: {}\nevent: {kind}\ndata: {data}\n\n",event.cursor).as_bytes()).await?;
+        }
+        if matches!(job.status,mesh_core::lazy_jobs::Status::Succeeded|mesh_core::lazy_jobs::Status::Failed|mesh_core::lazy_jobs::Status::Cancelled|mesh_core::lazy_jobs::Status::Unknown) { break; }
+        if timeout(Duration::from_secs(15),changed.changed()).await.is_err() { stream.write_all(b": heartbeat\n\n").await?; }
+    }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+fn job_now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64 }
+
+fn job_view(job: &mesh_core::lazy_jobs::Job) -> Value {
+    let result = job.result.as_deref().and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+    json!({"id":job.id,"type":job.operation,"status":job.status,"progress":job.events.last(),"result":result,"error":if job.status == mesh_core::lazy_jobs::Status::Unknown { Some("outcome_unknown") } else { None },"created_at":job.created_ms,"updated_at":job.events.last().map_or(job.created_ms,|e|e.at_ms)})
+}
+
+async fn job_response(stream: &mut UnixStream, job: &mesh_core::lazy_jobs::Job) -> Result<()> {
+    let status = if matches!(job.status, mesh_core::lazy_jobs::Status::Queued | mesh_core::lazy_jobs::Status::Running) { "202 Accepted" } else { "200 OK" };
+    let body = serde_json::to_vec(&job_view(job))?;
+    let header = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nLocation: /v1/jobs/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", job.id, body.len());
+    stream.write_all(header.as_bytes()).await?; stream.write_all(&body).await?; stream.shutdown().await?;
+    Ok(())
+}
+
+async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<ExecutorConfig>, local_id:Arc<String>, transport:Arc<Option<Arc<MeshTransport>>>, health:Arc<Mutex<NodeHealth>>, sticky:Arc<Sticky>) -> Result<()> {
+    use mesh_core::lazy_jobs::{Event, Job, Mode as ReplyMode, Reply};
+    use sha2::{Digest, Sha256};
+    let Some(lazy) = config.lazy.clone() else { return response(stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
+    let submit:JobSubmit = match serde_json::from_slice(body) { Ok(v) => v, Err(_) => return response(stream,"400 Bad Request",json!({"error":"invalid_job"})).await };
+    let Some(policy) = config.job_policies.get(&submit.task.class).cloned() else { return response(stream,"403 Forbidden",json!({"error":"operation_not_allowed"})).await; };
+    if submit.task.task_id.is_empty() || submit.task.task_id.len() > 512 || submit.task.deadline_s == 0 || data_encoding::BASE64.decode(submit.input_base64.as_bytes()).map_or(true,|v| v.len()>MAX_TASK_INPUT) {
+        return response(stream,"400 Bad Request",json!({"error":"invalid_job"})).await;
+    }
+    let request = TaskRunRequest { task:submit.task, input_base64:submit.input_base64, mode:submit.mode };
+    let serialized = serde_json::to_vec(&request)?;
+    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&serialized));
+    let owner = format!("uid:{uid}");
+    let mut hash=Sha256::new(); hash.update(owner.as_bytes()); hash.update([0]); hash.update(request.task.task_id.as_bytes());
+    let id = data_encoding::HEXLOWER.encode(&hash.finalize());
+    let mut job = Job::new(&id,&owner,&request.task.class,job_now_ms(),policy)?;
+    job.request_digest=Some(digest.clone());
+    let mut changed=lazy.changed.subscribe();
+    let existing = lazy.store.load(&owner,&id).ok();
+    if let Some(found) = existing {
+        if found.request_digest.as_deref()!=Some(&digest) { return response(stream,"409 Conflict",json!({"error":"idempotency_conflict"})).await; }
+        job=found;
+    } else {
+        let permit=match lazy.slots.clone().try_acquire_owned() { Ok(p)=>p, Err(_)=>return response(stream,"503 Service Unavailable",json!({"error":"jobs_busy"})).await };
+        if lazy.store.create(&job).is_err() {
+            drop(permit);
+            match lazy.store.load(&owner,&id) {
+                Ok(found) if found.request_digest.as_deref()==Some(&digest) => job=found,
+                _ => return response(stream,"409 Conflict",json!({"error":"idempotency_conflict"})).await,
+            }
+        } else {
+            let work=lazy.clone(); let owner=owner.clone(); let id=id.clone(); let worker_config=config.clone();
+            let input=data_encoding::BASE64.decode(request.input_base64.as_bytes()).unwrap_or_default();
+            let width=mesh_core::lazy_jobs::speculation_width(&job.policy,config.job_speculation.get(&request.task.class).copied().unwrap_or(1),request.task.max_attempts,&input);
+            let revisions:std::collections::BTreeSet<_>=config.catalog.iter().filter(|m|m.class==request.task.class).map(|m|m.revision.clone()).collect();
+            let revision=if revisions.len()==1 { revisions.into_iter().next() } else { None };
+            tokio::spawn(async move {
+                let _permit=permit;
+                let mut permits=Vec::new();
+                for _ in 0..width { if let Ok(p)=work.attempts.clone().try_acquire_owned() { permits.push(p); } else { break; } }
+                if permits.is_empty() { if let Ok(p)=work.attempts.clone().acquire_owned().await { permits.push(p); } }
+                let count=permits.len();
+                for attempt in 1..=count as u32 {
+                    if work.store.update(&owner,&id,Event::Started { attempt, at_ms:job_now_ms() }).is_err() { return; }
+                }
+                work.changed.send_modify(|n| *n=n.wrapping_add(1));
+                let (tx,mut rx)=tokio::sync::mpsc::channel(count.max(1));
+                for (index,attempt_permit) in permits.into_iter().enumerate() {
+                    let tx=tx.clone(); let config=worker_config.clone(); let local_id=local_id.clone(); let transport=transport.clone(); let health=health.clone(); let sticky=sticky.clone();
+                    let mut request:serde_json::Value=match serde_json::from_slice(&serialized) { Ok(v)=>v, Err(_)=>return };
+                    if count>1 { request["task"]["task_id"]=format!("{id}-{}",index+1).into(); request["task"]["max_attempts"]=1.into(); }
+                    let body=match serde_json::to_vec(&request) { Ok(v)=>v, Err(_)=>return };
+                    tokio::spawn(async move {
+                        let _permit=attempt_permit;
+                        let result=run_task(&body,&config,&local_id,transport.as_ref().as_deref(),&health,&sticky).await;
+                        let _=tx.send((index as u32+1,result)).await;
+                    });
+                }
+                drop(tx);
+                while let Some((attempt,result))=rx.recv().await {
+                    let mut observed_node=None;
+                    let event=match result {
+                        Some(Ok(value)) => {
+                            observed_node=value.get("served_by").and_then(Value::as_str).filter(|node|*node!="local").map(str::to_owned);
+                            match serde_json::to_vec(&value) { Ok(result)=>Event::Completed { attempt, at_ms:job_now_ms(), result }, Err(_)=>Event::OutcomeUnknown { attempt, at_ms:job_now_ms() } }
+                        },
+                        _ => Event::OutcomeUnknown { attempt, at_ms:job_now_ms() },
+                    };
+                    if work.store.update(&owner,&id,event).is_ok() {
+                        if let (Some(node),Some(revision))=(observed_node,revision.as_ref()) { let _=work.store.record_execution(&owner,&id,&node,revision); }
+                    }
+                    work.changed.send_modify(|n| *n=n.wrapping_add(1));
+                }
+            });
+        }
+    }
+    let reply_mode=match submit.response { JobResponseMode::Async=>ReplyMode::Async, JobResponseMode::Hybrid { wait_ms } => ReplyMode::Hybrid { wait_ms:wait_ms.min(config.task_max_deadline_s.saturating_mul(1000)) } };
+    if let ReplyMode::Hybrid { wait_ms } = reply_mode {
+        let until=tokio::time::Instant::now()+Duration::from_millis(wait_ms);
+        loop {
+            if let Ok(found)=lazy.store.load(&owner,&id) { job=found; }
+            if !matches!(mesh_core::lazy_jobs::respond(&job,reply_mode,job_now_ms()),Reply::Wait) { break; }
+            if timeout_at(until,changed.changed()).await.is_err() { break; }
+        }
+        if let Ok(found)=lazy.store.load(&owner,&id) { job=found; }
+    }
+    job_response(stream,&job).await
+}
+
 async fn response(stream: &mut UnixStream, status:&str, value:Value) -> Result<()> {
     let mut body = serde_json::to_vec(&value)?;
     let mut status = status;
     // Task results may be as large as task inputs; everything else stays small.
-    if body.len() > MAX_TASK_INPUT / 3 * 4 + 64 * 1024 || (body.len() > 1024 * 1024 && value.get("result_base64").is_none()) {
+    if body.len() > MAX_TASK_INPUT / 3 * 4 + 64 * 1024 || (body.len() > 1024 * 1024 && value.get("result_base64").is_none() && value.get("result").is_none()) {
         status = "200 OK";
         body = serde_json::to_vec(&json!({"status":"failed","error":"result too large"}))?;
     }
@@ -347,7 +552,13 @@ fn task_response(result: &[u8], served_by: &str) -> Result<Value> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("--socket") { return Err(anyhow!("usage: mesh-core-service --socket PRIVATE_PATH")); }
+    let mode=args.next();
+    if mode.as_deref()==Some("--gateway") {
+        let path=args.next().context("gateway config required")?;
+        anyhow::ensure!(args.next().is_none(),"unexpected gateway argument");
+        return mesh_core::gateway::run(std::path::Path::new(&path));
+    }
+    if mode.as_deref() != Some("--socket") { return Err(anyhow!("usage: mesh-core-service --socket PRIVATE_PATH")); }
     let socket = PathBuf::from(args.next().ok_or_else(|| anyhow!("socket path required"))?);
     let config_path = match args.next() { Some(flag) if flag == "--config" => Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("config path required"))?)), Some(_) => return Err(anyhow!("unknown argument")), None => None };
     let mesh_config_path = match args.next() { Some(flag) if flag == "--mesh-config" => Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("mesh config path required"))?)), Some(_) => return Err(anyhow!("unknown argument")), None => None };
@@ -372,8 +583,24 @@ pub fn meshd() -> Result<()> {
     serve(local.socket_path, executor, Some(mesh), true)
 }
 
-fn serve(socket:PathBuf, config:ExecutorConfig, mesh:Option<mesh_core::iroh_transport::Config>, leader:bool) -> Result<()> {
+fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_transport::Config>, leader:bool) -> Result<()> {
     if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
+    let catalog_policy=mesh_core::workload::Policy { trusted_images:config.catalog_trusted_images.clone() };
+    for path in &config.catalog_manifests {
+        anyhow::ensure!(path.is_absolute(), "absolute manifest path required");
+        config.catalog.push(mesh_core::workload::parse_manifest(&std::fs::read(path)?,&catalog_policy)?);
+    }
+    for (class,width) in &config.job_speculation {
+        let policy=config.job_policies.get(class).context("speculation requires an operation policy")?;
+        anyhow::ensure!(*width >= 1 && *width <= policy.max_attempts && *width <= 8 && policy.side_effect_free && !policy.streaming, "invalid speculation policy");
+    }
+    if let Some(root) = &config.job_state_dir {
+        anyhow::ensure!(root.is_absolute(), "absolute job state directory required");
+        let store = Arc::new(mesh_core::lazy_jobs::Store::open(root)?);
+        store.recover_unreconciled(job_now_ms())?;
+        let (changed, _) = watch::channel(0);
+        config.lazy = Some(Arc::new(LazyRuntime { store, slots:Arc::new(Semaphore::new(8)), attempts:Arc::new(Semaphore::new(8)), changed }));
+    }
     let config = Arc::new(config);
     if config.task_first_response_ms == 0 {
         return Err(anyhow!("task_first_response_ms must be positive"));

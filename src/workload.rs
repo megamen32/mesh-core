@@ -32,6 +32,8 @@ pub struct Cache { pub deterministic: bool }
 #[serde(deny_unknown_fields)]
 pub struct Api {
     pub profile: String,
+    #[serde(default)]
+    pub models: Vec<String>,
     pub port: u16,
     pub readiness_path: String,
     pub bindings: Vec<Binding>,
@@ -76,6 +78,30 @@ fn valid_path(s: &str) -> bool {
     s.starts_with('/') && !s.starts_with("//") && s.len() <= 1024 && !s.bytes().any(|c| c.is_ascii_control() || c == b' ' || c == b'\\')
 }
 
+fn valid_template(s: &str) -> bool {
+    valid_path(s) && !s.contains('?') && !s.contains('#') && s.split('/').all(|segment| {
+        if segment.starts_with('{') && segment.ends_with('}') {
+            let name = &segment[1..segment.len()-1];
+            !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        } else { !segment.contains('{') && !segment.contains('}') }
+    })
+}
+
+/// Match a declared route; placeholders never accept encoded separators or traversal.
+pub fn binding_matches(template: &str, request_path: &str) -> bool {
+    if !valid_template(template) || !valid_path(request_path) || request_path.contains('#') { return false; }
+    let path = request_path.split_once('?').map_or(request_path, |(path, _)| path);
+    let mut actual = path.split('/');
+    for expected in template.split('/') {
+        let Some(segment) = actual.next() else { return false; };
+        if expected.starts_with('{') && expected.ends_with('}') {
+            let filename = expected == "{filename}";
+            if segment.is_empty() || segment.len() > 255 || segment == "." || segment == ".." || !segment.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || (filename && b == b'.')) { return false; }
+        } else if expected != segment { return false; }
+    }
+    actual.next().is_none()
+}
+
 pub fn parse_manifest(bytes: &[u8], policy: &Policy) -> Result<Manifest> {
     ensure!(bytes.len() <= 64 * 1024, "manifest too large");
     let m: Manifest = serde_json::from_slice(bytes)?;
@@ -86,8 +112,10 @@ pub fn parse_manifest(bytes: &[u8], policy: &Policy) -> Result<Manifest> {
         digest
     };
     ensure!(digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()) && policy.trusted_images.contains(&m.image), "untrusted image");
-    ensure!(m.api.port != 0 && valid_path(&m.api.readiness_path) && !m.api.bindings.is_empty() && m.api.bindings.len() <= 64, "invalid API contract");
-    ensure!(m.api.bindings.iter().all(|b| matches!(b.method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH") && valid_path(&b.path)), "invalid binding");
+    ensure!(m.api.port != 0 && valid_template(&m.api.readiness_path) && !m.api.bindings.is_empty() && m.api.bindings.len() <= 64, "invalid API contract");
+    let mut models = BTreeSet::new();
+    ensure!(m.api.models.len() <= 64 && m.api.models.iter().all(|model| valid_name(model) && models.insert(model)), "invalid model catalog");
+    ensure!(m.api.bindings.iter().all(|b| matches!(b.method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH") && valid_template(&b.path)), "invalid binding");
     let mut routes = BTreeSet::new();
     let mut operations = BTreeSet::new();
     for binding in &m.api.bindings {
@@ -109,7 +137,7 @@ pub fn cache_key(manifest: &Manifest, access: &CacheAccess, tenant: &str, input:
     use sha2::{Digest, Sha256};
     ensure!(access.authorized, "workload access denied");
     ensure!(valid_name(tenant), "invalid tenant");
-    let binding = manifest.api.bindings.iter().find(|b| b.method == access.method && b.path == access.path && b.operation_id.as_deref() == Some(&access.operation_id));
+    let binding = manifest.api.bindings.iter().find(|b| b.method == access.method && binding_matches(&b.path, &access.path) && b.operation_id.as_deref() == Some(&access.operation_id));
     if !binding.is_some_and(|b| b.deterministic_cache && !b.state_dependent)
         || !manifest.state.as_ref().and_then(|s| s.cache.as_ref()).is_some_and(|c| c.deterministic)
         || manifest.state.as_ref().and_then(|s| s.durable.as_ref()).is_some()

@@ -17,6 +17,9 @@ pub struct Service {
     pub bindings: Vec<Binding>,
     #[serde(default)]
     pub cache: Option<CacheConfig>,
+    /// Trusted operator setting; never copied from a client request.
+    #[serde(default)]
+    pub external_authority: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -39,7 +42,7 @@ pub struct Request { pub class: String, pub method: String, pub path: String, pu
 fn validate(r: &Request) -> Result<()> {
     ensure!(!r.class.is_empty() && r.class.len() <= 256, "invalid class");
     ensure!(matches!(r.method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH"), "invalid method");
-    ensure!(r.path.starts_with('/') && !r.path.starts_with("//") && r.path.len() <= 1024 && !r.path.bytes().any(|c| c.is_ascii_control() || c == b' ' || c == b'\\'), "invalid path");
+    ensure!(r.path.starts_with('/') && !r.path.starts_with("//") && !r.path.contains('#') && r.path.len() <= 1024 && !r.path.bytes().any(|c| c.is_ascii_control() || c == b' ' || c == b'\\'), "invalid path");
     ensure!(r.content_type.len() <= 1024 && !r.content_type.bytes().any(|c| c.is_ascii_control()), "invalid content type");
     ensure!(r.body.len() <= MAX_REQUEST / 4, "request too large");
     Ok(())
@@ -59,7 +62,7 @@ fn cache_request(config: &CacheConfig, peer: EndpointId, request: &Request) -> O
     let tenant = config.tenants.get(&peer.to_string())?.clone();
     let manifest = crate::workload::parse_manifest(config.manifest_json.as_bytes(), &crate::workload::Policy { trusted_images:config.trusted_images.clone() }).ok()?;
     if manifest.class != request.class { return None; }
-    let binding = manifest.api.bindings.iter().find(|b| b.method == request.method && b.path == request.path)?;
+    let binding = manifest.api.bindings.iter().find(|b| b.method == request.method && crate::workload::binding_matches(&b.path, &request.path))?;
     let operation_id = binding.operation_id.clone()?;
     let input: serde_json::Value = serde_json::from_slice(&request.body).ok()?;
     let streaming = match input.get("stream") { None | Some(serde_json::Value::Bool(false)) => false, _ => true };
@@ -126,7 +129,13 @@ pub(crate) async fn serve(peer: EndpointId, peers: &BTreeSet<EndpointId>, servic
         let request: Request = serde_json::from_slice(&bytes)?;
         validate(&request)?;
         let service = services.get(&request.class).context("unconfigured workload")?;
-        ensure!(service.bindings.iter().any(|b| b.method == request.method && b.path == request.path), "undeclared operation");
+        ensure!(service.bindings.iter().any(|b| b.method == request.method && crate::workload::binding_matches(&b.path, &request.path)), "undeclared operation");
+        let forwarded = if let Some(authority) = &service.external_authority {
+            ensure!(authority.len() <= 255 && !authority.contains('@') && authority.is_ascii(), "invalid configured authority");
+            let parsed: http::uri::Authority = authority.parse()?;
+            ensure!(!parsed.host().is_empty(), "invalid configured authority");
+            format!("X-Forwarded-Host: {authority}\r\n")
+        } else { String::new() };
         let cache = service.cache.as_ref().and_then(|config| cache_request(config, peer, &request));
         if let Some(cache) = cache.clone() {
             let hit = tokio::task::spawn_blocking(move || {
@@ -135,7 +144,7 @@ pub(crate) async fn serve(peer: EndpointId, peers: &BTreeSet<EndpointId>, servic
             if let Some(bytes) = hit { send.write_all(&bytes).await?; send.finish()?; return Ok(()); }
         }
         let mut socket = UnixStream::connect(&service.socket).await?;
-        let head = format!("{} {} HTTP/1.1\r\nHost: workload\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", request.method, request.path, request.content_type, request.body.len());
+        let head = format!("{} {} HTTP/1.1\r\nHost: workload\r\n{forwarded}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", request.method, request.path, request.content_type, request.body.len());
         socket.write_all(head.as_bytes()).await?;
         socket.write_all(&request.body).await?;
         let mut total = 0usize;
