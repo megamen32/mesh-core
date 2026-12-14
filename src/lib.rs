@@ -13,6 +13,8 @@ pub mod workload;
 pub mod workload_snapshot;
 #[cfg(all(unix, feature = "transport-iroh"))]
 pub mod workload_stream;
+#[cfg(all(unix, feature = "transport-iroh"))]
+pub mod workload_runtime;
 
 #[cfg(feature = "transport")]
 pub mod transport;
