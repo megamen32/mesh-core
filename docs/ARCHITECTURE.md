@@ -154,3 +154,11 @@ unavailable peer, profile/locality fences and bounded teardown. Existing accepte
 or unknown actions must not be replayed to obtain this evidence.
 
 For owner-signed relay lists and peer hints, see [signed domain rosters](ROSTER.md).
+
+## Approved workload target
+
+
+The versioned [workload runtime specification](WORKLOAD_SPEC_V1.md) defines the
+owner-approved target and clearly separates implemented evidence from proposed
+gateway, durable-job and stateful-handover behavior.
+

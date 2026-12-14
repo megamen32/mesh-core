@@ -1,6 +1,6 @@
 # Mesh Core
 
-[Русский](README.ru.md) · [简体中文](README.zh.md) · [Architecture](docs/ARCHITECTURE.md)
+[Русский](README.ru.md) · [简体中文](README.zh.md) · [Architecture](docs/ARCHITECTURE.md) · [Workload spec v1](docs/WORKLOAD_SPEC_V1.md)
 
 ```mermaid
 flowchart LR

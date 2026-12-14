@@ -1,0 +1,137 @@
+# Mesh workload runtime specification — version 1
+
+**Status:** owner-approved architecture, not a claim that every feature below is
+implemented. This document distinguishes the target contract from current proof.
+It applies to trusted, operator-managed nodes; public rollout requires a separate
+deployment decision. Existing applications retain their authorization and data.
+
+## Workloads and catalog
+
+A workload is a digest-pinned container plus a versioned JSON manifest declaring
+its API contract, readiness, route/capability bindings and lifecycle policy.
+Definitions are immutable; per-machine observations are separate. A local
+operator, never a request, approves images, resource budgets, environment and
+managed storage. Manifests do not supply host commands or arbitrary host mounts.
+OpenAI and Mistral are profiles; a declared generic HTTP workload is also valid.
+The catalog is extensible, not an enum of providers. `/v1/models` reports only
+models the authenticated caller may use, including configured but not-yet-active
+models; catalog presence does not claim that a model is currently loaded.
+
+A workload can expose multiple logical capabilities. Where model identity,
+image, options and resource constraints are compatible, text and vision may
+share one physical Gemma runtime and its capacity; logical validation and route
+authorization remain distinct. Different models use separate containers and
+reuse image layers. Sharing must never trigger a second copy of the same model
+or cause one capability's idle policy to stop another capability's busy work.
+
+Per node and workload/model revision, observable state is `not_loaded`, `loaded`
+(verified artifacts and dependencies) or `active` (running and ready). Partial
+downloads, missing dependencies and readiness reasons are separate observations;
+busy/capacity is not a fourth state. Idle TTL stops only confirmed idle runtime
+and changes `active` to `loaded`. A separately configured cache TTL may remove
+only unused, owned, non-shared cache and then changes `loaded` to `not_loaded`;
+durable instance data is never disposable cache.
+
+## Process topology and lifecycle
+
+One Rust binary supports gateway, scheduler, executor and combined modes. A
+stable authenticated ingress points to blue/green gateway instances. Drain an
+old gateway: do not accept new work and allow existing SSE/download streams to
+finish. Gateways may restart without resubmitting accepted work; clients reconnect
+by durable job ID. Scheduler and executor are independently restartable, but a
+scheduler restart is not equivalent to a safe replay: recover durable attempt
+state, reconcile the upstream and preserve `unknown` until the actual outcome is
+known. Detached execution and results must outlive a gateway restart.
+
+An operator-declared method, route and operation ID controls admission and
+response mode. Async returns `202 Accepted` with `Location` and a durable job
+identifier. Hybrid mode waits for an explicitly configured duration, then
+returns the same accepted-job contract if work is unfinished; there is no fixed
+implicit wait. Existing consumer contracts must remain compatible: in particular,
+when adapting AutoVideoDownloader, preserve its `JobResponse` body and existing
+200/polling behavior unless an explicitly negotiated async mode is used.
+
+## Progress and attempts
+
+Progress events are versioned, owner-scoped and carry monotonically increasing
+cursors. Reconnect with the last acknowledged cursor; a gap or expired cursor
+must be explicit, not silently skipped. Include terminal done/error/cancelled,
+heartbeat and attempt/epoch identity; ignore stale events from superseded
+attempts. A stable gateway may reconnect observers without restarting the job.
+Poll an upstream for status only while at least one authorized client requests
+progress; coalesce observers. Stage-duration priors come from observed history
+on the actual machine and are updated after real observations, not invented
+fixed estimates. Priors are estimates, not evidence that a step completed.
+
+WhisperServer's `/web/jobs/{job_id}/events` is an owner-scoped durable progress
+stream with cursor/resume; `/v1/audio/transcriptions` transcript delta/done SSE
+is output, not a substitute for durable job progress. Any adapter must preserve
+the source's access controls and map its event schema explicitly.
+
+## Retry and cache policy
+
+Retry/speculation and caching are independent per-operation settings, both
+disabled by default. Only an explicitly declared side-effect-free operation may
+race or retry after an ambiguous outcome, within an operator-set attempt bound.
+Mutations and operations of unknown effect are never blindly replayed. Accept
+exactly the first valid result; do not interleave or duplicate client-visible
+streams. A streamed race needs a winner gate before any bytes are exposed;
+until such a gate exists, do not speculate streaming operations.
+
+Only explicitly deterministic operations may opt into result caching. Check
+authorization before lookup; bypass streaming, incomplete, state-dependent or
+otherwise non-cacheable responses. Keys include tenant, workload/model revision
+and image, method, route, operation ID and canonical inputs/options. Aliases
+such as `whisper-1` alone are insufficient model identity. Cached results are
+separate from durable instance state and survive container removal until their
+own safe eviction policy applies.
+
+## Durable instance data and planned handover
+
+State declaration is optional; absent means stateless. Required durable data is
+separate from disposable cache, survives container removal and both TTLs, and
+must not be silently initialized when missing, corrupt or incompatible. Restore
+and validate the required snapshot version before readiness.
+
+For now, only a **planned cooperative offline handover** between trusted managed
+nodes is approved; no autonomous failover or timeout-based promotion. The source
+starts as sole authority for the instance. Drain work, stop and verify the sole
+writer, make a consistent snapshot, then durably record restart-proof source
+revocation before issuing a unique authenticated transfer bound to instance,
+target, epoch and snapshot digest. The destination validates the transfer and
+snapshot, durably consumes it idempotently and only then activates. Prevent
+concurrent export, replay, stale restart and rollback; preserve the source on
+failed transfer. If exclusivity cannot be enforced, remain blocked. This model
+assumes trusted management and storage that is not cloned or rolled back; it is
+not a partition-tolerant distributed consensus or automatic failover protocol.
+
+## Acceptance and current evidence
+
+Acceptance requires isolated real application paths, not just status or mocks:
+
+1. AutoVideoDownloader standalone and through mesh: unchanged client submits,
+   polls and retrieves byte-identical media; preserve job and artifact contracts.
+2. WhisperServer GigaAM standalone and through mesh: real multipart transcription
+   and model identity, correct bounded audio handling, plus separately verified
+   resumable owner-scoped job progress where supported.
+3. Async/hybrid admission, gateway drain/restart, durable job/result recovery,
+   reconnect and progress cursor replay; no duplicate mutation or mixed streams.
+4. Authorized lazy activation, coalesced cold starts, capacity-aware reuse,
+   idle unload and cache separation, including a sixth manifest-only workload.
+5. Cache opt-in/isolation/bypass and bounded speculative first-valid winner.
+6. Instance data survives container removal/recreation; planned cross-node
+   snapshot handover survives crashes and replay attempts, rejects missing,
+   corrupt, wrong-target or stale transfers, and never starts two writers.
+
+As of this spec, isolated evidence includes direct SDK checks for the five
+example providers, two-node streaming and an OCR SDK mesh fixture, a generic
+HTTP fixture, and an isolated managed-volume persistence fixture. The downloader
+owner reports an unmodified client mesh retrieval in its own isolated harness.
+The provider owner also reports isolated standalone and two-node mesh GigaAM
+OpenAI SDK JSON/SSE success for a short Russian sentence; a longer two-sentence
+sample omitted its first sentence. These do not prove general transcription
+quality. Neither harness proves the full standalone service, gateway restart
+recovery, shared Gemma runtime, or fenced stateful handover.
+The current scheduler and upstream job pool coexist; the production lifecycle
+and streaming edge still need unification. See [TASKS](TASKS.md),
+[JOBS](JOBS.md) and [MESHD](MESHD.md) for implemented interfaces and limits.
