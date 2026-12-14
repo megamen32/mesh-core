@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "class": "gemma4:vision",
+  "revision": "c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb",
+  "image": "sha256:4b00e779b3dba079b90bfad322685878d5aea1754c1b4a3980810e91e3408c11",
+  "api": {
+    "profile": "openai", "port": 8080, "readiness_path": "/readyz",
+    "bindings": [
+      {"method": "GET", "path": "/v1/models"},
+      {"method": "POST", "path": "/v1/chat/completions"}
+    ]
+  },
+  "lifecycle": {"idle_ttl_ms": 30000, "cache_ttl_ms": 60000}
+}

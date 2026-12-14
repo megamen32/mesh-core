@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "class": "ocr",
+  "revision": "tesseract-5-eng-rus-v1",
+  "image": "sha256:4b00e779b3dba079b90bfad322685878d5aea1754c1b4a3980810e91e3408c11",
+  "api": {
+    "profile": "openai-mistral", "port": 8080, "readiness_path": "/readyz",
+    "bindings": [
+      {"method": "GET", "path": "/v1/models"},
+      {"method": "POST", "path": "/v1/chat/completions"},
+      {"method": "POST", "path": "/v1/ocr"}
+    ]
+  },
+  "lifecycle": {"idle_ttl_ms": 30000, "cache_ttl_ms": 60000}
+}
