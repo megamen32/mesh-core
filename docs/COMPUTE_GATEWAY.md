@@ -46,6 +46,15 @@ iroh endpoints and the workload stream protocol. This does not depend on a
 future standalone meshd API. Neither the legacy named JSON RPC nor a roster
 entry constitutes workload authorization. No public or fleet endpoint is implied.
 
+For an existing, separately managed service, `adapters` accepts operator-only
+entries with `endpoint` (loopback address) and `bindings` (method/path pairs).
+These are HTTP forwarding grants only: no image launch, model advertisement or
+host commands. `tests/gateway_downloader.py` demonstrates an isolated ingress
+supplying the internal credential and mapping the adapter's configured artifact
+authority to the client-facing authority. It uses the original `VideoClient`
+and checks returned bytes against the worker's artifact and standalone output.
+Pass the accepted job ID as the final argument to resume without submitting.
+
 ## OCR task compatibility
 
 For GrepMesh and UserIO, start `mesh-core-service --socket /absolute/private/core.sock --config /absolute/ocr.json`

@@ -1,5 +1,6 @@
 //! Single-principal compute ingress. Network adapters are fixed by the operator.
-use crate::workload::{binding_matches, parse_manifest, Manifest, Policy};
+use crate::workload::{binding_matches, parse_manifest, Policy};
+use crate::workload_stream::Binding;
 use anyhow::{ensure, Result};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
 use hyper::{body::{Bytes, Incoming}, header, Request, Response};
@@ -14,14 +15,19 @@ struct Config {
     listen: SocketAddr,
     trusted_images: BTreeSet<String>,
     routes: Vec<Route>,
+    #[serde(default)]
+    adapters: Vec<Adapter>,
     job_socket: Option<PathBuf>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route { manifest: PathBuf, endpoint: SocketAddr }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Adapter { bindings: Vec<Binding>, endpoint: SocketAddr }
 struct Gateway {
     auth: String,
-    routes: Vec<(Manifest,SocketAddr)>,
+    routes: Vec<Adapter>,
     catalog: Bytes,
     jobs: Option<PathBuf>,
 }
@@ -37,13 +43,19 @@ pub fn run(path:&Path)->Result<()> {
     let token=std::env::var("MESH_GATEWAY_TOKEN")?;
     ensure!(!token.is_empty() && token.bytes().all(|b|b.is_ascii_graphic()),"invalid gateway token");
     let policy=Policy { trusted_images:cfg.trusted_images };
-    let mut routes=Vec::new();
+    let mut routes=cfg.adapters;
+    for adapter in &routes {
+        ensure!(adapter.endpoint.ip().is_loopback() && adapter.endpoint.port()!=0,"invalid adapter endpoint");
+        ensure!((1..=64).contains(&adapter.bindings.len()) && adapter.bindings.iter().all(|b|
+            matches!(b.method.as_str(),"GET"|"POST"|"PUT"|"DELETE"|"PATCH") && crate::workload::valid_template(&b.path)),"invalid adapter binding");
+    }
     let mut models=BTreeSet::new();
     for route in cfg.routes {
         ensure!(route.manifest.is_absolute() && route.endpoint.ip().is_loopback() && route.endpoint.port()!=0,"invalid gateway route");
         let m=parse_manifest(&std::fs::read(route.manifest)?,&policy)?;
         models.extend(m.api.models.iter().cloned());
-        routes.push((m,route.endpoint));
+        let bindings=m.api.bindings.into_iter().map(|b|Binding{method:b.method,path:b.path}).collect();
+        routes.push(Adapter{bindings,endpoint:route.endpoint});
     }
     let data:Vec<_>=models.into_iter().map(|id|serde_json::json!({"id":id,"object":"model","created":0,"owned_by":"mesh-core"})).collect();
     let catalog=serde_json::to_vec(&serde_json::json!({"object":"list","data":data}))?.into();
@@ -87,11 +99,11 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     if method=="GET" && path=="/v1/models" { return Ok(reply(200,g.catalog.clone())); }
     let job=matches!((method,path),("POST","/v1/jobs")) || method=="GET" &&
         ["/v1/jobs/{id}","/v1/jobs/{id}/events","/v1/priors"].iter().any(|p|binding_matches(p,path));
-    let mut routes=g.routes.iter().filter(|(m,_)|m.api.bindings.iter().any(|b|b.method==method && binding_matches(&b.path,path)));
+    let mut routes=g.routes.iter().filter(|a|a.bindings.iter().any(|b|b.method==method && binding_matches(&b.path,path)));
     let endpoint=if job && g.jobs.is_some() { None } else {
-        let Some((_,addr))=routes.next() else { return Ok(reply(403,Bytes::from_static(b"{}"))); };
+        let Some(adapter)=routes.next() else { return Ok(reply(403,Bytes::from_static(b"{}"))); };
         if routes.next().is_some() { return Ok(reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}"))); }
-        Some(*addr)
+        Some(adapter.endpoint)
     };
     let Ok(data)=Limited::new(body,2*1024*1024).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
     let data=data.to_bytes();

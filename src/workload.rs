@@ -78,7 +78,7 @@ fn valid_path(s: &str) -> bool {
     s.starts_with('/') && !s.starts_with("//") && s.len() <= 1024 && !s.bytes().any(|c| c.is_ascii_control() || c == b' ' || c == b'\\')
 }
 
-fn valid_template(s: &str) -> bool {
+pub(crate) fn valid_template(s: &str) -> bool {
     valid_path(s) && !s.contains('?') && !s.contains('#') && s.split('/').all(|segment| {
         if segment.starts_with('{') && segment.ends_with('}') {
             let name = &segment[1..segment.len()-1];

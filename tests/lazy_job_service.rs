@@ -5,6 +5,20 @@ use std::{io::{BufRead, BufReader, Read, Write}, net::TcpStream, os::unix::fs::P
 struct Daemon(Child);
 
 #[test]
+fn external_adapter_only_forwards_declared_paths() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?;
+    let path=dir.path().join("gateway.json");
+    let config=serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"adapters":[{"endpoint":"127.0.0.1:1","bindings":[{"method":"GET","path":"/api/v1/jobs/{id}"}]}]});
+    std::fs::write(&path,serde_json::to_vec(&config)?)?;
+    let mut child=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(path).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new(); BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let addr:std::net::SocketAddr=line.trim().parse()?;
+    assert!(http(addr.port(),"GET","/api/v1/jobs/sample",b"").starts_with("HTTP/1.1 502"));
+    assert!(http(addr.port(),"POST","/api/v1/jobs/sample",b"").starts_with("HTTP/1.1 403"));
+    Ok(())
+}
+
+#[test]
 fn ocr_worker_translates_raw_input_and_returns_only_text() -> anyhow::Result<()> {
     let listener=std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
