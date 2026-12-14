@@ -196,14 +196,22 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     if path == "/v1/send" {
         #[derive(Deserialize)]
         struct Send { peer: iroh::EndpointId, #[serde(flatten)] request: mesh_core::named_service::Request }
+        let input: Send = match serde_json::from_slice(&body) {
+            Ok(input) => input,
+            Err(_) => return response(&mut stream,"400 Bad Request",json!({"error":"invalid_request"})).await,
+        };
+        let Some(mesh) = transport.as_ref().as_ref() else {
+            return response(&mut stream,"503 Service Unavailable",json!({"error":"mesh_unavailable"})).await;
+        };
+        if !mesh.peer_ids().contains(&input.peer) {
+            return response(&mut stream,"403 Forbidden",json!({"error":"peer_not_trusted"})).await;
+        }
         let result = async {
-            let input: Send = serde_json::from_slice(&body)?;
-            let mesh = transport.as_ref().as_ref().context("mesh unavailable")?;
             mesh_core::named_service::send(mesh,input.peer,input.request).await
         }.await;
         return match result {
             Ok(value) => response(&mut stream,"200 OK",value).await,
-            Err(_) => response(&mut stream,"502 Bad Gateway",json!({"error":"send_failed"})).await,
+            Err(_) => response(&mut stream,"502 Bad Gateway",json!({"error":"delivery_unknown"})).await,
         };
     }
     let task_value = if path == "/v1/task/run" {
