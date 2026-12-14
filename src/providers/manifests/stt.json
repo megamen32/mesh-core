@@ -4,6 +4,7 @@
   "revision": "536b0662742c02347bc0e980a01041f333bce120",
   "image": "sha256:8797c7d1f927b0075185452e5a030ef11961d83126b68ec2f632b31bb05fdef1",
   "api": {
+    "models": ["whisper-1"],
     "profile": "openai", "port": 8080, "readiness_path": "/readyz",
     "bindings": [
       {"method": "GET", "path": "/v1/models"},

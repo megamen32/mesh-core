@@ -4,6 +4,7 @@
   "revision": "c72aad7d95647f8d14ac986174dcacebf3e1ef0f8e4b59edb6bfc53c2e380a94",
   "image": "sha256:4b00e779b3dba079b90bfad322685878d5aea1754c1b4a3980810e91e3408c11",
   "api": {
+    "models": ["embedding-default", "embedding-default-query"],
     "profile": "openai", "port": 8080, "readiness_path": "/readyz",
     "bindings": [
       {"method": "GET", "path": "/v1/models"},
