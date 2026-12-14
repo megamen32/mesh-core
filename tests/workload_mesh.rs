@@ -1,0 +1,53 @@
+#![cfg(all(unix, feature = "transport-iroh"))]
+
+use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
+use mesh_core::workload_stream::{open, Binding, Request, Service};
+use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::UnixListener, sync::oneshot, time::{timeout, Duration}};
+
+#[tokio::test]
+async fn declared_authorized_stream_is_incremental_and_never_replayed() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let client_key = iroh::SecretKey::generate();
+    std::fs::write(dir.path().join("client.key"), client_key.to_bytes())?;
+    let socket = dir.path().join("provider.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let (release, wait) = oneshot::channel();
+    let provider = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") { let mut byte = [0]; stream.read_exact(&mut byte).await.unwrap(); bytes.push(byte[0]); }
+        let mut body = [0; 2]; stream.read_exact(&mut body).await.unwrap();
+        assert!(bytes.starts_with(b"POST /v1/chat/completions HTTP/1.1\r\n"));
+        counter.fetch_add(1, Ordering::SeqCst);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\n").await.unwrap();
+        let _ = wait.await;
+        let _ = stream.write_all(b"data: last\n\n").await;
+    });
+    let service = Service { socket, bindings: vec![Binding { method: "POST".into(), path: "/v1/chat/completions".into() }] };
+    let server = MeshTransport::start(Config { key_path: Some(dir.path().join("server.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers: vec![Peer { node_id:client_key.public(), addresses:vec![], relay_url:None }], workload_services:BTreeMap::from([("vision".into(), service)]), ..Default::default() }).await?;
+    let client = MeshTransport::start(Config { key_path:Some(dir.path().join("client.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:server.node_id(), addresses:server.bound_sockets(), relay_url:None }], ..Default::default() }).await?;
+    let outsider = MeshTransport::start(Config { key_path:Some(dir.path().join("outsider.key")), bind_addr:Some("127.0.0.1:0".parse()?), use_n0_public_relays:false, peers:vec![Peer { node_id:server.node_id(), addresses:server.bound_sockets(), relay_url:None }], ..Default::default() }).await?;
+    let denied = Request { class:"vision".into(), method:"POST".into(), path:"/v1/chat/completions".into(), content_type:"application/json".into(), body:vec![] };
+    let mut denied = open(&outsider, server.node_id(), denied).await?;
+    assert!(!matches!(timeout(Duration::from_secs(5), denied.next_chunk()).await?, Ok(Some(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    outsider.close().await;
+    let undeclared = Request { class:"vision".into(), method:"POST".into(), path:"/other".into(), content_type:"application/json".into(), body:vec![] };
+    let mut rejected = open(&client, server.node_id(), undeclared).await?;
+    assert!(!matches!(timeout(Duration::from_secs(5), rejected.next_chunk()).await?, Ok(Some(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let request = Request { class:"vision".into(), method:"POST".into(), path:"/v1/chat/completions".into(), content_type:"application/json".into(), body:b"{}".to_vec() };
+    let mut response = open(&client, server.node_id(), request).await?;
+    let first = timeout(Duration::from_secs(5), response.next_chunk()).await??.unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("data: first"));
+    assert!(!provider.is_finished());
+    drop(response);
+    let _ = release.send(());
+    provider.await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    client.close().await; server.close().await;
+    Ok(())
+}

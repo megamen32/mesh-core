@@ -8,6 +8,11 @@ pub mod task;
 pub mod jobs;
 #[cfg(feature = "transport-iroh")]
 pub mod container;
+pub mod sticky;
+pub mod workload;
+pub mod workload_snapshot;
+#[cfg(all(unix, feature = "transport-iroh"))]
+pub mod workload_stream;
 
 #[cfg(feature = "transport")]
 pub mod transport;
