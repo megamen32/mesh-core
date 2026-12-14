@@ -178,6 +178,32 @@ failed transfer. If exclusivity cannot be enforced, remain blocked. This model
 assumes trusted management and storage that is not cloned or rolled back; it is
 not a partition-tolerant distributed consensus or automatic failover protocol.
 
+`workload_handover::Store` implements this offline path for SQLite v1 (16 MiB
+maximum) on Unix with the transport feature. It requires `sqlite3`, local Docker,
+one private operator-owned root per node, and a single authority provisioned
+explicitly with `initialize`. Never initialize a replacement for a missing store.
+Only the working directory is mounted at `/data`; the journal and signed
+transfer receipts stay outside the container. Writers must leave a single
+`state.db` on clean shutdown, with no pending WAL or journal.
+
+Close admission and drain before passing the scheduler's `Stop` to the store.
+Reopen with the same identity after interruption: `writer()` returns the stable
+claim. Resume `stop` with that claim; a clean, sealed checkpoint is persisted
+before container removal. An absent container before this checkpoint, an
+unknown launch, or an unclean exit cannot authorize export. Re-export to the
+same target to recover a lost packet. Configure the expected source key and
+epoch independently at the target. An identical consumed packet is a no-op.
+
+The operator supplies keys and transfers the packet offline. This is a library
+path, not automatic gateway migration. `tests/workload_handover.rs` exercised
+a live HTTP SQLite writer on server-100, a busy scheduler tick, restart with a
+writer, interruption after removal, transfer to a separate tmpfs filesystem,
+recipient reopen, duplicate delivery, and return to the original filesystem.
+Both new containers read the committed update. This proves process restart and
+independent storage on one host, not power-loss persistence on tmpfs or WAN
+handover. Build `tests/sqlite_fixture` locally and pass its approved Docker
+image ID as `MESH_SQLITE_FIXTURE_IMAGE` to enable the real writer test.
+
 ## Acceptance and current evidence
 
 Acceptance requires isolated real application paths, not just status or mocks:
@@ -211,7 +237,17 @@ Russian fixture with VAD on and off, using WhisperServer revision
 `78820d101fae67b5b47856e953b9ba43ccc071ba` and bounded quiet-gap splitting.
 The bare model had dropped the first sentence; the bounded split is a necessary
 part of this evidence. Readiness is `/health`, not `/v1/models`. This does not
-prove general transcription quality. Neither harness proves the full standalone service, gateway restart
+prove general transcription quality. UserIO confirmed the full clip through MAX,
+Telegram and recorded-call clients. For voice, 8 kHz batch and SSE recognized
+the second turn alone ("Сегодня хорошая погода."), with matching deltas and done.
+**Known quality gap:** downsampling the full clip to 8 kHz then uploading at
+48 kHz lost the first sentence; the first turn alone returned empty text.
+Treat this as a failed recognition case, not a successful full-clip voice test.
+Fresh JSON and SSE runs each computed both chunks without resumption or model
+substitution. Direct 8 kHz input reproduced the loss. Across five synthetic
+clips, decoded call PCM matched FFmpeg sample for sample; two of four segments
+recognized in wideband disappeared in narrowband even with padding.
+Neither harness proves the full standalone service, gateway restart
 recovery, shared Gemma runtime, or fenced stateful handover.
 The current scheduler and upstream job pool coexist; the production lifecycle
 and streaming edge still need unification. See [TASKS](TASKS.md),

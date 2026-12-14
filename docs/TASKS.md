@@ -20,8 +20,9 @@ The optional `workload_stream` transport forwards only declared class and
 method/path combinations to an operator-configured Unix socket, for configured
 mesh peers. It streams bounded responses without automatic retry. A separate
 runtime must execute scheduler effects, own the socket and container lifecycle,
-and hold capacity until the response ends. The production runtime, cache
-deletion and durable-state snapshot/restore are not yet integrated.
+and hold capacity until the response ends. For the operator-managed SQLite
+writer and restart protocol see [offline handover](WORKLOAD_SPEC_V1.md#durable-instance-data-and-planned-handover).
+Automatic production routing and physical cache deletion remain separate.
 
 Workloads use a versioned JSON definition with a pinned image, API bindings,
 readiness path and lifecycle TTLs. The local operator separately allowlists
