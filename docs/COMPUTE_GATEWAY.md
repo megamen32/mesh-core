@@ -46,6 +46,13 @@ iroh endpoints and the workload stream protocol. This does not depend on a
 future standalone meshd API. Neither the legacy named JSON RPC nor a roster
 entry constitutes workload authorization. No public or fleet endpoint is implied.
 
+Mesh task placement requires a fresh authenticated advertisement for the exact
+executor class. A roster entry alone is not eligibility; until gossip arrives,
+mesh-only requests fail closed. The scheduler orders eligible remote executors
+by stickiness, warmth and queue length, and excludes nodes in cooldown. This
+does not measure model memory or authorize a model launch. The HTTP embedding
+gateway above is a static binding and does not invoke this scheduler.
+
 For an existing, separately managed service, `adapters` accepts operator-only
 entries with `endpoint` (loopback address) and `bindings` (method/path pairs).
 These are HTTP forwarding grants only: no image launch, model advertisement or

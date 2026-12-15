@@ -474,15 +474,10 @@ async fn run_task(
             })
             .collect();
         let preferred = sticky.lock().unwrap().get(&task.class).cloned();
-        let mut candidates: Vec<iroh::EndpointId> = order_candidates(&capable, preferred.as_deref())
+        let candidates: Vec<iroh::EndpointId> = order_candidates(&capable, preferred.as_deref())
             .into_iter()
             .filter_map(|node| node.parse().ok())
             .collect();
-        for peer in transport.peer_ids() {
-            if peer != local && !candidates.contains(&peer) {
-                candidates.push(peer);
-            }
-        }
         nodes = candidates.into_iter().map(|node| NodeCaps {
             node_id: node.to_string(),
             classes: vec![task.class.clone()],
@@ -681,6 +676,64 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn scheduler_requires_fresh_capability_for_embeddings() -> anyhow::Result<()> {
+        use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
+        let dir = tempfile::tempdir()?;
+        let client_key = iroh::SecretKey::generate();
+        std::fs::write(dir.path().join("client"), client_key.to_bytes())?;
+        let worker = Arc::new(MeshTransport::start(Config {
+            key_path: Some(dir.path().join("worker")),
+            bind_addr: Some("127.0.0.1:0".parse()?),
+            executors: [("embeddings".into(), vec!["/bin/cat".into()])].into(),
+            peers: vec![Peer { node_id: client_key.public(), addresses: vec![], relay_url: None }],
+            ..Config::default()
+        }).await?);
+        let second = Arc::new(MeshTransport::start(Config {
+            key_path: Some(dir.path().join("second")),
+            bind_addr: Some("127.0.0.1:0".parse()?),
+            executors: [("embeddings".into(), vec!["/bin/cat".into()])].into(),
+            peers: vec![Peer { node_id: client_key.public(), addresses: vec![], relay_url: None }],
+            ..Config::default()
+        }).await?);
+        let client = MeshTransport::start(Config {
+            key_path: Some(dir.path().join("client")),
+            bind_addr: Some("127.0.0.1:0".parse()?),
+            peers: vec![Peer { node_id: worker.node_id(), addresses: worker.bound_sockets(), relay_url: None }, Peer { node_id: second.node_id(), addresses: second.bound_sockets(), relay_url: None }],
+            ..Config::default()
+        }).await?;
+        assert_eq!(client.run_task(worker.node_id(), "direct", "embeddings", b"hello", Duration::from_secs(3), Duration::from_secs(3)).await.unwrap(), b"hello");
+        assert_eq!(client.run_task(second.node_id(), "direct", "embeddings", b"hello", Duration::from_secs(3), Duration::from_secs(3)).await.unwrap(), b"hello");
+        let body = serde_json::to_vec(&json!({"task":{"task_id":"synthetic","class":"embeddings","deadline_s":5,"max_attempts":1},"input_base64":"aGVsbG8=","mode":"mesh"}))?;
+        let result = run_task(&body, &ExecutorConfig::default(), "local", Some(&client), &Mutex::default(), &Sticky::default()).await.unwrap();
+        assert!(result.is_err(), "unadvertised worker was selected: {result:?}");
+        // Actual authenticated gossip; the second eligible resource has a longer queue.
+        worker.load_gossip.set_queue_len(0);
+        second.load_gossip.set_queue_len(5);
+        let w = worker.clone();
+        let s = second.clone();
+        let publish1 = tokio::spawn(async move { w.load_gossip.publish(&w).await });
+        let publish2 = tokio::spawn(async move { s.load_gossip.publish(&s).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if client.load_gossip.table.snapshot().iter().filter(|(x, _, stale)| !stale && x.classes_supported.contains(&"embeddings".to_owned())).count() == 2 { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await?;
+        let result = run_task(&body, &ExecutorConfig::default(), "local", Some(&client), &Mutex::default(), &Sticky::default()).await.unwrap()?;
+        assert_eq!(result["served_by"], worker.node_id().to_string());
+        assert_eq!(data_encoding::BASE64.decode(result["result_base64"].as_str().unwrap().as_bytes())?, b"hello");
+        let unavailable = Mutex::new([(worker.node_id().to_string(), Instant::now() + Duration::from_secs(30))].into());
+        let result = run_task(&body, &ExecutorConfig::default(), "local", Some(&client), &unavailable, &Sticky::default()).await.unwrap()?;
+        assert_eq!(result["served_by"], second.node_id().to_string());
+        assert_eq!(data_encoding::BASE64.decode(result["result_base64"].as_str().unwrap().as_bytes())?, b"hello");
+        publish1.abort(); publish2.abort();
+        let _ = publish1.await; let _ = publish2.await;
+        client.close().await;
+        Arc::try_unwrap(second).ok().unwrap().close().await;
+        Arc::try_unwrap(worker).ok().unwrap().close().await;
+        Ok(())
+    }
     #[test]
     fn only_owner_and_privileged_local_product_can_use_private_socket() {
         assert!(allowed_peer(1000,1000));
