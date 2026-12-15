@@ -1,4 +1,4 @@
-use super::{Config, Result, KALM, V};
+use super::{Config, Result, KALM, QWEN_CLASS, V};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, process::Command};
 
@@ -68,7 +68,9 @@ pub fn check(cfg: Config, expected: Option<&str>) -> Result<()> {
             if !fs::metadata("/usr/local/lib/ollama/llama-server").is_ok_and(|m| m.is_file()) {
                 return Err("missing_dependency");
             }
-            let name = if cfg.class == "embeddings" {
+            let name = if cfg.class == QWEN_CLASS {
+                "registry.ollama.ai/library/qwen3-embedding/4b".into()
+            } else if cfg.class == "embeddings" {
                 KALM.replace(':', "/")
             } else {
                 "registry.ollama.ai/library/gemma4/latest".into()

@@ -60,3 +60,19 @@ fn gemma_does_not_forward_external_images() {
         ));
     }
 }
+#[test]
+fn qwen_contract_requires_explicit_role_and_normalizes_native_vectors() {
+    let cfg = config("qwen3-embedding-4b:q4km-1024").unwrap();
+    let request = |role: &str| plan(cfg, "/v1/embeddings", "application/json", Bytes::from(json!({"model":"qwen3-embedding:4b","input":["alpha","beta"],"input_type":role,"dimensions":1024}).to_string()));
+    let Effect::Embed(query, 1024, false) = request("query").unwrap() else { panic!() };
+    assert_eq!(query["input"][0], "Instruct: Given a query, retrieve documents that answer the query\nQuery: alpha");
+    assert_eq!(query["dimensions"], 2560);
+    let Effect::Embed(doc, _, _) = request("document").unwrap() else { panic!() };
+    assert_eq!(doc["input"][0], "alpha");
+    assert!(request("").is_err());
+    let output = json!({"embeddings":[vec![1.0;2560],vec![2.0;2560]]});
+    let v = vectors(&output, 1024, 2, false, &json!("qwen3-embedding:4b"), 2560).unwrap();
+    assert_eq!(v["data"][0]["embedding"].as_array().unwrap().len(), 1024);
+    assert!((v["data"][0]["embedding"][0].as_f64().unwrap() - 0.03125).abs() < 1e-9);
+    assert!(vectors(&json!({"embeddings":[vec![0.0;2560]]}),1024,1,false,&V::Null,2560).is_err());
+}

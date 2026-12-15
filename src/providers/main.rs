@@ -25,7 +25,10 @@ use tokio::{
 };
 
 const KALM: &str = "hf.co/mradermacher/KaLM-Embedding-Gemma3-12B-2511-GGUF:Q6_K";
+const QWEN: &str = "qwen3-embedding:4b";
+const QWEN_CLASS: &str = "qwen3-embedding-4b:q4km-1024";
 const PREFIX: &str = "Instruct: Given a query, retrieve documents that answer the query \nQuery: ";
+const QWEN_PREFIX: &str = "Instruct: Given a query, retrieve documents that answer the query\nQuery: ";
 const LOCAL: &str = "http://127.0.0.1:11434";
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Clone, Copy)]
@@ -48,6 +51,7 @@ fn config(class: &str) -> Result<Config> {
             &["embedding-default", "embedding-default-query"],
             "c72aad7d95647f8d14ac986174dcacebf3e1ef0f8e4b59edb6bfc53c2e380a94",
         ),
+        QWEN_CLASS => (QWEN_CLASS, &[QWEN], "df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907"),
         "gemma4:text" => ("gemma4:text", &["gemma4:latest"], gemma),
         "gemma4:vision" => ("gemma4:vision", &["gemma4:latest"], gemma),
         _ => return Err("unknown_workload"),
@@ -88,9 +92,9 @@ fn plan(cfg: Config, path: &str, content_type: &str, body: Bytes) -> Result<Effe
     match (cfg.class, path) {
         ("ocr", "/v1/ocr") => Ok(Effect::Ocr(ocr::mistral(&q)?, false)),
         ("ocr", "/v1/chat/completions") => Ok(Effect::Ocr(ocr::openai(&q)?, stream)),
-        ("embeddings", "/v1/embeddings") => {
+        ("embeddings" | QWEN_CLASS, "/v1/embeddings") => {
             let query = match q["input_type"].as_str() {
-                None => q["model"] == "embedding-default-query",
+                None if cfg.class == "embeddings" => q["model"] == "embedding-default-query",
                 Some("query") => true,
                 Some("document") => false,
                 _ => return Err("invalid_input"),
@@ -107,7 +111,9 @@ fn plan(cfg: Config, path: &str, content_type: &str, body: Bytes) -> Result<Effe
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or("invalid_input")?;
-                    Ok(if query && !s.starts_with(PREFIX) {
+                    Ok(if query && cfg.class == QWEN_CLASS {
+                        format!("{QWEN_PREFIX}{s}")
+                    } else if query && !s.starts_with(PREFIX) {
                         format!("{PREFIX}{s}")
                     } else {
                         s.to_owned()
@@ -115,11 +121,12 @@ fn plan(cfg: Config, path: &str, content_type: &str, body: Bytes) -> Result<Effe
                 })
                 .collect::<Result<Vec<_>>>()?;
             let n = match q.get("dimensions") {
-                None => 3840,
+                None if cfg.class == "embeddings" => 3840,
                 Some(v) => v
                     .as_u64()
-                    .filter(|n| matches!(n, 1024 | 2048 | 3840))
+                    .filter(|n| if cfg.class == QWEN_CLASS { *n == 1024 } else { matches!(n, 1024 | 2048 | 3840) })
                     .ok_or("invalid_dimensions")?,
+                _ => return Err("invalid_dimensions"),
             };
             let base64 = match q.get("encoding_format").map(V::as_str) {
                 None | Some(Some("float")) => false,
@@ -127,7 +134,7 @@ fn plan(cfg: Config, path: &str, content_type: &str, body: Bytes) -> Result<Effe
                 _ => return Err("invalid_encoding"),
             };
             Ok(Effect::Embed(
-                json!({"model":KALM,"input":texts,"dimensions":3840,"keep_alive":-1}),
+                json!({"model":if cfg.class == QWEN_CLASS { QWEN } else { KALM },"input":texts,"dimensions":if cfg.class == QWEN_CLASS { 2560 } else { 3840 },"keep_alive":-1}),
                 n as usize,
                 base64,
             ))
@@ -166,7 +173,7 @@ fn plan(cfg: Config, path: &str, content_type: &str, body: Bytes) -> Result<Effe
         _ => Err("unsupported_route"),
     }
 }
-fn vectors(out: &V, n: usize, count: usize, base64: bool, model: &V) -> Result<V> {
+fn vectors(out: &V, n: usize, count: usize, base64: bool, model: &V, width: usize) -> Result<V> {
     let rows = out["embeddings"]
         .as_array()
         .filter(|a| a.len() == count)
@@ -177,7 +184,7 @@ fn vectors(out: &V, n: usize, count: usize, base64: bool, model: &V) -> Result<V
         .map(|(i, row)| {
             let v = row
                 .as_array()
-                .filter(|a| a.len() == 3840)
+                .filter(|a| a.len() == width)
                 .ok_or("backend_failed")?
                 .iter()
                 .take(n)
@@ -254,6 +261,7 @@ async fn run(app: App, path: &str, headers: HeaderMap, body: Bytes) -> Result<Re
                 req["input"].as_array().unwrap().len(),
                 base64,
                 &q["model"],
+                if app.cfg.class == QWEN_CLASS { 2560 } else { 3840 },
             )?)
             .into_response());
         }
@@ -323,10 +331,10 @@ async fn backend(app: &App) -> Result<tokio::process::Child> {
         sleep(Duration::from_millis(200)).await
     }
     if app.cfg.class != "stt:faster-whisper" {
-        let (path, body) = if app.cfg.class == "embeddings" {
+        let (path, body) = if app.cfg.class == "embeddings" || app.cfg.class == QWEN_CLASS {
             (
                 "embed",
-                json!({"model":KALM,"input":"ready","keep_alive":-1}),
+                json!({"model":if app.cfg.class == QWEN_CLASS { QWEN } else { KALM },"input":"ready","keep_alive":-1}),
             )
         } else {
             (
@@ -347,7 +355,8 @@ async fn backend(app: &App) -> Result<tokio::process::Child> {
             return Err("load_failed");
         }
         if path == "embed" {
-            vectors(&out, 3840, 1, false, &V::Null)?;
+            let width = if app.cfg.class == QWEN_CLASS { 2560 } else { 3840 };
+            vectors(&out, width, 1, false, &V::Null, width)?;
         } else if out["done"] != true {
             return Err("load_failed");
         }
