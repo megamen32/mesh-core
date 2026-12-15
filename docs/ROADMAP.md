@@ -74,6 +74,45 @@ The [TaskSpec and placement API](ARCHITECTURE.md#stateless-task-placement)
 rank caller-supplied snapshots for OCR, speech, embedding and other exact
 classes. A future adapter can supply PlacementNode from gossiped NodeLoad.
 
+## Planned: managed workload lifecycle and Qdrant continuity
+
+**Planned, not deployed or proven.** Replace any blanket “Qdrant must always
+run” requirement with a stable protected API that is reachable without SSH and
+whose address and authorization do not depend on the lifetime or location of a
+particular process. This does not mean that a stopped service answers requests
+before it has started. Preserve persistent data, product permissions and existing
+collections; do not require a public database endpoint.
+
+The same operator-bounded lifecycle policy applies to Qdrant and other supported
+workloads: `always_warm`, `on_demand` or `auto`. `auto` considers a configurable
+usage window (24 hours is only an example), measured demand, resource headroom,
+pressure, maintenance, hysteresis, cold-start and move costs. Never idle-evict
+in-flight work or the last required replica. Keep state durable across stops and
+moves. Expose only supported settings in compute-client; the server enforces
+operator-defined limits, and clients cannot override admission or safety policy.
+
+### Native blue-green and state ownership
+
+One authoritative controller owns each transition. Separate process health from
+application readiness: prepare the replacement, verify data compatibility and
+real readiness, switch traffic, drain the old generation and complete in-flight
+work, then retire it. Retain a verified rollback path and restore traffic safely
+on failure. Use native Qdrant replication and shard moves where appropriate, or
+an authenticated, durably fenced handover; never allow dual ownership. Preserve
+write ordering and reconcile ambiguous outcomes before retrying.
+
+### Measurement and acceptance
+
+- Measure cold and warm p95/p99 latency, failed requests and the longest user-
+  visible interruption during start, drain, move, rollback and recovery.
+- Exercise cancellation and in-flight work at each transition; demonstrate no
+  lost or doubled writes using independent consumer readback.
+- Prove the protected API stays stable without SSH as instances stop and move;
+  test policy bounds, pressure, maintenance and last-replica protection.
+- Separately demonstrate real Qwen3 Embedding 4B, normalized 1024-dimensional
+  indexing and query through scheduler-selected placement with explicit physical
+  admission and reservations. Synthetic routing tests do not prove inference.
+
 ## Future: capability-aware GPU workload leases
 
 Let a user request a container/LLM workload and choose a host from fresh,
