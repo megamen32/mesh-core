@@ -84,12 +84,16 @@ before it has started. Preserve persistent data, product permissions and existin
 collections; do not require a public database endpoint.
 
 The same operator-bounded lifecycle policy applies to Qdrant and other supported
-workloads: `always_warm`, `on_demand` or `auto`. `auto` considers a configurable
-usage window (24 hours is only an example), measured demand, resource headroom,
-pressure, maintenance, hysteresis, cold-start and move costs. Never idle-evict
+workloads, with exactly two public modes: `always` and `on_demand`. Minimal
+configuration must work without choosing adaptive tuning. Optional `on_demand`
+adaptation considers a configurable usage window (24 hours is only an example),
+measured demand, resource headroom, pressure, maintenance, hysteresis, cold-start
+and move costs; it is not a third mode. Minimum availability is an independent
+constraint, not a placement choice or maintenance exemption. Never idle-evict
 in-flight work or the last required replica. Keep state durable across stops and
-moves. Expose only supported settings in compute-client; the server enforces
-operator-defined limits, and clients cannot override admission or safety policy.
+moves. Expose only supported settings and bounded preferences in compute-client;
+the server enforces operator-defined limits, and clients cannot override admission
+or safety policy.
 
 ### Native blue-green and state ownership
 
@@ -97,9 +101,10 @@ One authoritative controller owns each transition. Separate process health from
 application readiness: prepare the replacement, verify data compatibility and
 real readiness, switch traffic, drain the old generation and complete in-flight
 work, then retire it. Retain a verified rollback path and restore traffic safely
-on failure. Use native Qdrant replication and shard moves where appropriate, or
-an authenticated, durably fenced handover; never allow dual ownership. Preserve
-write ordering and reconcile ambiguous outcomes before retrying.
+on failure. Qdrant uses native replication and shard moves; other durable
+workloads may use an authenticated, durably fenced handover where appropriate.
+Never allow dual ownership. Preserve write ordering and reconcile ambiguous
+outcomes before retrying.
 
 ### Measurement and acceptance
 
