@@ -104,6 +104,58 @@ fn latency_budget_bounds_body_and_unknown_scheduler_result() -> anyhow::Result<(
 }
 
 #[test]
+fn cold_and_cloud_preferences_obey_operator_policy_before_dispatch() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?; let socket=dir.path().join("scheduler.sock");
+    let listener=std::os::unix::net::UnixListener::bind(&socket)?; listener.set_nonblocking(true)?;
+    let local=iroh::SecretKey::generate().public().to_string();
+    let config=dir.path().join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"synthetic:embedding","deadline_s":10,"preference_policy":{"allow_cold_start":false,"allow_cloud":false,"local_nodes":[local]}}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let caps=http(port,"GET","/v1/compute/preferences",b"");
+    assert!(caps.contains("\"cold_start\":{\"values\":[false]}") && caps.contains("\"cloud\":{\"values\":[false]}"),"{caps}");
+    let jobs=http(port,"POST","/v1/jobs",b"{}");assert!(jobs.starts_with("HTTP/1.1 403") && jobs.contains("policy_route_unavailable"),"{jobs}");
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    for pref in ["{\"cold_start\":true}","{\"cloud\":true}"] {
+        let auth=format!("Authorization: Bearer fixture\r\nX-Mesh-Preferences: {pref}\r\n");
+        let response=request(port,"POST","/v1/embeddings",b"{}",&auth);
+        assert!(response.starts_with("HTTP/1.1 403") && response.contains("preference_forbidden"),"{response}");
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+    let invalid=request(port,"POST","/v1/embeddings",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"cold_start\":\"false\"}\r\n");
+    assert!(invalid.starts_with("HTTP/1.1 422") && invalid.contains("invalid_preferences"),"{invalid}");
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        for n in 0..2 {
+            let (mut stream,_)=listener.accept()?;let mut reader=BufReader::new(stream.try_clone()?);let mut length=0;
+            loop {let mut line=String::new();reader.read_line(&mut line)?;if line=="\r\n" {break} if let Some(v)=line.to_ascii_lowercase().strip_prefix("content-length: ") {length=v.trim().parse()?;}}
+            let mut body=vec![0;length];reader.read_exact(&mut body)?;let value:serde_json::Value=serde_json::from_slice(&body)?;
+            assert_eq!(value["warm_only"],true);assert_eq!(value["allowed_nodes"],serde_json::json!([local]));assert_eq!(value["task"]["deadline_s"],if n==0 {2} else {10});
+            let result=serde_json::to_vec(&serde_json::json!({"status":"completed","served_by":"node","result_base64":data_encoding::BASE64.encode(br#"{"data":[]}"#)}))?;
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",result.len())?;stream.write_all(&result)?;
+        } Ok(())
+    });
+    let response=request(port,"POST","/v1/embeddings",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"cold_start\":false,\"cloud\":false,\"latency_budget_ms\":1500}\r\n");
+    assert!(response.starts_with("HTTP/1.1 200"),"{response}");
+    let response=http(port,"POST","/v1/embeddings",b"{}");assert!(response.starts_with("HTTP/1.1 200"),"{response}");
+    worker.join().unwrap()?;Ok(())
+}
+
+#[test]
+fn cloud_deny_without_operator_allowlist_never_dispatches() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?; let socket=dir.path().join("scheduler.sock");let listener=std::os::unix::net::UnixListener::bind(&socket)?;listener.set_nonblocking(true)?;
+    let config=dir.path().join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"x","deadline_s":10,"preference_policy":{"allow_cold_start":true,"allow_cloud":false}}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let explicit=request(port,"POST","/v1/embeddings",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"cloud\":false}\r\n");
+    assert!(explicit.starts_with("HTTP/1.1 403") && explicit.contains("preference_forbidden"),"{explicit}");
+    let ordinary=http(port,"POST","/v1/embeddings",b"{}");assert!(ordinary.starts_with("HTTP/1.1 503"),"{ordinary}");
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);Ok(())
+}
+
+#[test]
 fn preferences_are_not_forwarded_to_static_providers() -> anyhow::Result<()> {
     let dir=tempfile::tempdir()?;
     let provider=std::net::TcpListener::bind("127.0.0.1:0")?;

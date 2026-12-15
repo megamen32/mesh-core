@@ -216,7 +216,12 @@ async fn physical_admission_never_evicts_an_idle_workload() {
     let mut a=http_class(0,80); a.ram_mb=1; a.image=format!("sha256:{}","a".repeat(64)); a.docker_args=vec!["--cpus".into(),"1".into(),"--memory-swap".into(),"1m".into()];
     let pool=Pool::with_physical_admission(BTreeMap::from([("a".into(),a.clone()),("b".into(),a)]),Budget {vram_mb:0,ram_mb:1},fake.to_str().unwrap().into(),0);
     pool.verify_local_images().await;
+    assert!(pool.run_with_warm_only("a",b"cold",true).await.is_err());
+    assert!(!std::fs::read_to_string(&log).unwrap().lines().any(|line|line=="run"));
     assert_eq!(pool.run("a",b"a").await.unwrap(),b"ok");
+    assert_eq!(pool.run_with_warm_only("a",b"warm",true).await.unwrap(),b"ok");
+    assert!(pool.run_with_warm_only("b",b"cold",true).await.is_err());
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().filter(|line|*line=="run").count(),1);
     assert!(!pool.provisionable_classes().contains(&"b".to_owned()));
     assert!(pool.run("b",b"b").await.is_err());
     assert!(!std::fs::read_to_string(log).unwrap().lines().any(|line|line=="rm"));

@@ -64,9 +64,9 @@ seconds and may be further limited by the scheduler's own operator deadline.
 The gateway returns 504 `deadline_exceeded_outcome_unknown` if the budget
 expires; this does not prove that execution stopped, and the client must not
 blindly retry or switch providers. Malformed JSON, non-object JSON, oversized or
-duplicate headers return 400 `invalid_preferences`. All other preference keys,
-including `cold_start` and `cloud`, return 422 `unsupported_preferences` before
-dispatch, even when combined with a valid latency budget. On a gateway without the task
+duplicate headers return 400 `invalid_preferences`. Other preference keys return
+422 `unsupported_preferences` before dispatch unless explicitly configured as
+described below. On a gateway without the task
 route, the header returns 403 `preferences_not_enabled`; it is never forwarded
 to a static provider or executor. Unauthenticated requests return 401 before
 preference parsing. The header on any other gateway route also returns 403;
@@ -74,6 +74,38 @@ it is never silently ignored. This contract is only for this opt-in mesh gateway
 not assert anything about direct or third-party providers. Client transport
 timeouts are not server latency budgets, and HTTP success elsewhere is not
 evidence that any preference was enforced.
+
+Operators may opt in to `embedding_task.preference_policy`, with boolean
+`allow_cold_start`, boolean `allow_cloud` (both default false), and
+`local_nodes`, an explicit list of authenticated mesh public keys that the
+operator attests are non-cloud. This is a restriction on already trusted peers,
+not a new connection, credential, cloud grant or inference authorization.
+Discovery lists `cold_start` and its permitted boolean values; `cloud` appears
+only when at least one value is permitted. All advertised values may be combined
+with each other and with `latency_budget_ms`.
+
+The optional boolean request values mean: `cold_start:false` requires an
+already-ready warm slot, atomically claimed at the worker; `true` permits but
+does not force a cold start. Fresh advertisements must explicitly support the
+warm-only protocol; older peers are never silently downgraded. `cloud:false`
+limits selection to the exact operator-attested `local_nodes`; `true` permits
+but does not force use of cloud resources within existing authorization. A
+missing/unclassified node is not local. Missing or empty local list forbids an
+explicit `cloud:false` before dispatch and, when cloud is hard-denied by policy,
+causes ordinary requests to fail closed with 503 rather than guessing.
+
+An operator hard deny applies even when the client omits a preference: setting
+`allow_cold_start:false` makes the route warm-only, and `allow_cloud:false`
+restricts it to `local_nodes`. Existing gateways without `preference_policy`
+retain their prior behavior. An explicit `true` forbidden by policy, or explicit
+`cloud:false` without a local allowlist, returns 403 `preference_forbidden` before
+dispatch; wrong value types return 422 `invalid_preferences`. A stale warm
+advertisement may lead to a refusal but can never authorize starting a new slot.
+The same gateway cannot safely translate durable `/v1/jobs` into this policy;
+when `preference_policy` is configured, job and prior routes return 403
+`policy_route_unavailable`. Use a separate explicitly authorized gateway if
+durable jobs are needed. Independent callers of the private scheduler socket are
+outside this gateway policy and must be separately controlled by the operator.
 
 For isolated CPU jobs only, a mesh JSON configuration can opt in with
 `physical_admission_min_free_mb`. The operator supplies a RAM budget and each

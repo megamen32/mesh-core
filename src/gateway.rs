@@ -23,7 +23,10 @@ struct Config {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EmbeddingTask { class: String, deadline_s: u64 }
+struct EmbeddingTask { class: String, deadline_s: u64, #[serde(default)] preference_policy:Option<PreferencePolicy> }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreferencePolicy { #[serde(default)] allow_cold_start:bool, #[serde(default)] allow_cloud:bool, #[serde(default)] local_nodes:Vec<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route { manifest: PathBuf, endpoint: SocketAddr }
@@ -48,6 +51,9 @@ pub fn run(path:&Path)->Result<()> {
     ensure!(cfg.listen.ip().is_loopback() && cfg.job_socket.as_ref().is_none_or(|p|p.is_absolute()),"invalid gateway address");
     if let Some(task)=&cfg.embedding_task {
         ensure!(cfg.job_socket.is_some() && !task.class.is_empty() && task.class.len()<=256 && (1..=115).contains(&task.deadline_s),"invalid embedding task route");
+        if let Some(policy)=&task.preference_policy {
+            ensure!(policy.local_nodes.len()<=128 && policy.local_nodes.iter().all(|id|id.parse::<iroh::EndpointId>().is_ok()),"invalid local node policy");
+        }
     }
     let token=std::env::var("MESH_GATEWAY_TOKEN")?;
     ensure!(!token.is_empty() && token.bytes().all(|b|b.is_ascii_graphic()),"invalid gateway token");
@@ -109,14 +115,31 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     if parts.headers.contains_key("x-mesh-preferences") && !(method=="POST" && path=="/v1/embeddings") {
         return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")));
     }
+    if g.embedding_task.as_ref().is_some_and(|t|t.preference_policy.is_some()) && !(method=="POST" && path=="/v1/embeddings") &&
+        (matches!((method,path),("POST","/v1/jobs")) || method=="GET" && ["/v1/jobs/{id}","/v1/jobs/{id}/events","/v1/priors"].iter().any(|p|binding_matches(p,path))) {
+        return Ok(reply(403,Bytes::from_static(b"{\"error\":\"policy_route_unavailable\"}")));
+    }
     if method=="GET" && path=="/v1/models" { return Ok(reply(200,g.catalog.clone())); }
     if method=="GET" && path=="/v1/compute/preferences" {
         return Ok(if g.embedding_task.is_some() && g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method=="POST" && binding_matches(&b.path,"/v1/embeddings"))) { reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")) }
-            else if let Some(task)=&g.embedding_task { reply(200,serde_json::to_vec(&serde_json::json!({"version":1,"supported":["latency_budget_ms"],"latency_budget_ms":{"min":1,"max":task.deadline_s*1000}}))?.into()) }
+            else if let Some(task)=&g.embedding_task {
+                let mut value=serde_json::json!({"version":1,"supported":["latency_budget_ms"],"latency_budget_ms":{"min":1,"max":task.deadline_s*1000}});
+                if let Some(policy)=&task.preference_policy {
+                    value["supported"].as_array_mut().unwrap().push("cold_start".into());
+                    let mut cold=vec![false]; if policy.allow_cold_start {cold.push(true)}
+                    value["cold_start"]=serde_json::json!({"values":cold});
+                    let mut cloud=Vec::new(); if !policy.local_nodes.is_empty() {cloud.push(false)} if policy.allow_cloud {cloud.push(true)}
+                    if !cloud.is_empty() {value["supported"].as_array_mut().unwrap().push("cloud".into());value["cloud"]=serde_json::json!({"values":cloud});}
+                }
+                reply(200,serde_json::to_vec(&value)?.into())
+            }
             else { reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")) });
     }
     if method=="POST" && path=="/v1/embeddings" {
         let mut latency_ms=None;
+        let policy=g.embedding_task.as_ref().and_then(|task|task.preference_policy.as_ref());
+        let mut warm_only=policy.is_some_and(|p|!p.allow_cold_start);
+        let mut allowed_nodes:Option<&Vec<String>>=policy.filter(|p|!p.allow_cloud).map(|p|&p.local_nodes);
         let headers=parts.headers.get_all("x-mesh-preferences");
         if headers.iter().count()>1 { return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}"))); }
         if let Some(raw)=headers.iter().next() {
@@ -124,7 +147,21 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
             let parsed=if raw.as_bytes().len()<=1024 { serde_json::from_slice::<serde_json::Value>(raw.as_bytes()).ok() } else { None };
             let Some(serde_json::Value::Object(mut object))=parsed else { return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}"))); };
             let requested=object.remove("latency_budget_ms");
+            let cold=object.remove("cold_start"); let cloud=object.remove("cloud");
             if !object.is_empty() { return Ok(reply(422,Bytes::from_static(b"{\"error\":\"unsupported_preferences\"}"))); }
+            if cold.is_some() || cloud.is_some() {
+                let Some(policy)=g.embedding_task.as_ref().unwrap().preference_policy.as_ref() else {return Ok(reply(422,Bytes::from_static(b"{\"error\":\"unsupported_preferences\"}")));};
+                if let Some(cold)=cold {
+                    let Some(allow)=cold.as_bool() else {return Ok(reply(422,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}")));};
+                    if allow && !policy.allow_cold_start {return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preference_forbidden\"}")));}
+                    warm_only=!allow;
+                }
+                if let Some(cloud)=cloud {
+                    let Some(allow)=cloud.as_bool() else {return Ok(reply(422,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}")));};
+                    if (allow && !policy.allow_cloud) || (!allow && policy.local_nodes.is_empty()) {return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preference_forbidden\"}")));}
+                    if !allow {allowed_nodes=Some(&policy.local_nodes);}
+                }
+            }
             if let Some(requested)=requested {
                 let max=g.embedding_task.as_ref().unwrap().deadline_s*1000;
                 let Some(ms)=requested.as_u64().filter(|ms|*ms>=1 && *ms<=max) else {return Ok(reply(422,Bytes::from_static(b"{\"error\":\"invalid_latency_budget\"}")));};
@@ -135,11 +172,15 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
             if g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method==method && binding_matches(&b.path,path))) {
                 return Ok(reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")));
             }
+            if allowed_nodes.is_some_and(Vec::is_empty) {return Ok(reply(503,Bytes::from_static(b"{\"error\":\"no_available_executor\"}")));}
             let operation=async {
             let Ok(data)=Limited::new(body,2*1024*1024).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
             let mut id=[0;16]; getrandom::fill(&mut id)?;
             let deadline_s=latency_ms.map_or(task.deadline_s,|ms|ms.div_ceil(1000));
-            let request=serde_json::to_vec(&serde_json::json!({"task":{"task_id":data_encoding::HEXLOWER.encode(&id),"class":task.class,"deadline_s":deadline_s,"max_attempts":1},"input_base64":data_encoding::BASE64.encode(&data.to_bytes()),"mode":"mesh"}))?;
+            let mut envelope=serde_json::json!({"task":{"task_id":data_encoding::HEXLOWER.encode(&id),"class":task.class,"deadline_s":deadline_s,"max_attempts":1},"input_base64":data_encoding::BASE64.encode(&data.to_bytes()),"mode":"mesh"});
+            if warm_only {envelope["warm_only"]=true.into();}
+            if let Some(ids)=allowed_nodes {envelope["allowed_nodes"]=serde_json::json!(ids);}
+            let request=serde_json::to_vec(&envelope)?;
             let out=Request::builder().method("POST").uri("/v1/task/run").header(header::HOST,"localhost").header(header::CONTENT_TYPE,"application/json").header(header::CONTENT_LENGTH,request.len()).header(header::CONNECTION,"close").body(Full::new(Bytes::from(request)))?;
             let response=send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out).await?;
             if !response.status().is_success() { return Ok(reply(502,Bytes::from_static(b"{\"error\":\"scheduler_unknown\"}"))); }

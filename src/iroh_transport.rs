@@ -881,7 +881,7 @@ async fn accept_loop(
                         send.write_all(b" ").await?;
                         // Stop waiting (and give up the queue position) once the caller
                         // cannot use the result any more.
-                        let run = timeout(worker_deadline(request.deadline_ms), executors.run(&request.class, &request.input));
+                        let run = timeout(worker_deadline(request.deadline_ms), executors.run_with_warm_only(&request.class, &request.input, request.warm_only));
                         let result = tokio::select! {
                             result = run => result.map_err(|_| anyhow::anyhow!("task deadline exceeded"))??,
                             _ = send.stopped() => anyhow::bail!("task caller left"),
@@ -906,6 +906,8 @@ struct TaskWire {
     /// Caller's remaining budget; older callers omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    warm_only: bool,
 }
 
 /// Task bytes travel as a JSON number array: up to four bytes per input byte.
@@ -956,6 +958,12 @@ impl MeshTransport {
         first_response_budget: Duration,
         deadline: Duration,
     ) -> std::result::Result<Vec<u8>, TaskDispatchError> {
+        self.run_task_with_warm_only(node_id,task_id,class,input,first_response_budget,deadline,false).await
+    }
+
+    pub async fn run_task_with_warm_only(
+        &self, node_id:EndpointId, task_id:&str, class:&str, input:&[u8], first_response_budget:Duration, deadline:Duration, warm_only:bool,
+    ) -> std::result::Result<Vec<u8>, TaskDispatchError> {
         let started = Instant::now();
         let preflight = async {
             let conn = self.connect_with_routes(node_id, &[], false).await?;
@@ -973,6 +981,7 @@ impl MeshTransport {
                 class: class.into(),
                 input: input.to_vec(),
                 deadline_ms: Some(deadline.as_millis() as u64),
+                warm_only,
             })?).await?;
             send.finish()?;
             let mut first = [0];

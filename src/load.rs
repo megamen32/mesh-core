@@ -43,6 +43,8 @@ pub struct NodeLoad {
     /// Job classes with a running container here; older nodes omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warm_classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warm_only_supported: bool,
 }
 
 pub struct LoadTable {
@@ -372,6 +374,7 @@ impl Collector {
             classes_supported: self.classes_supported.clone(),
             reachable_via: None,
             warm_classes: self.warm_classes.clone(),
+            warm_only_supported: true,
         };
         self.cached = Some((now, load.clone()));
         load
@@ -421,6 +424,7 @@ mod tests {
             classes_supported: vec!["ocr".into()],
             reachable_via: Some(ReachableVia::Relay),
             warm_classes: vec![],
+            warm_only_supported: false,
         };
         let decoded = serde_json::from_slice(&serde_json::to_vec(&load).unwrap()).unwrap();
         assert_eq!(load, decoded);

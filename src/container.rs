@@ -327,6 +327,10 @@ impl Pool {
 
     /// Once admitted, work keeps its reservation even if the caller disconnects.
     pub async fn run(self: &Arc<Self>, class_name: &str, input: &[u8]) -> Result<Vec<u8>> {
+        self.run_with_warm_only(class_name,input,false).await
+    }
+
+    pub async fn run_with_warm_only(self: &Arc<Self>, class_name: &str, input: &[u8], warm_only:bool) -> Result<Vec<u8>> {
         anyhow::ensure!(self.pressure_ok(),"pressure guard unavailable");
         let mut class = self.classes.get(class_name).context("unsupported task class")?.clone();
         if self.physical_admission_min_free_mb.is_some() {
@@ -355,6 +359,7 @@ impl Pool {
                         Some((name, Vec::new(), false))
                     }
                     Admit::Start { evict } => {
+                        if warm_only { bail!("no ready warm slot"); }
                         if self.physical_admission_min_free_mb.is_some() && (!evict.is_empty() || !self.has_headroom(&class,&state.slots)) {
                             bail!("physical admission unavailable");
                         }
@@ -367,6 +372,7 @@ impl Pool {
                         });
                         Some((name, evict, true))
                     }
+                    Admit::Wait if warm_only => bail!("no ready warm slot"),
                     Admit::Wait => None,
                     Admit::Never => bail!("job class does not fit this host"),
                 }
@@ -495,9 +501,14 @@ impl Executors {
     }
 
     pub async fn run(&self, class: &str, input: &[u8]) -> Result<Vec<u8>> {
+        self.run_with_warm_only(class,input,false).await
+    }
+
+    pub async fn run_with_warm_only(&self, class: &str, input: &[u8], warm_only:bool) -> Result<Vec<u8>> {
         if let Some(pool) = self.pool.as_ref().filter(|p| p.classes.contains_key(class)) {
-            return pool.run(class, input).await;
+            return pool.run_with_warm_only(class, input, warm_only).await;
         }
+        anyhow::ensure!(!warm_only,"no ready warm slot");
         let argv = self.argv.get(class).context("unsupported task class")?;
         crate::iroh_transport::run_executor(argv, input).await
     }

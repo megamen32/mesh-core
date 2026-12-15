@@ -14,7 +14,7 @@ use mesh_core::jobs::{order_candidates, Candidate};
 const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
-struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode }
+struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode, #[serde(default)] warm_only:bool, #[serde(default)] allowed_nodes:Option<Vec<String>> }
 #[derive(Serialize)]
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
 #[derive(Deserialize)]
@@ -345,7 +345,7 @@ async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<Exe
     if submit.task.task_id.is_empty() || submit.task.task_id.len() > 512 || submit.task.deadline_s == 0 || data_encoding::BASE64.decode(submit.input_base64.as_bytes()).map_or(true,|v| v.len()>MAX_TASK_INPUT) {
         return response(stream,"400 Bad Request",json!({"error":"invalid_job"})).await;
     }
-    let request = TaskRunRequest { task:submit.task, input_base64:submit.input_base64, mode:submit.mode };
+    let request = TaskRunRequest { task:submit.task, input_base64:submit.input_base64, mode:submit.mode, warm_only:false, allowed_nodes:None };
     let serialized = serde_json::to_vec(&request)?;
     let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&serialized));
     let owner = format!("uid:{uid}");
@@ -454,6 +454,8 @@ async fn run_task(
         || task.task_id.len() > 512 || task.class.len() > 256 {
         return None;
     }
+    if request.allowed_nodes.as_ref().is_some_and(|nodes|nodes.len()>128 || nodes.iter().any(|id|id.parse::<iroh::EndpointId>().is_err())) { return None; }
+    if request.allowed_nodes.is_some() && request.mode!=Mode::Mesh { return None; }
     let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
     if input.len() > MAX_TASK_INPUT { return Some(Err(anyhow!("task input too large"))); }
     let deadline = tokio::time::Instant::now()
@@ -466,6 +468,8 @@ async fn run_task(
         let capable: Vec<Candidate> = transport.load_gossip.table.snapshot()
             .into_iter()
             .filter(|(load, _, stale)| !stale && load.classes_supported.contains(&task.class))
+            .filter(|(load, _, _)| !request.warm_only || (load.warm_only_supported && load.warm_classes.contains(&task.class)))
+            .filter(|(load, _, _)| request.allowed_nodes.as_ref().is_none_or(|ids|ids.contains(&load.node_id)))
             .filter(|(load, _, _)| load.node_id != local.to_string())
             .map(|(load, _, _)| Candidate {
                 warm: load.warm_classes.contains(&task.class),
@@ -494,8 +498,9 @@ async fn run_task(
             match step {
                 Step::RunLocal => {
                     let result = match transport {
-                        Some(mesh) => mesh.executors.run(&task.class, &input).await,
+                        Some(mesh) => mesh.executors.run_with_warm_only(&task.class, &input,request.warm_only).await,
                         None => {
+                            anyhow::ensure!(!request.warm_only,"no ready warm slot");
                             let argv = config.executors.get(&task.class).context("no local executor")?;
                             run_executor(argv, &input).await
                         }
@@ -508,7 +513,7 @@ async fn run_task(
                     let transport = transport.context("mesh unavailable")?;
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     let budget = first_response_cap.min(remaining / 4);
-                    let result = transport.run_task(node.parse()?, &task.task_id, &task.class, &input, budget, remaining).await;
+                    let result = transport.run_task_with_warm_only(node.parse()?, &task.task_id, &task.class, &input, budget, remaining,request.warm_only).await;
                     let observed = Instant::now();
                     let (outcome, error) = match &result {
                         Ok(_) => (Some(NodeAttempt::Success), ""),
@@ -727,6 +732,24 @@ mod tests {
         let result = run_task(&body, &ExecutorConfig::default(), "local", Some(&client), &unavailable, &Sticky::default()).await.unwrap()?;
         assert_eq!(result["served_by"], second.node_id().to_string());
         assert_eq!(data_encoding::BASE64.decode(result["result_base64"].as_str().unwrap().as_bytes())?, b"hello");
+        let mut restricted:Value=serde_json::from_slice(&body)?;
+        restricted["allowed_nodes"]=json!([second.node_id().to_string()]);
+        let result=run_task(&serde_json::to_vec(&restricted)?,&ExecutorConfig::default(),"local",Some(&client),&Mutex::default(),&Sticky::default()).await.unwrap()?;
+        assert_eq!(result["served_by"],second.node_id().to_string());
+        restricted["allowed_nodes"]=json!([]);
+        assert!(run_task(&serde_json::to_vec(&restricted)?,&ExecutorConfig::default(),"local",Some(&client),&Mutex::default(),&Sticky::default()).await.unwrap().is_err());
+        for (mut load,_,_) in client.load_gossip.table.snapshot() {
+            load.hlc.physical_ms+=1_000_000; load.warm_classes=vec!["embeddings".into()]; load.warm_only_supported=false;
+            client.load_gossip.table.observe(load);
+        }
+        restricted["allowed_nodes"]=json!([worker.node_id().to_string(),second.node_id().to_string()]);
+        restricted["warm_only"]=true.into();
+        assert!(run_task(&serde_json::to_vec(&restricted)?,&ExecutorConfig::default(),"local",Some(&client),&Mutex::default(),&Sticky::default()).await.unwrap().is_err(),"old peer without warm-only enforcement must be excluded");
+        for (mut load,_,_) in client.load_gossip.table.snapshot() {
+            load.hlc.physical_ms+=1_000_000; load.warm_only_supported=true;
+            client.load_gossip.table.observe(load);
+        }
+        assert!(run_task(&serde_json::to_vec(&restricted)?,&ExecutorConfig::default(),"local",Some(&client),&Mutex::default(),&Sticky::default()).await.unwrap().is_err(),"stale warm hint must not let argv worker start");
         publish1.abort(); publish2.abort();
         let _ = publish1.await; let _ = publish2.await;
         client.close().await;
