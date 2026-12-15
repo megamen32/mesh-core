@@ -5,6 +5,127 @@ use std::{io::{BufRead, BufReader, Read, Write}, net::TcpStream, os::unix::fs::P
 struct Daemon(Child);
 
 #[test]
+fn durable_preferences_do_not_block_other_jobs_or_retrieval() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?; let socket=dir.path().join("scheduler.sock");
+    let listener=std::os::unix::net::UnixListener::bind(&socket)?;listener.set_nonblocking(true)?;
+    let config=dir.path().join("gateway.json");let local=iroh::SecretKey::generate().public().to_string();
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"embed:test","deadline_s":10,"durable_preferences":true,"preference_policy":{"allow_cold_start":false,"allow_cloud":false,"local_nodes":[local]}}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let caps=http(port,"GET","/v1/compute/preferences/jobs",b"");assert!(caps.starts_with("HTTP/1.1 200") && caps.contains("embed:test"),"{caps}");
+    let submission=serde_json::to_vec(&serde_json::json!({"task":{"task_id":"job","class":"embed:test","deadline_s":8,"max_attempts":1},"input_base64":"e30=","mode":"mesh"}))?;
+    let denied=request(port,"POST","/v1/jobs",&submission,"Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"cloud\":true}\r\n");
+    assert!(denied.starts_with("HTTP/1.1 403") && denied.contains("preference_forbidden"),"{denied}");
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        for (index,expected) in ["/v1/jobs","/v1/jobs/id","/v1/priors","/v1/jobs","/v1/jobs"].iter().enumerate() {
+            let (mut stream,_)=listener.accept()?;let mut reader=BufReader::new(stream.try_clone()?);let mut first=String::new();reader.read_line(&mut first)?;assert!(first.contains(expected),"{first}");let mut length=0;
+            loop {let mut l=String::new();reader.read_line(&mut l)?;if l=="\r\n" {break} if let Some(v)=l.to_ascii_lowercase().strip_prefix("content-length: ") {length=v.trim().parse()?;}}
+            let mut b=vec![0;length];reader.read_exact(&mut b)?;
+            if index==0 {let v:serde_json::Value=serde_json::from_slice(&b)?;assert_eq!(v["warm_only"],true);assert_eq!(v["allowed_nodes"],serde_json::json!([local]));assert_eq!(v["latency_budget_ms"],1500);}
+            if index==3 {let v:serde_json::Value=serde_json::from_slice(&b)?;assert!(v.get("allowed_nodes").is_none() && v.get("warm_only").is_none());}
+            if index==4 {let v:serde_json::Value=serde_json::from_slice(&b)?;assert_eq!(v["warm_only"],true);assert_eq!(v["allowed_nodes"],serde_json::json!([local]));}
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")?;
+        } Ok(())
+    });
+    let accepted=request(port,"POST","/v1/jobs",&submission,"Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"cold_start\":false,\"cloud\":false,\"latency_budget_ms\":1500}\r\n");assert!(accepted.starts_with("HTTP/1.1 200"),"{accepted}");
+    assert!(http(port,"GET","/v1/jobs/id",b"").starts_with("HTTP/1.1 200"));
+    assert!(http(port,"GET","/v1/priors",b"").starts_with("HTTP/1.1 200"));
+    let other=serde_json::to_vec(&serde_json::json!({"task":{"task_id":"other","class":"other:test","deadline_s":8,"max_attempts":1},"input_base64":"e30=","mode":"mesh"}))?;
+    assert!(http(port,"POST","/v1/jobs",&other).starts_with("HTTP/1.1 200"));
+    assert!(http(port,"POST","/v1/jobs",&submission).starts_with("HTTP/1.1 200"));
+    worker.join().unwrap()?;Ok(())
+}
+
+#[test]
+fn durable_policy_without_compatibility_assertion_fails_closed() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?;let socket=dir.path().join("scheduler.sock");
+    let listener=std::os::unix::net::UnixListener::bind(&socket)?;listener.set_nonblocking(true)?;
+    let config=dir.path().join("gateway.json");let local=iroh::SecretKey::generate().public().to_string();
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"embed:test","deadline_s":10,"preference_policy":{"allow_cold_start":false,"allow_cloud":false,"local_nodes":[local]}}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let caps=http(port,"GET","/v1/compute/preferences/jobs",b"");assert!(caps.starts_with("HTTP/1.1 403"),"{caps}");
+    let submission=serde_json::to_vec(&serde_json::json!({"task":{"task_id":"job","class":"embed:test","deadline_s":8,"max_attempts":1},"input_base64":"e30=","mode":"mesh"}))?;
+    let denied=http(port,"POST","/v1/jobs",&submission);assert!(denied.starts_with("HTTP/1.1 503") && denied.contains("durable_policy_unavailable"),"{denied}");
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);Ok(())
+}
+
+#[test]
+fn durable_preferences_persist_without_replay_across_restart() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?;std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?;let root=dir.path().canonicalize()?;
+    let socket=root.join("core.sock");let config=root.join("core.json");let log=root.join("runs");
+    let command=format!("echo run >> '{}'; sleep 0.5; cat",log.display());
+    let rule=serde_json::json!({"side_effect_free":false,"streaming":false,"cacheable":false,"max_attempts":1});
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"executors":{"embed:test":["/bin/sh","-c",command],"other:test":["/bin/cat"]},"job_state_dir":root,"job_policies":{"embed:test":rule,"other:test":rule}}))?)?;
+    let start=||->anyhow::Result<Daemon>{Ok(Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).args(["--socket",socket.to_str().unwrap(),"--config",config.to_str().unwrap()]).stderr(Stdio::null()).spawn()?))};
+    let daemon=start()?;let until=Instant::now()+Duration::from_secs(10);while !socket.exists() {anyhow::ensure!(Instant::now()<until,"no socket");std::thread::sleep(Duration::from_millis(10));}
+    let local=iroh::SecretKey::generate().public().to_string();let gw=root.join("gw.json");
+    std::fs::write(&gw,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"embed:test","deadline_s":10,"durable_preferences":true,"preference_policy":{"allow_cold_start":true,"allow_cloud":true,"local_nodes":[local]}}}))?)?;
+    let make_gateway=||->anyhow::Result<(Daemon,u16)>{let mut p=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(&gw).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);let mut line=String::new();BufReader::new(p.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();Ok((p,port))};
+    let (gateway,port)=make_gateway()?;
+    let job=serde_json::to_vec(&serde_json::json!({"task":{"task_id":"durable","class":"embed:test","deadline_s":5,"max_attempts":1},"input_base64":"aGVsbG8=","mode":"embedded"}))?;
+    let auth="Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"cold_start\":true,\"cloud\":true,\"latency_budget_ms\":4000}\r\n";
+    let accepted=request(port,"POST","/v1/jobs",&job,auth);assert!(accepted.starts_with("HTTP/1.1 202"),"{accepted}");
+    let location=accepted.split_once("\r\n\r\n").unwrap().0.lines().find_map(|l|l.strip_prefix("location: ")).unwrap().to_owned();
+    let deadline=Instant::now()+Duration::from_secs(8);loop{let r=http(port,"GET",&location,b"");if r.contains("\"status\":\"succeeded\""){break}anyhow::ensure!(Instant::now()<deadline,"job did not complete: {r}");std::thread::sleep(Duration::from_millis(20));}
+    assert_eq!(std::fs::read_to_string(&log)?.lines().count(),1);
+    let changed=request(port,"POST","/v1/jobs",&job,"Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"latency_budget_ms\":3000}\r\n");assert!(changed.starts_with("HTTP/1.1 409"),"{changed}");
+    drop(gateway);drop(daemon);
+    if socket.exists(){std::fs::remove_file(&socket)?;}
+    let restarted=start()?;let deadline=Instant::now()+Duration::from_secs(8);while !socket.exists(){anyhow::ensure!(Instant::now()<deadline,"restart socket missing");std::thread::sleep(Duration::from_millis(10));}
+    let (_gateway,port)=make_gateway()?;let repeat=request(port,"POST","/v1/jobs",&job,auth);assert!(repeat.starts_with("HTTP/1.1 200"),"{repeat}");
+    let read=http(port,"GET",&location,b"");assert!(read.contains("\"status\":\"succeeded\"") && read.contains("aGVsbG8="),"{read}");
+    let id=location.rsplit('/').next().unwrap();let persisted:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("mesh-jobs-v1").join(format!("{id}.json")))?)?;
+    assert_eq!(persisted["constraints"]["latency_budget_ms"],4000);assert_eq!(persisted["constraints"]["warm_only"],false);
+    assert_eq!(persisted["constraints"]["deadline_at_ms"].as_u64().unwrap(),persisted["created_ms"].as_u64().unwrap()+4000);
+    assert_eq!(std::fs::read_to_string(&log)?.lines().count(),1);drop(restarted);Ok(())
+}
+
+#[test]
+fn durable_deadline_after_dispatch_is_unknown_not_replayed() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?;std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?;let root=dir.path().canonicalize()?;
+    let socket=root.join("core.sock");let config=root.join("core.json");let log=root.join("runs");
+    let command=format!("echo run >> '{}'; sleep 1; cat",log.display());
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"executors":{"embed:test":["/bin/sh","-c",command]},"job_state_dir":root,"job_policies":{"embed:test":{"side_effect_free":false,"streaming":false,"cacheable":false,"max_attempts":1}}}))?)?;
+    let start=||->anyhow::Result<Daemon>{Ok(Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).args(["--socket",socket.to_str().unwrap(),"--config",config.to_str().unwrap()]).stderr(Stdio::null()).spawn()?))};
+    let daemon=start()?;let until=Instant::now()+Duration::from_secs(10);while !socket.exists(){anyhow::ensure!(Instant::now()<until,"no socket");std::thread::sleep(Duration::from_millis(10));}
+    let gw=root.join("gw.json");std::fs::write(&gw,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"embed:test","deadline_s":10,"durable_preferences":true}}))?)?;
+    let make_gateway=||->anyhow::Result<(Daemon,u16)>{let mut p=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(&gw).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);let mut line=String::new();BufReader::new(p.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();Ok((p,port))};
+    let (gateway,port)=make_gateway()?;let job=serde_json::to_vec(&serde_json::json!({"task":{"task_id":"timeout","class":"embed:test","deadline_s":5,"max_attempts":1},"input_base64":"aGVsbG8=","mode":"embedded"}))?;
+    let auth="Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"latency_budget_ms\":300}\r\n";
+    let accepted=request(port,"POST","/v1/jobs",&job,auth);assert!(accepted.starts_with("HTTP/1.1 202"),"{accepted}");
+    let location=accepted.split_once("\r\n\r\n").unwrap().0.lines().find_map(|l|l.strip_prefix("location: ")).unwrap().to_owned();
+    let deadline=Instant::now()+Duration::from_secs(8);loop{let r=http(port,"GET",&location,b"");if r.contains("\"status\":\"unknown\""){break}anyhow::ensure!(Instant::now()<deadline,"job did not become unknown: {r}");std::thread::sleep(Duration::from_millis(20));}
+    assert_eq!(std::fs::read_to_string(&log)?.lines().count(),1);drop(gateway);drop(daemon);if socket.exists(){std::fs::remove_file(&socket)?;}
+    let _daemon=start()?;let until=Instant::now()+Duration::from_secs(8);while !socket.exists(){anyhow::ensure!(Instant::now()<until,"no restart");std::thread::sleep(Duration::from_millis(10));}
+    let (_gateway,port)=make_gateway()?;let repeat=request(port,"POST","/v1/jobs",&job,auth);assert!(repeat.contains("\"status\":\"unknown\""),"{repeat}");
+    assert_eq!(std::fs::read_to_string(&log)?.lines().count(),1);Ok(())
+}
+
+#[test]
+fn durable_deadline_expires_in_queue_without_dispatch() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?;std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?;let root=dir.path().canonicalize()?;
+    let socket=root.join("core.sock");let config=root.join("core.json");let log=root.join("runs");
+    let command=format!("echo run >> '{}'; sleep 2; cat",log.display());
+    let policy=serde_json::json!({"side_effect_free":true,"streaming":false,"cacheable":false,"max_attempts":2});
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"executors":{"race:test":["/bin/sh","-c",command],"embed:test":["/bin/sh","-c",command]},"job_state_dir":root,"job_policies":{"race:test":policy,"embed:test":policy},"job_speculation":{"race:test":2}}))?)?;
+    let _daemon=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).args(["--socket",socket.to_str().unwrap(),"--config",config.to_str().unwrap()]).stderr(Stdio::null()).spawn()?);
+    let until=Instant::now()+Duration::from_secs(10);while !socket.exists(){anyhow::ensure!(Instant::now()<until,"no socket");std::thread::sleep(Duration::from_millis(10));}
+    let gw=root.join("gw.json");std::fs::write(&gw,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"embed:test","deadline_s":10,"durable_preferences":true}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(gw).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    for n in 0..4 {let data=serde_json::to_vec(&serde_json::json!({"task":{"task_id":format!("busy{n}"),"class":"race:test","deadline_s":5,"max_attempts":2},"input_base64":"e30=","mode":"embedded"}))?;let r=http(port,"POST","/v1/jobs",&data);assert!(r.starts_with("HTTP/1.1 202"),"{r}");}
+    let until=Instant::now()+Duration::from_secs(5);while std::fs::read_to_string(&log).map_or(0,|x|x.lines().count())<8 {anyhow::ensure!(Instant::now()<until,"workers not occupied");std::thread::sleep(Duration::from_millis(10));}
+    let job=serde_json::to_vec(&serde_json::json!({"task":{"task_id":"queued","class":"embed:test","deadline_s":5,"max_attempts":1},"input_base64":"e30=","mode":"embedded"}))?;
+    let response=request(port,"POST","/v1/jobs",&job,"Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"latency_budget_ms\":150}\r\n");assert!(response.starts_with("HTTP/1.1 202"),"{response}");
+    let location=response.split_once("\r\n\r\n").unwrap().0.lines().find_map(|l|l.strip_prefix("location: ")).unwrap();let until=Instant::now()+Duration::from_secs(1);
+    loop{let r=http(port,"GET",location,b"");if r.contains("\"status\":\"failed\""){break}anyhow::ensure!(Instant::now()<until,"queue expiry was not timely: {r}");std::thread::sleep(Duration::from_millis(10));}
+    assert_eq!(std::fs::read_to_string(&log)?.lines().count(),8);
+    std::thread::sleep(Duration::from_millis(2200));assert_eq!(std::fs::read_to_string(&log)?.lines().count(),8);Ok(())
+}
+
+#[test]
 fn unsupported_embedding_preferences_are_rejected_before_dispatch() -> anyhow::Result<()> {
     let dir=tempfile::tempdir()?;
     let socket=dir.path().join("scheduler.sock");
@@ -17,7 +138,7 @@ fn unsupported_embedding_preferences_are_rejected_before_dispatch() -> anyhow::R
     let port=line.trim().parse::<std::net::SocketAddr>()?.port();
     assert!(request(port,"GET","/v1/compute/preferences",b"","").starts_with("HTTP/1.1 401"));
     assert!(request(port,"POST","/v1/embeddings",b"{}","X-Mesh-Preferences: nope\r\n").starts_with("HTTP/1.1 401"));
-    assert!(request(port,"POST","/v1/jobs",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {}\r\n").starts_with("HTTP/1.1 403"));
+    assert!(request(port,"GET","/v1/jobs/id",b"","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {}\r\n").starts_with("HTTP/1.1 403"));
     let caps=http(port,"GET","/v1/compute/preferences",b"");
     assert!(caps.starts_with("HTTP/1.1 200") && caps.contains("\"latency_budget_ms\"") && caps.contains("10000"),"{caps}");
     for (header,status) in [
@@ -114,7 +235,6 @@ fn cold_and_cloud_preferences_obey_operator_policy_before_dispatch() -> anyhow::
     let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();
     let caps=http(port,"GET","/v1/compute/preferences",b"");
     assert!(caps.contains("\"cold_start\":{\"values\":[false]}") && caps.contains("\"cloud\":{\"values\":[false]}"),"{caps}");
-    let jobs=http(port,"POST","/v1/jobs",b"{}");assert!(jobs.starts_with("HTTP/1.1 403") && jobs.contains("policy_route_unavailable"),"{jobs}");
     assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
     for pref in ["{\"cold_start\":true}","{\"cloud\":true}"] {
         let auth=format!("Authorization: Bearer fixture\r\nX-Mesh-Preferences: {pref}\r\n");

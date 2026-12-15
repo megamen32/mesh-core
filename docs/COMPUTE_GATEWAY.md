@@ -101,11 +101,38 @@ retain their prior behavior. An explicit `true` forbidden by policy, or explicit
 `cloud:false` without a local allowlist, returns 403 `preference_forbidden` before
 dispatch; wrong value types return 422 `invalid_preferences`. A stale warm
 advertisement may lead to a refusal but can never authorize starting a new slot.
-The same gateway cannot safely translate durable `/v1/jobs` into this policy;
-when `preference_policy` is configured, job and prior routes return 403
-`policy_route_unavailable`. Use a separate explicitly authorized gateway if
-durable jobs are needed. Independent callers of the private scheduler socket are
-outside this gateway policy and must be separately controlled by the operator.
+### Durable embedding jobs
+
+An operator must enable `embedding_task.durable_preferences: true` **only when
+the job socket runs the matching preference-aware mesh-core version**. Older
+job servers ignore unknown fields and cannot enforce these restrictions. With
+the flag absent, discovery and nonempty durable preferences are refused; this
+flag is an explicit compatibility assertion, not automatic negotiation.
+Authenticated `GET /v1/compute/preferences/jobs` separately advertises version 1,
+the supported preferences, their limits and `{"route":"/v1/jobs","class":...}`.
+This discovery is limited to the operator-configured embedding class; it does
+not imply preference support for other classes. Without an embedding task route
+it returns 403 `preferences_not_enabled`.
+
+`POST /v1/jobs` accepts the same single `X-Mesh-Preferences` JSON object for
+that class, with the same boolean, latency and operator-policy validation as the
+ordinary route. Unrelated classes without a header are unaffected; unsupported
+nonempty preferences for other classes return 422 before dispatch. Job retrieval,
+events and priors remain available without preference headers. Server-owned
+internal restrictions cannot be supplied by HTTP clients. Policy restrictions
+that require mesh routing reject other modes with 422 `incompatible_mode`.
+
+The latency budget runs from durable job creation through queue and execution,
+not merely the HTTP response. The server stores the effective restrictions and
+absolute deadline before accepting the job; its own deadline may be stricter than
+the gateway's advertised ceiling. Expiry while still queued is a failed job
+without dispatch. Expiry once dispatched is an unknown outcome, not permission
+to retry. A restart recovers unresolved queued/running work as unknown without
+re-execution. Same owner and task ID with different input or effective constraints
+returns 409 `idempotency_conflict`; an identical resubmission returns the existing
+job rather than running again. Hybrid wait controls response timing separately.
+Independent callers of the private scheduler socket are outside this gateway
+policy and must be separately controlled by the operator.
 
 For isolated CPU jobs only, a mesh JSON configuration can opt in with
 `physical_admission_min_free_mb`. The operator supplies a RAM budget and each

@@ -27,10 +27,14 @@ pub struct Job {
     pub policy: Policy, pub status: Status, pub result: Option<Vec<u8>>,
     #[serde(default)]
     pub request_digest: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub constraints: Option<Constraints>,
     #[serde(default)]
     pub winner: Option<u32>,
     pub active_attempts: BTreeSet<u32>, pub last_attempt: u32, pub cursor: u64, pub events: Vec<Progress>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Constraints { pub warm_only:bool, pub allowed_nodes:Option<Vec<String>>, pub latency_budget_ms:Option<u64>, pub deadline_at_ms:Option<u64> }
 
 fn valid_id(id: &str) -> bool { !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }
 fn initial_epoch() -> u64 { 1 }
@@ -39,7 +43,7 @@ impl Job {
     pub fn new(id: &str, owner: &str, operation: &str, created_ms: u64, policy: Policy) -> Result<Self> {
         ensure!(valid_id(id) && !owner.is_empty() && owner.len() <= 256 && !operation.is_empty() && operation.len() <= 256, "invalid job identity");
         ensure!((1..=8).contains(&policy.max_attempts), "invalid attempt limit");
-        Ok(Self { id:id.into(), owner:owner.into(), operation:operation.into(), created_ms, epoch:1, policy, status:Status::Queued, result:None, request_digest:None, winner:None, active_attempts:BTreeSet::new(), last_attempt:0, cursor:0, events:vec![] })
+        Ok(Self { id:id.into(), owner:owner.into(), operation:operation.into(), created_ms, epoch:1, policy, status:Status::Queued, result:None, request_digest:None, constraints:None, winner:None, active_attempts:BTreeSet::new(), last_attempt:0, cursor:0, events:vec![] })
     }
     pub fn events_after(&self, cursor: u64) -> Result<Vec<Progress>> {
         ensure!(cursor <= self.cursor, "cursor ahead of job");
@@ -57,6 +61,7 @@ pub enum Event {
     Failed { attempt:u32, at_ms:u64, reason:String },
     OutcomeUnknown { attempt:u32, at_ms:u64 },
     Recovered { at_ms:u64 },
+    Expired { at_ms:u64 },
     Cancelled { at_ms:u64 },
 }
 
@@ -117,6 +122,7 @@ pub fn apply(mut job: Job, event: Event) -> Result<Job> {
             job.active_attempts.clear(); job.status=Status::Unknown;
             (attempt, at_ms, "unknown".into(), 0, 0, Some(serde_json::json!({"reason":"daemon_restarted"})))
         }
+        Event::Expired { at_ms } => { ensure!(job.status==Status::Queued,"only queued jobs can expire before dispatch");job.status=Status::Failed;(0,at_ms,"error".into(),0,0,Some(serde_json::json!({"reason":"deadline_expired_before_dispatch"}))) }
         Event::Cancelled { at_ms } => { job.status = Status::Cancelled; (0, at_ms, "cancelled".into(), 0, 0, None) }
     };
     job.cursor = job.cursor.checked_add(1).context("cursor overflow")?;

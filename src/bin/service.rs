@@ -52,7 +52,7 @@ enum JobResponseMode { Async, Hybrid { wait_ms:u64 } }
 impl Default for JobResponseMode { fn default() -> Self { Self::Async } }
 
 #[derive(Deserialize)]
-struct JobSubmit { task: RunTaskSpec, input_base64:String, mode:Mode, #[serde(default)] response:JobResponseMode }
+struct JobSubmit { task: RunTaskSpec, input_base64:String, mode:Mode, #[serde(default)] response:JobResponseMode, #[serde(default)] warm_only:bool, #[serde(default)] allowed_nodes:Option<Vec<String>>, #[serde(default)] latency_budget_ms:Option<u64> }
 
 fn default_max_deadline_s() -> u64 { 30 }
 /// Node that last completed each class: repeats stay there while it serves.
@@ -345,14 +345,18 @@ async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<Exe
     if submit.task.task_id.is_empty() || submit.task.task_id.len() > 512 || submit.task.deadline_s == 0 || data_encoding::BASE64.decode(submit.input_base64.as_bytes()).map_or(true,|v| v.len()>MAX_TASK_INPUT) {
         return response(stream,"400 Bad Request",json!({"error":"invalid_job"})).await;
     }
-    let request = TaskRunRequest { task:submit.task, input_base64:submit.input_base64, mode:submit.mode, warm_only:false, allowed_nodes:None };
+    if submit.latency_budget_ms==Some(0) || submit.allowed_nodes.as_ref().is_some_and(|ids|ids.len()>128 || ids.iter().any(|id|id.parse::<iroh::EndpointId>().is_err())) || (submit.allowed_nodes.is_some() && submit.mode!=Mode::Mesh) {return response(stream,"400 Bad Request",json!({"error":"invalid_job_constraints"})).await;}
+    let request = TaskRunRequest { task:submit.task, input_base64:submit.input_base64, mode:submit.mode, warm_only:submit.warm_only, allowed_nodes:submit.allowed_nodes };
     let serialized = serde_json::to_vec(&request)?;
-    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&serialized));
+    let digest_bytes=if submit.latency_budget_ms.is_none() && !request.warm_only && request.allowed_nodes.is_none() {serialized.clone()} else {serde_json::to_vec(&(&request,submit.latency_budget_ms))?};
+    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(digest_bytes));
     let owner = format!("uid:{uid}");
     let mut hash=Sha256::new(); hash.update(owner.as_bytes()); hash.update([0]); hash.update(request.task.task_id.as_bytes());
     let id = data_encoding::HEXLOWER.encode(&hash.finalize());
     let mut job = Job::new(&id,&owner,&request.task.class,job_now_ms(),policy)?;
     job.request_digest=Some(digest.clone());
+    let deadline_at_ms=match submit.latency_budget_ms {Some(ms)=>Some(job.created_ms.checked_add(ms.min(config.task_max_deadline_s.saturating_mul(1000))).ok_or_else(||anyhow!("deadline overflow"))?),None=>None};
+    job.constraints=Some(mesh_core::lazy_jobs::Constraints {warm_only:request.warm_only,allowed_nodes:request.allowed_nodes.clone(),latency_budget_ms:submit.latency_budget_ms,deadline_at_ms});
     let mut changed=lazy.changed.subscribe();
     let existing = lazy.store.load(&owner,&id).ok();
     if let Some(found) = existing {
@@ -367,7 +371,7 @@ async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<Exe
                 _ => return response(stream,"409 Conflict",json!({"error":"idempotency_conflict"})).await,
             }
         } else {
-            let work=lazy.clone(); let owner=owner.clone(); let id=id.clone(); let worker_config=config.clone();
+            let work=lazy.clone(); let owner=owner.clone(); let id=id.clone(); let worker_config=config.clone(); let deadline_at_ms=job.constraints.as_ref().and_then(|c|c.deadline_at_ms);
             let input=data_encoding::BASE64.decode(request.input_base64.as_bytes()).unwrap_or_default();
             let width=mesh_core::lazy_jobs::speculation_width(&job.policy,config.job_speculation.get(&request.task.class).copied().unwrap_or(1),request.task.max_attempts,&input);
             let revisions:std::collections::BTreeSet<_>=config.catalog.iter().filter(|m|m.class==request.task.class).map(|m|m.revision.clone()).collect();
@@ -376,8 +380,18 @@ async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<Exe
                 let _permit=permit;
                 let mut permits=Vec::new();
                 for _ in 0..width { if let Ok(p)=work.attempts.clone().try_acquire_owned() { permits.push(p); } else { break; } }
-                if permits.is_empty() { if let Ok(p)=work.attempts.clone().acquire_owned().await { permits.push(p); } }
+                if permits.is_empty() {
+                    let acquire=work.attempts.clone().acquire_owned();
+                    let permit=if let Some(deadline)=deadline_at_ms {
+                        let remaining=deadline.saturating_sub(job_now_ms());
+                        tokio::time::timeout(Duration::from_millis(remaining),acquire).await.ok().and_then(Result::ok)
+                    } else {acquire.await.ok()};
+                    if let Some(p)=permit {permits.push(p);} else if deadline_at_ms.is_some() {
+                        let _=work.store.update(&owner,&id,Event::Expired {at_ms:job_now_ms()});work.changed.send_modify(|n|*n=n.wrapping_add(1));return;
+                    }
+                }
                 let count=permits.len();
+                if deadline_at_ms.is_some_and(|deadline|job_now_ms()>=deadline) {let _=work.store.update(&owner,&id,Event::Expired {at_ms:job_now_ms()});work.changed.send_modify(|n|*n=n.wrapping_add(1));return;}
                 for attempt in 1..=count as u32 {
                     if work.store.update(&owner,&id,Event::Started { attempt, at_ms:job_now_ms() }).is_err() { return; }
                 }
@@ -390,7 +404,10 @@ async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<Exe
                     let body=match serde_json::to_vec(&request) { Ok(v)=>v, Err(_)=>return };
                     tokio::spawn(async move {
                         let _permit=attempt_permit;
-                        let result=run_task(&body,&config,&local_id,transport.as_ref().as_deref(),&health,&sticky).await;
+                        let result=if let Some(deadline)=deadline_at_ms {
+                            let remaining=deadline.saturating_sub(job_now_ms());
+                            if remaining==0 {None} else {tokio::time::timeout(Duration::from_millis(remaining),run_task(&body,&config,&local_id,transport.as_ref().as_deref(),&health,&sticky)).await.unwrap_or(None)}
+                        } else {run_task(&body,&config,&local_id,transport.as_ref().as_deref(),&health,&sticky).await};
                         let _=tx.send((index as u32+1,result)).await;
                     });
                 }

@@ -23,7 +23,7 @@ struct Config {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EmbeddingTask { class: String, deadline_s: u64, #[serde(default)] preference_policy:Option<PreferencePolicy> }
+struct EmbeddingTask { class: String, deadline_s: u64, #[serde(default)] preference_policy:Option<PreferencePolicy>, #[serde(default)] durable_preferences:bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreferencePolicy { #[serde(default)] allow_cold_start:bool, #[serde(default)] allow_cloud:bool, #[serde(default)] local_nodes:Vec<String> }
@@ -112,18 +112,16 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     }
     let path=parts.uri.path_and_query().map_or("/",|p|p.as_str());
     let method=parts.method.as_str();
-    if parts.headers.contains_key("x-mesh-preferences") && !(method=="POST" && path=="/v1/embeddings") {
+    if parts.headers.contains_key("x-mesh-preferences") && !(method=="POST" && (path=="/v1/embeddings" || path=="/v1/jobs")) {
         return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")));
     }
-    if g.embedding_task.as_ref().is_some_and(|t|t.preference_policy.is_some()) && !(method=="POST" && path=="/v1/embeddings") &&
-        (matches!((method,path),("POST","/v1/jobs")) || method=="GET" && ["/v1/jobs/{id}","/v1/jobs/{id}/events","/v1/priors"].iter().any(|p|binding_matches(p,path))) {
-        return Ok(reply(403,Bytes::from_static(b"{\"error\":\"policy_route_unavailable\"}")));
-    }
     if method=="GET" && path=="/v1/models" { return Ok(reply(200,g.catalog.clone())); }
-    if method=="GET" && path=="/v1/compute/preferences" {
-        return Ok(if g.embedding_task.is_some() && g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method=="POST" && binding_matches(&b.path,"/v1/embeddings"))) { reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")) }
+    if method=="GET" && (path=="/v1/compute/preferences" || path=="/v1/compute/preferences/jobs") {
+        return Ok(if path.ends_with("/jobs") && g.embedding_task.as_ref().is_none_or(|task|!task.durable_preferences) {reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}"))}
+            else if path=="/v1/compute/preferences" && g.embedding_task.is_some() && g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method=="POST" && binding_matches(&b.path,"/v1/embeddings"))) { reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")) }
             else if let Some(task)=&g.embedding_task {
                 let mut value=serde_json::json!({"version":1,"supported":["latency_budget_ms"],"latency_budget_ms":{"min":1,"max":task.deadline_s*1000}});
+                if path.ends_with("/jobs") {value["route"]="/v1/jobs".into();value["class"]=task.class.clone().into();}
                 if let Some(policy)=&task.preference_policy {
                     value["supported"].as_array_mut().unwrap().push("cold_start".into());
                     let mut cold=vec![false]; if policy.allow_cold_start {cold.push(true)}
@@ -135,7 +133,48 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
             }
             else { reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")) });
     }
-    if method=="POST" && path=="/v1/embeddings" {
+    if method=="POST" && (path=="/v1/embeddings" || path=="/v1/jobs") {
+        let is_job=path=="/v1/jobs";
+        if is_job && g.jobs.is_some() {
+            let Ok(data)=Limited::new(body,2*1024*1024).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
+            let mut data:serde_json::Value=match serde_json::from_slice(&data.to_bytes()) {Ok(v)=>v,Err(_)=>return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_job\"}")))};
+            let Some(object)=data.as_object_mut() else {return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_job\"}")));};
+            if ["warm_only","allowed_nodes","latency_budget_ms"].iter().any(|k|object.contains_key(*k)) {return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_job\"}")));}
+            let target=g.embedding_task.as_ref().filter(|task|object.get("task").and_then(|v|v.get("class")).and_then(|v|v.as_str())==Some(task.class.as_str()));
+            if target.is_some_and(|t|t.preference_policy.is_some() && !t.durable_preferences) {return Ok(reply(503,Bytes::from_static(b"{\"error\":\"durable_policy_unavailable\"}")));}
+            let headers=parts.headers.get_all("x-mesh-preferences");
+            if headers.iter().count()>1 {return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}")));}
+            let mut pref=serde_json::Map::new();
+            if let Some(raw)=headers.iter().next() {
+                let parsed=if raw.as_bytes().len()<=1024 {serde_json::from_slice::<serde_json::Value>(raw.as_bytes()).ok()}else{None};
+                let Some(serde_json::Value::Object(v))=parsed else{return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}")));};pref=v;
+                if target.is_none() && !pref.is_empty() {return Ok(reply(422,Bytes::from_static(b"{\"error\":\"unsupported_preferences\"}")));}
+                if !pref.is_empty() && target.is_some_and(|task|!task.durable_preferences) {return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")));}
+            }
+            if let Some(task)=target {
+                if let Some(spec)=object.get_mut("task").and_then(serde_json::Value::as_object_mut) {
+                    if let Some(deadline)=spec.get("deadline_s").and_then(serde_json::Value::as_u64) {spec.insert("deadline_s".into(),deadline.min(task.deadline_s).into());}
+                }
+                let policy=task.preference_policy.as_ref();let mut warm=policy.is_some_and(|p|!p.allow_cold_start);let mut nodes=policy.filter(|p|!p.allow_cloud).map(|p|&p.local_nodes);
+                let latency=pref.remove("latency_budget_ms");let cold=pref.remove("cold_start");let cloud=pref.remove("cloud");
+                if !pref.is_empty(){return Ok(reply(422,Bytes::from_static(b"{\"error\":\"unsupported_preferences\"}")));}
+                if cold.is_some() || cloud.is_some() {
+                    let Some(p)=policy else{return Ok(reply(422,Bytes::from_static(b"{\"error\":\"unsupported_preferences\"}")));};
+                    if let Some(value)=cold {let Some(allow)=value.as_bool() else{return Ok(reply(422,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}")));};if allow && !p.allow_cold_start{return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preference_forbidden\"}")));}warm=!allow;}
+                    if let Some(value)=cloud {let Some(allow)=value.as_bool() else{return Ok(reply(422,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}")));};if (allow && !p.allow_cloud)||(!allow && p.local_nodes.is_empty()){return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preference_forbidden\"}")));}if !allow{nodes=Some(&p.local_nodes);}}
+                }
+                if nodes.is_some_and(Vec::is_empty){return Ok(reply(503,Bytes::from_static(b"{\"error\":\"no_available_executor\"}")));}
+                if (warm || nodes.is_some()) && object.get("mode").and_then(|v|v.as_str())!=Some("mesh") {return Ok(reply(422,Bytes::from_static(b"{\"error\":\"incompatible_mode\"}")));}
+                if let Some(value)=latency {let Some(ms)=value.as_u64().filter(|v|*v>=1 && *v<=task.deadline_s*1000) else{return Ok(reply(422,Bytes::from_static(b"{\"error\":\"invalid_latency_budget\"}")));};object.insert("latency_budget_ms".into(),ms.into());}
+                if warm {object.insert("warm_only".into(),true.into());}if let Some(ids)=nodes {object.insert("allowed_nodes".into(),serde_json::json!(ids));}
+            }
+            let bytes=serde_json::to_vec(&data)?;
+            let out=Request::builder().method("POST").uri("/v1/jobs").header(header::HOST,"localhost").header(header::CONTENT_TYPE,"application/json").header(header::CONTENT_LENGTH,bytes.len()).header(header::CONNECTION,"close").body(Full::new(Bytes::from(bytes)))?;
+            let response=send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out).await?;
+            let mut result=Response::builder().status(response.status());for name in [header::CONTENT_TYPE,header::CONTENT_LENGTH,header::LOCATION] {if let Some(v)=response.headers().get(&name){result=result.header(name,v);}}
+            return Ok(result.body(Limited::new(response.into_body(),32*1024*1024).boxed_unsync())?);
+        }
+        if is_job && parts.headers.contains_key("x-mesh-preferences") {return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")));}
         let mut latency_ms=None;
         let policy=g.embedding_task.as_ref().and_then(|task|task.preference_policy.as_ref());
         let mut warm_only=policy.is_some_and(|p|!p.allow_cold_start);
