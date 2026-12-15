@@ -105,8 +105,24 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     }
     let path=parts.uri.path_and_query().map_or("/",|p|p.as_str());
     let method=parts.method.as_str();
+    if parts.headers.contains_key("x-mesh-preferences") && !(method=="POST" && path=="/v1/embeddings") {
+        return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")));
+    }
     if method=="GET" && path=="/v1/models" { return Ok(reply(200,g.catalog.clone())); }
+    if method=="GET" && path=="/v1/compute/preferences" {
+        return Ok(if g.embedding_task.is_some() && g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method=="POST" && binding_matches(&b.path,"/v1/embeddings"))) { reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")) }
+            else if g.embedding_task.is_some() { reply(200,Bytes::from_static(b"{\"version\":1,\"supported\":[]}")) }
+            else { reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")) });
+    }
     if method=="POST" && path=="/v1/embeddings" {
+        let headers=parts.headers.get_all("x-mesh-preferences");
+        if headers.iter().count()>1 { return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}"))); }
+        if let Some(raw)=headers.iter().next() {
+            if g.embedding_task.is_none() { return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}"))); }
+            let parsed=if raw.as_bytes().len()<=1024 { serde_json::from_slice::<serde_json::Value>(raw.as_bytes()).ok() } else { None };
+            let Some(serde_json::Value::Object(object))=parsed else { return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}"))); };
+            if !object.is_empty() { return Ok(reply(422,Bytes::from_static(b"{\"error\":\"unsupported_preferences\"}"))); }
+        }
         if let Some(task)=&g.embedding_task {
             if g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method==method && binding_matches(&b.path,path))) {
                 return Ok(reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")));

@@ -44,6 +44,28 @@ This bridge does not itself check physical capacity or authorize model starts;
 do not use it for a cold production model until the scheduler admission and
 reservation boundary is established.
 
+### Explicit preference negotiation (version 1)
+
+Only a gateway with `embedding_task` enabled exposes authenticated
+`GET /v1/compute/preferences`. It returns exactly
+`{"version":1,"supported":[]}`: no latency, cold-start or cloud preference
+is implemented. Missing or invalid bearer authorization returns 401; a gateway
+without that task route returns 403 `preferences_not_enabled`; a conflicting
+static embedding binding returns 409 `ambiguous_route`.
+
+For `POST /v1/embeddings`, clients may send one `X-Mesh-Preferences` header
+containing a JSON object of at most 1024 bytes. No header or `{}` preserves
+ordinary behavior. Malformed JSON, non-object JSON, oversized or duplicate
+headers return 400 `invalid_preferences`; every nonempty object returns 422
+`unsupported_preferences` **before dispatch**. On a gateway without the task
+route, the header returns 403 `preferences_not_enabled`; it is never forwarded
+to a static provider or executor. Unauthenticated requests return 401 before
+preference parsing. The header on any other gateway route also returns 403;
+it is never silently ignored. This contract is only for this opt-in mesh gateway; it does
+not assert anything about direct or third-party providers. Client transport
+timeouts are not server latency budgets, and HTTP success elsewhere is not
+evidence that any preference was enforced.
+
 For isolated CPU jobs only, a mesh JSON configuration can opt in with
 `physical_admission_min_free_mb`. The operator supplies a RAM budget and each
 job's RAM ceiling, a locally present pinned image, `--cpus <number>` and

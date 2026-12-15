@@ -5,6 +5,80 @@ use std::{io::{BufRead, BufReader, Read, Write}, net::TcpStream, os::unix::fs::P
 struct Daemon(Child);
 
 #[test]
+fn unsupported_embedding_preferences_are_rejected_before_dispatch() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?;
+    let socket=dir.path().join("scheduler.sock");
+    let listener=std::os::unix::net::UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let config=dir.path().join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"synthetic:embedding","deadline_s":10}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new(); BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    assert!(request(port,"GET","/v1/compute/preferences",b"","").starts_with("HTTP/1.1 401"));
+    assert!(request(port,"POST","/v1/embeddings",b"{}","X-Mesh-Preferences: nope\r\n").starts_with("HTTP/1.1 401"));
+    assert!(request(port,"POST","/v1/jobs",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {}\r\n").starts_with("HTTP/1.1 403"));
+    let caps=http(port,"GET","/v1/compute/preferences",b"");
+    assert!(caps.starts_with("HTTP/1.1 200") && caps.ends_with("{\"version\":1,\"supported\":[]}"),"{caps}");
+    for (header,status) in [
+        ("X-Mesh-Preferences: {\"latency_budget_ms\":100}\r\n",422),
+        ("X-Mesh-Preferences: {\"cold_start\":\"deny\"}\r\n",422),
+        ("X-Mesh-Preferences: {\"cloud\":\"deny\"}\r\n",422),
+        ("X-Mesh-Preferences: nope\r\n",400),
+        ("X-Mesh-Preferences: []\r\n",400),
+        ("X-Mesh-Preferences: {}\r\nX-Mesh-Preferences: {}\r\n",400),
+    ] {
+        let auth=format!("Authorization: Bearer fixture\r\n{header}");
+        let response=request(port,"POST","/v1/embeddings",br#"{"model":"synthetic","input":["hello"]}"#,&auth);
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}")),"{response}");
+        assert!(response.contains(if status==400 {"\"invalid_preferences\""} else {"\"unsupported_preferences\""}),"{response}");
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock,"rejected request reached scheduler");
+    }
+    let oversized=format!("Authorization: Bearer fixture\r\nX-Mesh-Preferences: {{\"x\":\"{}\"}}\r\n","x".repeat(1024));
+    let response=request(port,"POST","/v1/embeddings",b"{}",&oversized);
+    assert!(response.starts_with("HTTP/1.1 400") && response.contains("invalid_preferences"),"{response}");
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[test]
+fn preferences_are_not_forwarded_to_static_providers() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?;
+    let provider=std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr=provider.local_addr()?;
+    provider.set_nonblocking(true)?;
+    let config=dir.path().join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"adapters":[{"endpoint":addr,"bindings":[{"method":"POST","path":"/v1/embeddings"}]}]}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new(); BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let caps=http(port,"GET","/v1/compute/preferences",b"");
+    assert!(caps.starts_with("HTTP/1.1 403") && caps.contains("preferences_not_enabled"),"{caps}");
+    let refused=request(port,"POST","/v1/embeddings",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {}\r\n");
+    assert!(refused.starts_with("HTTP/1.1 403") && refused.contains("preferences_not_enabled"),"{refused}");
+    assert_eq!(provider.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    provider.set_nonblocking(false)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        let (mut stream,_)=provider.accept()?;
+        let mut reader=BufReader::new(stream.try_clone()?); let mut header=String::new();
+        loop {let mut line=String::new();reader.read_line(&mut line)?;if line=="\r\n" {break} header.push_str(&line);}
+        assert!(!header.to_ascii_lowercase().contains("x-mesh-preferences"));
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")?;Ok(())
+    });
+    let ordinary=http(port,"POST","/v1/embeddings",b"{}");
+    assert!(ordinary.starts_with("HTTP/1.1 200"),"{ordinary}");
+    worker.join().unwrap()?;
+    let conflict=dir.path().join("conflict.json");
+    std::fs::write(&conflict,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":dir.path().join("unused.sock"),"embedding_task":{"class":"x","deadline_s":10},"adapters":[{"endpoint":addr,"bindings":[{"method":"POST","path":"/v1/embeddings"}]}]}))?)?;
+    let mut other=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(conflict).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new(); BufReader::new(other.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let conflict_port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    assert!(http(conflict_port,"GET","/v1/compute/preferences",b"").starts_with("HTTP/1.1 409"));
+    assert!(http(conflict_port,"POST","/v1/embeddings",b"{}").starts_with("HTTP/1.1 409"));
+    Ok(())
+}
+
+#[test]
 fn embedding_gateway_uses_explicit_mesh_task_route() -> anyhow::Result<()> {
     use std::os::unix::net::UnixListener;
     let dir=tempfile::tempdir()?;
@@ -32,7 +106,7 @@ fn embedding_gateway_uses_explicit_mesh_task_route() -> anyhow::Result<()> {
     let mut child=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(path).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
     let mut line=String::new(); BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line)?;
     let port=line.trim().parse::<std::net::SocketAddr>()?.port();
-    let response=http(port,"POST","/v1/embeddings",br#"{"model":"synthetic","input":["hello"]}"#);
+    let response=request(port,"POST","/v1/embeddings",br#"{"model":"synthetic","input":["hello"]}"#, "Authorization: Bearer fixture\r\nX-Mesh-Preferences: {}\r\n");
     assert!(response.starts_with("HTTP/1.1 200") && response.contains("\"embedding\":[1,0]"),"{response}");
     worker.join().unwrap()?; Ok(())
 }
