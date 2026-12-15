@@ -34,6 +34,30 @@ connects to `mesh-core-service --socket PATH --config FILE` for `/v1/jobs`,
 job status, cursor SSE and priors. Async job submission is a separate task
 contract, not an automatic conversion of OpenAI requests.
 
+For an isolated mesh embedding task, an operator may explicitly set
+`"embedding_task":{"class":"<trusted-class>","deadline_s":60}` together
+with `job_socket`. The gateway forwards the unchanged request JSON as a single
+mesh task and returns its JSON result. It does not select the class from client
+input, retry a dispatched call, or silently use a static adapter. Configuring
+both this option and a matching static route makes the request fail with 409.
+This bridge does not itself check physical capacity or authorize model starts;
+do not use it for a cold production model until the scheduler admission and
+reservation boundary is established.
+
+For isolated CPU jobs only, a mesh JSON configuration can opt in with
+`physical_admission_min_free_mb`. The operator supplies a RAM budget and each
+job's RAM ceiling, a locally present pinned image, `--cpus <number>` and
+`--memory-swap <ram_mb>m`. Provisionability requires a successful local image
+inspection, free host RAM above the operator floor plus the conservative sum of
+pool reservations, and no need to evict another slot. The selected worker checks
+again and reserves its slot under the pool lock before starting; unconfirmed or
+still-resident containers retain their reservations. Warmness is advertised
+separately from provisionability. No image is pulled. This is process-local
+accounting plus a point-in-time host memory observation: it does not coordinate
+other daemons or guarantee that unrelated workloads cannot consume RAM later.
+Use one isolated controller and an independently justified safety floor; it is
+not proof of Qwen's runtime footprint, readiness, or production-safe capacity.
+
 | Provider | Model IDs | POST routes | Provider readiness |
 |---|---|---|---|
 | Embeddings | `embedding-default`, `embedding-default-query` | `/v1/embeddings` | `/readyz` |

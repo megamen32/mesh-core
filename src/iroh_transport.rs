@@ -69,6 +69,7 @@ pub struct Config {
     /// Share of this host given to job containers.
     #[serde(default)]
     pub job_budget: JobBudget,
+    pub physical_admission_min_free_mb: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -100,6 +101,7 @@ impl Default for Config {
             executors: std::collections::BTreeMap::new(),
             jobs: std::collections::BTreeMap::new(),
             job_budget: JobBudget::default(),
+            physical_admission_min_free_mb: None,
         }
     }
 }
@@ -349,6 +351,7 @@ impl MeshTransport {
             config.executors.clone(),
             config.jobs.clone(),
             crate::jobs::Budget { vram_mb: config.job_budget.vram_mb, ram_mb: config.job_budget.ram_mb },
+            config.physical_admission_min_free_mb,
         ));
         let load_gossip = std::sync::Arc::new(crate::load_gossip::LoadGossip::new(
             endpoint.id(),
@@ -359,16 +362,19 @@ impl MeshTransport {
             }),
             Duration::from_secs(config.load_interval_secs.get()),
         ));
-        load_gossip.set_classes_supported(executors.classes());
+        if let Some(pool)=&executors.pool { pool.verify_local_images().await; }
+        load_gossip.set_classes_supported(executors.provisionable_classes());
         if let Some(pool) = executors.pool.clone() {
             pool.cleanup_orphans().await;
             tokio::spawn(pool.clone().reap_loop());
             let gossip = load_gossip.clone();
+            let executors = executors.clone();
             let period = Duration::from_secs(config.load_interval_secs.get());
             tokio::spawn(async move {
                 loop {
                     gossip.set_queue_len(pool.queue_len());
                     gossip.set_warm_classes(pool.warm_classes());
+                    gossip.set_classes_supported(executors.provisionable_classes());
                     tokio::time::sleep(period).await;
                 }
             });

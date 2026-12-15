@@ -12,6 +12,46 @@ fn class(vram: u64) -> JobClass {
 }
 
 #[tokio::test]
+async fn physical_admission_denies_launch_without_host_headroom() {
+    let dir=tempfile::tempdir().unwrap();
+    let log=dir.path().join("log");
+    let fake=dir.path().join("docker");
+    std::fs::write(&fake,format!("#!/bin/sh\necho \"$1\" >> {}\ncase \"$1\" in image) echo sha256:{};; esac\n",log.display(),"a".repeat(64))).unwrap();
+    std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut job=class(0); job.ram_mb=1; job.image=format!("sha256:{}","a".repeat(64)); job.docker_args=vec!["--cpus".into(),"1".into(),"--memory-swap".into(),"1m".into()];
+    let pool=Pool::with_physical_admission(BTreeMap::from([("embed".into(),job)]),Budget { vram_mb:0,ram_mb:10 },fake.to_str().unwrap().into(),u64::MAX);
+    pool.verify_local_images().await;
+    assert!(pool.provisionable_classes().is_empty());
+    assert!(pool.run("embed",b"test").await.is_err());
+    assert!(!std::fs::read_to_string(log).unwrap().lines().any(|line|line=="run"),"unadmitted job launched");
+}
+
+#[tokio::test]
+async fn physical_admission_reserves_and_runs_an_eligible_job() {
+    let dir=tempfile::tempdir().unwrap();
+    let fake=dir.path().join("docker");
+    std::fs::write(&fake,format!("#!/bin/sh\ncase \"$1\" in image) echo sha256:{};; run) cat;; rm) exit 0;; esac\n","a".repeat(64))).unwrap();
+    std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut job=class(0); job.ram_mb=1; job.image=format!("sha256:{}","a".repeat(64)); job.docker_args=vec!["--cpus".into(),"1".into(),"--memory-swap".into(),"1m".into()];
+    let pool=Pool::with_physical_admission(BTreeMap::from([("embed".into(),job)]),Budget { vram_mb:0,ram_mb:10 },fake.to_str().unwrap().into(),0);
+    pool.verify_local_images().await;
+    assert_eq!(pool.provisionable_classes(),["embed"]);
+    assert_eq!(pool.run("embed",b"synthetic").await.unwrap(),b"synthetic");
+}
+
+#[tokio::test]
+async fn physical_admission_rejects_missing_resource_limits() {
+    let dir=tempfile::tempdir().unwrap(); let fake=dir.path().join("docker");
+    std::fs::write(&fake,format!("#!/bin/sh\necho sha256:{}\n","a".repeat(64))).unwrap();
+    std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut job=class(0); job.ram_mb=1; job.image=format!("sha256:{}","a".repeat(64));
+    let pool=Pool::with_physical_admission(BTreeMap::from([("embed".into(),job)]),Budget {vram_mb:0,ram_mb:10},fake.to_str().unwrap().into(),0);
+    pool.verify_local_images().await;
+    assert!(pool.provisionable_classes().is_empty());
+    assert!(pool.run("embed",b"x").await.is_err());
+}
+
+#[tokio::test]
 async fn startup_reconciliation_does_not_remove_unowned_containers() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
@@ -136,6 +176,27 @@ async fn http_slots_stay_warm_and_swap_when_vram_is_short() {
     let runs: Vec<&str> = calls.lines().filter(|l| l.starts_with("run ")).collect();
     assert_eq!(runs, ["run meshjob-a-1", "run meshjob-b-2"], "{calls}");
     assert!(calls.lines().any(|l| l == "rm meshjob-a-1"), "{calls}");
+}
+
+#[tokio::test]
+async fn physical_admission_never_evicts_an_idle_workload() {
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port=listener.local_addr().unwrap().port();
+    let server=tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        loop { let (mut s,_)=listener.accept().await.unwrap(); tokio::spawn(async move { let mut buf=[0;4096]; let _=s.read(&mut buf).await; let _=s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok").await; }); }
+    });
+    let dir=tempfile::tempdir().unwrap(); let log=dir.path().join("log"); let fake=dir.path().join("docker");
+    std::fs::write(&fake,format!("#!/bin/sh\necho \"$1\" >> {}\ncase \"$1\" in image) echo sha256:{};; port) echo 127.0.0.1:{port};; esac\n",log.display(),"a".repeat(64))).unwrap();
+    std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut a=http_class(0,80); a.ram_mb=1; a.image=format!("sha256:{}","a".repeat(64)); a.docker_args=vec!["--cpus".into(),"1".into(),"--memory-swap".into(),"1m".into()];
+    let pool=Pool::with_physical_admission(BTreeMap::from([("a".into(),a.clone()),("b".into(),a)]),Budget {vram_mb:0,ram_mb:1},fake.to_str().unwrap().into(),0);
+    pool.verify_local_images().await;
+    assert_eq!(pool.run("a",b"a").await.unwrap(),b"ok");
+    assert!(!pool.provisionable_classes().contains(&"b".to_owned()));
+    assert!(pool.run("b",b"b").await.is_err());
+    assert!(!std::fs::read_to_string(log).unwrap().lines().any(|line|line=="rm"));
+    server.abort();
 }
 
 #[tokio::test]

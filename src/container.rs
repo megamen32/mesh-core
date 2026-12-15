@@ -22,6 +22,8 @@ struct State {
 pub struct Pool {
     classes: BTreeMap<String, JobClass>,
     budget: Budget,
+    physical_admission_min_free_mb: Option<u64>,
+    verified_images: Mutex<std::collections::BTreeSet<String>>,
     docker: String,
     state: Mutex<State>,
     changed: Notify,
@@ -84,6 +86,8 @@ impl Pool {
         Arc::new(Self {
             classes,
             budget,
+            physical_admission_min_free_mb: None,
+            verified_images: Mutex::default(),
             docker,
             state: Mutex::default(),
             changed: Notify::new(),
@@ -91,7 +95,48 @@ impl Pool {
         })
     }
 
+    pub fn with_physical_admission(classes: BTreeMap<String, JobClass>, budget: Budget, docker: String, min_free_mb: u64) -> Arc<Self> {
+        let mut pool=Self::with_docker(classes,budget,docker);
+        Arc::get_mut(&mut pool).unwrap().physical_admission_min_free_mb=Some(min_free_mb);
+        pool.state.lock().unwrap().serial=now_ms().saturating_mul(1000);
+        pool
+    }
+
+    fn has_headroom(&self, class: &JobClass, slots: &[Slot]) -> bool {
+        let Some(floor)=self.physical_admission_min_free_mb else { return true; };
+        if !bounded_cpu(class) { return false; }
+        let reserved=slots.iter().try_fold(0u64,|sum,slot|sum.checked_add(slot.ram_mb));
+        let required=reserved.and_then(|n|n.checked_add(class.ram_mb)).and_then(|n|n.checked_add(floor));
+        required.zip(crate::load::ram()).is_some_and(|(needed,available)|available>=needed)
+    }
+
+    pub async fn verify_local_images(&self) {
+        if self.physical_admission_min_free_mb.is_none() { return; }
+        let mut verified=std::collections::BTreeSet::new();
+        for class in self.classes.values() {
+            let digest=class.image.strip_prefix("sha256:").unwrap_or("");
+            if digest.len()!=64 || !digest.bytes().all(|b|b.is_ascii_hexdigit()) { continue; }
+            let result=tokio::time::timeout(Duration::from_secs(5),Command::new(&self.docker).args(["image","inspect","--format","{{.Id}}",&class.image]).kill_on_drop(true).output()).await;
+            if result.is_ok_and(|r|r.is_ok_and(|out|out.status.success() && String::from_utf8_lossy(&out.stdout).trim()==class.image)) { verified.insert(class.image.clone()); }
+        }
+        *self.verified_images.lock().unwrap()=verified;
+    }
+
     pub fn classes(&self) -> Vec<String> { self.classes.keys().cloned().collect() }
+
+    pub fn provisionable_classes(&self) -> Vec<String> {
+        if self.physical_admission_min_free_mb.is_none() { return self.classes(); }
+        let state=self.state.lock().unwrap();
+        self.classes.iter().filter_map(|(name,class)| {
+            if !self.verified_images.lock().unwrap().contains(&class.image) { return None; }
+            let eligible=match plan_admit(name,class,&state.slots,self.budget) {
+                Admit::Use { .. } => true,
+                Admit::Start { evict } => evict.is_empty() && self.has_headroom(class,&state.slots),
+                _ => false,
+            };
+            eligible.then(||name.clone())
+        }).collect()
+    }
 
     /// Classes with a running container on this host, advertised for stickiness.
     pub fn warm_classes(&self) -> Vec<String> {
@@ -212,7 +257,14 @@ impl Pool {
 
     /// Once admitted, work keeps its reservation even if the caller disconnects.
     pub async fn run(self: &Arc<Self>, class_name: &str, input: &[u8]) -> Result<Vec<u8>> {
-        let class = self.classes.get(class_name).context("unsupported task class")?.clone();
+        let mut class = self.classes.get(class_name).context("unsupported task class")?.clone();
+        if self.physical_admission_min_free_mb.is_some() {
+            anyhow::ensure!(bounded_cpu(&class),"physical admission requires bounded CPU and no swap");
+            let digest=class.image.strip_prefix("sha256:").unwrap_or("");
+            anyhow::ensure!(digest.len()==64 && digest.bytes().all(|b|b.is_ascii_hexdigit()),"physical admission requires pinned image");
+            anyhow::ensure!(self.verified_images.lock().unwrap().contains(&class.image),"pinned image not verified locally");
+            class.docker_args.push("--pull=never".into());
+        }
         {
             let mut state = self.state.lock().unwrap();
             let waiting = state.waiting.entry(class_name.to_owned()).or_default();
@@ -231,6 +283,9 @@ impl Pool {
                         Some((name, Vec::new(), false))
                     }
                     Admit::Start { evict } => {
+                        if self.physical_admission_min_free_mb.is_some() && (!evict.is_empty() || !self.has_headroom(&class,&state.slots)) {
+                            bail!("physical admission unavailable");
+                        }
                         for slot in state.slots.iter_mut().filter(|s| evict.contains(&s.name)) { slot.removing = true; }
                         state.serial += 1;
                         let name = container_name(class_name, state.serial);
@@ -325,6 +380,16 @@ impl Pool {
     }
 }
 
+fn bounded_cpu(class:&JobClass)->bool {
+    if class.vram_mb!=0 || class.ram_mb==0 { return false; }
+    let args=&class.docker_args;
+    let cpus:Vec<_>=args.windows(2).filter(|w|w[0]=="--cpus").map(|w|w[1].parse::<f64>()).collect();
+    let swaps:Vec<_>=args.windows(2).filter(|w|w[0]=="--memory-swap").map(|w|w[1].as_str()).collect();
+    cpus.len()==1 && cpus[0].as_ref().is_ok_and(|n|n.is_finite() && *n>0.0 && *n<=64.0)
+        && swaps==[format!("{}m",class.ram_mb)]
+        && !args.iter().any(|a|a=="--memory" || a.starts_with("--memory=") || a.starts_with("--cpus=") || a.starts_with("--memory-swap=") || a=="--gpus" || a.starts_with("--gpus="))
+}
+
 /// Every way this host can serve a task class.
 pub struct Executors {
     pub argv: BTreeMap<String, Vec<String>>,
@@ -332,8 +397,11 @@ pub struct Executors {
 }
 
 impl Executors {
-    pub fn new(argv: BTreeMap<String, Vec<String>>, jobs: BTreeMap<String, JobClass>, budget: Budget) -> Self {
-        let pool = (!jobs.is_empty()).then(|| Pool::new(jobs, budget));
+    pub fn new(argv: BTreeMap<String, Vec<String>>, jobs: BTreeMap<String, JobClass>, budget: Budget, min_free_mb: Option<u64>) -> Self {
+        let pool = (!jobs.is_empty()).then(|| match min_free_mb {
+            Some(floor)=>Pool::with_physical_admission(jobs,budget,std::env::var("MESH_DOCKER").unwrap_or_else(|_|"docker".into()),floor),
+            None=>Pool::new(jobs,budget),
+        });
         Self { argv, pool }
     }
 
@@ -344,6 +412,11 @@ impl Executors {
         classes.sort();
         classes.dedup();
         classes
+    }
+
+    pub fn provisionable_classes(&self) -> Vec<String> {
+        let mut classes:Vec<_>=self.argv.keys().cloned().chain(self.pool.iter().flat_map(|p|p.provisionable_classes())).collect();
+        classes.sort(); classes.dedup(); classes
     }
 
     pub async fn run(&self, class: &str, input: &[u8]) -> Result<Vec<u8>> {

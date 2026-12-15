@@ -5,6 +5,150 @@ use std::{io::{BufRead, BufReader, Read, Write}, net::TcpStream, os::unix::fs::P
 struct Daemon(Child);
 
 #[test]
+fn embedding_gateway_uses_explicit_mesh_task_route() -> anyhow::Result<()> {
+    use std::os::unix::net::UnixListener;
+    let dir=tempfile::tempdir()?;
+    let socket=dir.path().join("scheduler.sock");
+    let listener=UnixListener::bind(&socket)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        let (mut stream,_)=listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader=BufReader::new(stream.try_clone()?);
+        let mut line=String::new(); reader.read_line(&mut line)?;
+        assert_eq!(line,"POST /v1/task/run HTTP/1.1\r\n");
+        let mut length=0;
+        loop { line.clear(); reader.read_line(&mut line)?; if line=="\r\n" { break; } if let Some(v)=line.to_ascii_lowercase().strip_prefix("content-length: ") { length=v.trim().parse()?; } }
+        let mut body=vec![0;length]; reader.read_exact(&mut body)?;
+        let value:serde_json::Value=serde_json::from_slice(&body)?;
+        assert_eq!(value["mode"],"mesh"); assert_eq!(value["task"]["class"],"synthetic:embedding");
+        let input=data_encoding::BASE64.decode(value["input_base64"].as_str().unwrap().as_bytes())?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&input)?["model"],"synthetic");
+        let result=br#"{"model":"synthetic","data":[{"index":0,"embedding":[1,0]}]}"#;
+        let result=serde_json::to_vec(&serde_json::json!({"status":"completed","served_by":"node","result_base64":data_encoding::BASE64.encode(result)}))?;
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",result.len())?; stream.write_all(&result)?; Ok(())
+    });
+    let path=dir.path().join("gateway.json");
+    std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"synthetic:embedding","deadline_s":10}}))?)?;
+    let mut child=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(path).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new(); BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let response=http(port,"POST","/v1/embeddings",br#"{"model":"synthetic","input":["hello"]}"#);
+    assert!(response.starts_with("HTTP/1.1 200") && response.contains("\"embedding\":[1,0]"),"{response}");
+    worker.join().unwrap()?; Ok(())
+}
+
+#[tokio::test]
+async fn embedding_http_reaches_selected_mesh_worker() -> anyhow::Result<()> {
+    use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
+    let dir=tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?;
+    let root=dir.path().canonicalize()?;
+    let key=iroh::SecretKey::generate();
+    std::fs::write(dir.path().join("client.key"),key.to_bytes())?;
+    let address=std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    let worker=std::sync::Arc::new(MeshTransport::start(Config {
+        bind_addr:Some("127.0.0.1:0".parse()?),
+        key_path:Some(dir.path().join("worker.key")),
+        peers:vec![Peer { node_id:key.public(), addresses:vec![address], relay_url:None }],
+        executors:[("synthetic:embedding".into(),vec!["/bin/sh".into(),"-c".into(),"cat >/dev/null; printf '%s' '{\"model\":\"synthetic\",\"data\":[{\"index\":0,\"embedding\":[1,0]}]}'".into()])].into(),
+        ..Config::default()
+    }).await?);
+    let mesh=dir.path().join("mesh.json");
+    std::fs::write(&mesh,serde_json::to_vec(&serde_json::json!({"key_path":dir.path().join("client.key"),"bind_addr":address,"load_interval_secs":1,"peers":[{"node_id":worker.node_id().to_string(),"addresses":worker.bound_sockets()}]}))?)?;
+    let socket=root.join("scheduler.sock");
+    let executor=dir.path().join("executor.json");
+    std::fs::write(&executor,b"{}")?;
+    let mut daemon=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).args(["--socket",socket.to_str().unwrap(),"--config",executor.to_str().unwrap(),"--mesh-config",mesh.to_str().unwrap()]).spawn()?);
+    let until=tokio::time::Instant::now()+Duration::from_secs(10);
+    while !socket.exists() { anyhow::ensure!(daemon.0.try_wait()?.is_none() && tokio::time::Instant::now()<until,"scheduler socket unavailable"); tokio::time::sleep(Duration::from_millis(25)).await; }
+    let path=dir.path().join("gateway.json");
+    std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"synthetic:embedding","deadline_s":10}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(path).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new(); BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let denied=tokio::task::spawn_blocking(move ||http(port,"POST","/v1/embeddings",br#"{"model":"synthetic","input":["hello"]}"#)).await?;
+    assert!(denied.starts_with("HTTP/1.1 503"),"unadvertised worker must not be selected: {denied}");
+    let publisher=worker.clone();
+    let publishing=tokio::spawn(async move { publisher.load_gossip.publish(&publisher).await });
+    let result=tokio::time::timeout(Duration::from_secs(15),async {
+        loop {
+            let socket=socket.clone();
+            let loads=tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+                let mut stream=std::os::unix::net::UnixStream::connect(socket)?;
+                stream.write_all(b"GET /v1/loads HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+                let mut out=String::new(); stream.read_to_string(&mut out)?; Ok(out)
+            }).await??;
+            if loads.contains("synthetic:embedding") { break Ok::<_,anyhow::Error>(()); }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await?;
+    result?;
+    let response=tokio::task::spawn_blocking(move ||http(port,"POST","/v1/embeddings",br#"{"model":"synthetic","input":["hello"]}"#)).await?;
+    assert!(response.starts_with("HTTP/1.1 200") && response.contains("\"embedding\":[1,0]"),"{response}");
+    publishing.abort(); let _=publishing.await;
+    std::sync::Arc::try_unwrap(worker).ok().unwrap().close().await;
+    Ok(())
+}
+
+#[test]
+fn embedding_scheduler_admits_and_reserves_selected_worker() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?;
+    let root=dir.path().canonicalize()?;
+    let keys:Vec<_>=(0..3).map(|_|iroh::SecretKey::generate()).collect();
+    let addrs:Vec<_>=(0..3).map(|_|std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap()).collect();
+    let mut daemons=Vec::new();
+    let fake=root.join("docker");
+    let log=root.join("runs");
+    std::fs::write(&fake,format!("#!/bin/sh\ncase \"$1\" in image) echo sha256:{};; run) echo run >> {}; cat >/dev/null; printf '%s' '{{\"model\":\"synthetic\",\"data\":[{{\"index\":0,\"embedding\":[1,0]}}]}}';; rm) exit 0;; esac\n","a".repeat(64),log.display()))?;
+    std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o755))?;
+    let executor=root.join("executor.json"); std::fs::write(&executor,b"{}")?;
+    for i in 0..3 {
+        let key=root.join(format!("key{i}")); std::fs::write(&key,keys[i].to_bytes())?;
+        let peers:Vec<_>=if i==0 { (1..3).map(|n|serde_json::json!({"node_id":keys[n].public().to_string(),"addresses":[addrs[n]]})).collect() } else { vec![serde_json::json!({"node_id":keys[0].public().to_string(),"addresses":[addrs[0]]})] };
+        let mut mesh=serde_json::json!({"key_path":key,"bind_addr":addrs[i],"load_interval_secs":1,"use_n0_public_relays":false,"peers":peers});
+        if i>0 {
+            mesh["job_budget"]=serde_json::json!({"ram_mb":16,"vram_mb":0});
+            mesh["physical_admission_min_free_mb"]=if i==1 {0u64.into()} else {u64::MAX.into()};
+            mesh["jobs"]=serde_json::json!({"synthetic:embedding":{"image":format!("sha256:{}","a".repeat(64)),"ram_mb":1,"docker_args":["--cpus","1","--memory-swap","1m"],"invoke":{"kind":"stdin"}}});
+        }
+        let config=root.join(format!("mesh{i}.json")); std::fs::write(&config,serde_json::to_vec(&mesh)?)?;
+        let socket=root.join(format!("node{i}.sock"));
+        daemons.push(Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).args(["--socket",socket.to_str().unwrap(),"--config",executor.to_str().unwrap(),"--mesh-config",config.to_str().unwrap()]).env("MESH_DOCKER",&fake).stderr(Stdio::null()).spawn()?));
+    }
+    let scheduler=root.join("node0.sock");
+    let until=Instant::now()+Duration::from_secs(15);
+    loop {
+        anyhow::ensure!(Instant::now()<until && daemons.iter_mut().all(|d|d.0.try_wait().ok().flatten().is_none()),"isolated scheduler startup or gossip failed");
+        if let Ok(mut stream)=std::os::unix::net::UnixStream::connect(&scheduler) {
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.write_all(b"GET /v1/loads HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+            let mut text=String::new(); stream.read_to_string(&mut text)?;
+            if let Some((_,body))=text.split_once("\r\n\r\n") {
+                let data:serde_json::Value=serde_json::from_str(body)?;
+                let loads=data["loads"].as_array().unwrap();
+                let row=|i:usize|loads.iter().find(|r|r["load"]["node_id"]==keys[i].public().to_string());
+                if let (Some(good),Some(denied))=(row(1),row(2)) {
+                    assert!(good["load"]["classes_supported"].as_array().unwrap().iter().any(|c|c=="synthetic:embedding"));
+                    assert!(!denied["load"]["classes_supported"].as_array().unwrap().iter().any(|c|c=="synthetic:embedding"));
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let config=root.join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":scheduler,"embedding_task":{"class":"synthetic:embedding","deadline_s":10}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new(); BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let reply=http(port,"POST","/v1/embeddings",br#"{"model":"synthetic","input":["hello"]}"#);
+    assert!(reply.starts_with("HTTP/1.1 200") && reply.contains("\"embedding\":[1,0]"),"{reply}");
+    assert_eq!(std::fs::read_to_string(log)?.lines().count(),1);
+    Ok(())
+}
+
+#[test]
 fn external_adapter_only_forwards_declared_paths() -> anyhow::Result<()> {
     let dir=tempfile::tempdir()?;
     let path=dir.path().join("gateway.json");

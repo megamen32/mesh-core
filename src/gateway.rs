@@ -18,7 +18,12 @@ struct Config {
     #[serde(default)]
     adapters: Vec<Adapter>,
     job_socket: Option<PathBuf>,
+    #[serde(default)]
+    embedding_task: Option<EmbeddingTask>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingTask { class: String, deadline_s: u64 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route { manifest: PathBuf, endpoint: SocketAddr }
@@ -30,6 +35,7 @@ struct Gateway {
     routes: Vec<Adapter>,
     catalog: Bytes,
     jobs: Option<PathBuf>,
+    embedding_task: Option<EmbeddingTask>,
 }
 type Body = UnsyncBoxBody<Bytes,Box<dyn std::error::Error + Send + Sync>>;
 fn reply(status:u16, body:Bytes)->Response<Body> {
@@ -40,6 +46,9 @@ fn reply(status:u16, body:Bytes)->Response<Body> {
 pub fn run(path:&Path)->Result<()> {
     let cfg:Config=serde_json::from_slice(&std::fs::read(path)?)?;
     ensure!(cfg.listen.ip().is_loopback() && cfg.job_socket.as_ref().is_none_or(|p|p.is_absolute()),"invalid gateway address");
+    if let Some(task)=&cfg.embedding_task {
+        ensure!(cfg.job_socket.is_some() && !task.class.is_empty() && task.class.len()<=256 && (1..=115).contains(&task.deadline_s),"invalid embedding task route");
+    }
     let token=std::env::var("MESH_GATEWAY_TOKEN")?;
     ensure!(!token.is_empty() && token.bytes().all(|b|b.is_ascii_graphic()),"invalid gateway token");
     let policy=Policy { trusted_images:cfg.trusted_images };
@@ -59,7 +68,7 @@ pub fn run(path:&Path)->Result<()> {
     }
     let data:Vec<_>=models.into_iter().map(|id|serde_json::json!({"id":id,"object":"model","created":0,"owned_by":"mesh-core"})).collect();
     let catalog=serde_json::to_vec(&serde_json::json!({"object":"list","data":data}))?.into();
-    let gateway=Arc::new(Gateway { auth:format!("Bearer {token}"),routes,catalog,jobs:cfg.job_socket });
+    let gateway=Arc::new(Gateway { auth:format!("Bearer {token}"),routes,catalog,jobs:cfg.job_socket,embedding_task:cfg.embedding_task });
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
         let listener=TcpListener::bind(cfg.listen).await?;
         println!("{}",listener.local_addr()?);
@@ -97,6 +106,28 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     let path=parts.uri.path_and_query().map_or("/",|p|p.as_str());
     let method=parts.method.as_str();
     if method=="GET" && path=="/v1/models" { return Ok(reply(200,g.catalog.clone())); }
+    if method=="POST" && path=="/v1/embeddings" {
+        if let Some(task)=&g.embedding_task {
+            if g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method==method && binding_matches(&b.path,path))) {
+                return Ok(reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")));
+            }
+            let Ok(data)=Limited::new(body,2*1024*1024).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
+            let mut id=[0;16]; getrandom::fill(&mut id)?;
+            let request=serde_json::to_vec(&serde_json::json!({"task":{"task_id":data_encoding::HEXLOWER.encode(&id),"class":task.class,"deadline_s":task.deadline_s,"max_attempts":1},"input_base64":data_encoding::BASE64.encode(&data.to_bytes()),"mode":"mesh"}))?;
+            let out=Request::builder().method("POST").uri("/v1/task/run").header(header::HOST,"localhost").header(header::CONTENT_TYPE,"application/json").header(header::CONTENT_LENGTH,request.len()).header(header::CONNECTION,"close").body(Full::new(Bytes::from(request)))?;
+            let response=send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out).await?;
+            if !response.status().is_success() { return Ok(reply(502,Bytes::from_static(b"{\"error\":\"scheduler_unknown\"}"))); }
+            let result=Limited::new(response.into_body(),44*1024*1024).collect().await.map_err(|e|anyhow::anyhow!("scheduler response: {e}"))?.to_bytes();
+            let value:serde_json::Value=serde_json::from_slice(&result)?;
+            if value["status"]!="completed" {
+                if value["error"]=="no capable node" { return Ok(reply(503,Bytes::from_static(b"{\"error\":\"no_available_executor\"}"))); }
+                return Ok(reply(502,Bytes::from_static(b"{\"error\":\"scheduler_failed_or_unknown\"}")));
+            }
+            let bytes=data_encoding::BASE64.decode(value["result_base64"].as_str().ok_or_else(||anyhow::anyhow!("missing result"))?.as_bytes())?;
+            ensure!(bytes.len()<=32*1024*1024 && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok(),"invalid executor result");
+            return Ok(reply(200,bytes.into()));
+        }
+    }
     let job=matches!((method,path),("POST","/v1/jobs")) || method=="GET" &&
         ["/v1/jobs/{id}","/v1/jobs/{id}/events","/v1/priors"].iter().any(|p|binding_matches(p,path));
     let mut routes=g.routes.iter().filter(|a|a.bindings.iter().any(|b|b.method==method && binding_matches(&b.path,path)));
