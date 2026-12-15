@@ -6,12 +6,25 @@ use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 #[test]
 fn pressure_guard_fails_closed_on_missing_or_exceeded_metrics() {
     use mesh_core::container::{PressureGuard,PressureSample};
-    let guard=PressureGuard { min_available_mb:100, max_swap_used_mb:50, max_memory_psi_avg10:1.0, interval_ms:1000 };
-    assert!(guard.allows(Some(PressureSample { available_mb:101,swap_used_mb:50,memory_psi_avg10:0.1 })));
-    assert!(!guard.allows(Some(PressureSample { available_mb:99,swap_used_mb:0,memory_psi_avg10:0.0 })));
-    assert!(!guard.allows(Some(PressureSample { available_mb:101,swap_used_mb:51,memory_psi_avg10:0.0 })));
-    assert!(!guard.allows(Some(PressureSample { available_mb:101,swap_used_mb:0,memory_psi_avg10:1.1 })));
+    let guard=PressureGuard { min_available_mb:100, max_swap_used_mb:50, max_memory_psi_avg10:1.0, interval_ms:1000, max_io_psi_avg10:None, max_swapout_pages_per_interval:None };
+    let sample=PressureSample {available_mb:101,swap_used_mb:50,memory_psi_avg10:0.1,io_psi_avg10:None,swapout_pages:None};
+    assert!(guard.allows(Some(sample)));
+    assert!(!guard.allows(Some(PressureSample { available_mb:99,..sample })));
+    assert!(!guard.allows(Some(PressureSample { swap_used_mb:51,..sample })));
+    assert!(!guard.allows(Some(PressureSample { memory_psi_avg10:1.1,..sample })));
     assert!(!guard.allows(None));
+}
+
+#[test]
+fn pressure_guard_checks_io_and_swapout_growth() {
+    use mesh_core::container::{PressureGuard,PressureSample};
+    let guard=PressureGuard {min_available_mb:100,max_swap_used_mb:50,max_memory_psi_avg10:1.0,interval_ms:1000,max_io_psi_avg10:Some(1.0),max_swapout_pages_per_interval:Some(0)};
+    let base=PressureSample {available_mb:101,swap_used_mb:10,memory_psi_avg10:0.0,io_psi_avg10:Some(0.5),swapout_pages:Some(100)};
+    assert!(guard.allows_transition(Some(base),Some(base)));
+    assert!(!guard.allows_transition(Some(base),Some(PressureSample {io_psi_avg10:Some(1.1),..base})));
+    assert!(!guard.allows_transition(Some(base),Some(PressureSample {swapout_pages:Some(101),..base})));
+    assert!(!guard.allows_transition(None,Some(base)));
+    assert!(!guard.allows_transition(Some(base),Some(PressureSample {swapout_pages:None,..base})));
 }
 
 fn class(vram: u64) -> JobClass {

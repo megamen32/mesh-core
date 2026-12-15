@@ -61,6 +61,12 @@ not proof of Qwen's runtime footprint, readiness, or production-safe capacity.
 An isolated Linux pool may additionally configure `pressure_guard` with
 operator-chosen `min_available_mb`, `max_swap_used_mb`,
 `max_memory_psi_avg10` (the `full` average) and `interval_ms` (100–10000).
+Optional `max_io_psi_avg10` limits the I/O `full` average; optional
+`max_swapout_pages_per_interval` bounds the increase in host `pswpout` during
+each guard interval. When the latter is set, the pool is not advertised or
+admitted until a complete clean initial interval is observed. A missing metric
+or counter decrease fails closed. These thresholds are operator decisions, not
+model defaults.
 The guard fails closed on missing metrics, insufficient free RAM, excess swap or
 pressure. A trip latches until the controller restarts, stops owned containers
 including in-flight work, and retains slot reservations until removal is

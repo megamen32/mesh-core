@@ -11,13 +11,17 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::Notify};
 
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PressureGuard { pub min_available_mb:u64, pub max_swap_used_mb:u64, pub max_memory_psi_avg10:f64, pub interval_ms:u64 }
+pub struct PressureGuard { pub min_available_mb:u64, pub max_swap_used_mb:u64, pub max_memory_psi_avg10:f64, pub interval_ms:u64, #[serde(default)] pub max_io_psi_avg10:Option<f64>, #[serde(default)] pub max_swapout_pages_per_interval:Option<u64> }
 #[derive(Clone, Copy)]
-pub struct PressureSample { pub available_mb:u64, pub swap_used_mb:u64, pub memory_psi_avg10:f64 }
+pub struct PressureSample { pub available_mb:u64, pub swap_used_mb:u64, pub memory_psi_avg10:f64, pub io_psi_avg10:Option<f64>, pub swapout_pages:Option<u64> }
 impl PressureGuard {
-    pub fn valid(&self)->bool { self.min_available_mb>0 && (100..=10_000).contains(&self.interval_ms) && self.max_memory_psi_avg10.is_finite() && (0.0..=100.0).contains(&self.max_memory_psi_avg10) }
+    pub fn valid(&self)->bool { self.min_available_mb>0 && (100..=10_000).contains(&self.interval_ms) && self.max_memory_psi_avg10.is_finite() && (0.0..=100.0).contains(&self.max_memory_psi_avg10) && self.max_io_psi_avg10.is_none_or(|x|x.is_finite() && (0.0..=100.0).contains(&x)) }
     pub fn allows(&self,sample:Option<PressureSample>)->bool {
-        self.valid() && sample.is_some_and(|s|s.available_mb>=self.min_available_mb && s.swap_used_mb<=self.max_swap_used_mb && s.memory_psi_avg10.is_finite() && s.memory_psi_avg10<=self.max_memory_psi_avg10)
+        self.valid() && sample.is_some_and(|s|s.available_mb>=self.min_available_mb && s.swap_used_mb<=self.max_swap_used_mb && s.memory_psi_avg10.is_finite() && s.memory_psi_avg10<=self.max_memory_psi_avg10 && self.max_io_psi_avg10.is_none_or(|max|s.io_psi_avg10.is_some_and(|x|x.is_finite() && x<=max)) && (self.max_swapout_pages_per_interval.is_none() || s.swapout_pages.is_some()))
+    }
+    pub fn allows_transition(&self,previous:Option<PressureSample>,current:Option<PressureSample>)->bool {
+        if !self.allows(current) { return false; }
+        self.max_swapout_pages_per_interval.is_none_or(|max|previous.and_then(|s|s.swapout_pages).zip(current.and_then(|s|s.swapout_pages)).and_then(|(a,b)|b.checked_sub(a)).is_some_and(|delta|delta<=max))
     }
 }
 fn pressure_sample()->Option<PressureSample> {
@@ -26,7 +30,9 @@ fn pressure_sample()->Option<PressureSample> {
     let total=metric("SwapTotal:")?; let free=metric("SwapFree:")?;
     let psi=std::fs::read_to_string("/proc/pressure/memory").ok()?;
     let avg=psi.lines().find(|line|line.starts_with("full "))?.split_whitespace().find_map(|v|v.strip_prefix("avg10="))?.parse().ok()?;
-    Some(PressureSample { available_mb:metric("MemAvailable:")?,swap_used_mb:total.checked_sub(free)?,memory_psi_avg10:avg })
+    let io=std::fs::read_to_string("/proc/pressure/io").ok().and_then(|p|p.lines().find(|l|l.starts_with("full ")).and_then(|l|l.split_whitespace().find_map(|v|v.strip_prefix("avg10=")).and_then(|v|v.parse().ok())));
+    let swapout=std::fs::read_to_string("/proc/vmstat").ok().and_then(|p|p.lines().find_map(|l|l.strip_prefix("pswpout ")).and_then(|v|v.parse().ok()));
+    Some(PressureSample { available_mb:metric("MemAvailable:")?,swap_used_mb:total.checked_sub(free)?,memory_psi_avg10:avg,io_psi_avg10:io,swapout_pages:swapout })
 }
 
 #[derive(Default)]
@@ -46,6 +52,7 @@ pub struct Pool {
     verified_images: Mutex<std::collections::BTreeSet<String>>,
     pressure_guard: Option<PressureGuard>,
     pressure_tripped: std::sync::atomic::AtomicBool,
+    pressure_armed: std::sync::atomic::AtomicBool,
     docker: String,
     state: Mutex<State>,
     changed: Notify,
@@ -112,6 +119,7 @@ impl Pool {
             verified_images: Mutex::default(),
             pressure_guard: None,
             pressure_tripped: std::sync::atomic::AtomicBool::new(false),
+            pressure_armed: std::sync::atomic::AtomicBool::new(true),
             docker,
             state: Mutex::default(),
             changed: Notify::new(),
@@ -121,12 +129,14 @@ impl Pool {
 
     pub fn set_pressure_guard(pool:&mut Arc<Self>,guard:PressureGuard)->Result<()> {
         anyhow::ensure!(guard.valid() && pool.physical_admission_min_free_mb.is_some_and(|floor|guard.min_available_mb>=floor),"invalid pressure guard");
-        Arc::get_mut(pool).context("pool already shared")?.pressure_guard=Some(guard);
+        let pool=Arc::get_mut(pool).context("pool already shared")?;
+        if guard.max_swapout_pages_per_interval.is_some() { pool.pressure_armed.store(false,std::sync::atomic::Ordering::SeqCst); }
+        pool.pressure_guard=Some(guard);
         Ok(())
     }
 
     fn pressure_ok(&self)->bool {
-        !self.pressure_tripped.load(std::sync::atomic::Ordering::SeqCst)
+        self.pressure_armed.load(std::sync::atomic::Ordering::SeqCst) && !self.pressure_tripped.load(std::sync::atomic::Ordering::SeqCst)
             && self.pressure_guard.is_none_or(|g|g.allows(pressure_sample()))
     }
 
@@ -139,9 +149,14 @@ impl Pool {
 
     pub async fn pressure_loop(self:Arc<Self>) {
         let Some(guard)=self.pressure_guard else { return; };
+        let mut previous=pressure_sample();
+        if !guard.allows(previous) { self.trip_pressure().await; return; }
         loop {
-            if !guard.allows(pressure_sample()) { self.trip_pressure().await; return; }
             tokio::time::sleep(Duration::from_millis(guard.interval_ms)).await;
+            let current=pressure_sample();
+            if !guard.allows_transition(previous,current) { self.trip_pressure().await; return; }
+            self.pressure_armed.store(true,std::sync::atomic::Ordering::SeqCst);
+            previous=current;
         }
     }
 
@@ -541,7 +556,7 @@ mod pressure_tests {
         std::fs::set_permissions(&docker,std::fs::Permissions::from_mode(0o755)).unwrap();
         let class=JobClass { image:format!("sha256:{}","a".repeat(64)),invoke:Invoke::Stdin {args:vec![]},vram_mb:0,ram_mb:1,idle_unload_s:1,concurrency:1,max_queue:1,startup_s:1,docker_args:vec!["--cpus".into(),"1".into(),"--memory-swap".into(),"1m".into()],env:BTreeMap::new() };
         let mut pool=Pool::with_physical_admission(BTreeMap::from([("fixture".into(),class)]),Budget {vram_mb:0,ram_mb:2},docker.to_str().unwrap().into(),0);
-        Pool::set_pressure_guard(&mut pool,PressureGuard {min_available_mb:1,max_swap_used_mb:u64::MAX,max_memory_psi_avg10:100.0,interval_ms:100}).unwrap();
+        Pool::set_pressure_guard(&mut pool,PressureGuard {min_available_mb:1,max_swap_used_mb:u64::MAX,max_memory_psi_avg10:100.0,interval_ms:100,max_io_psi_avg10:None,max_swapout_pages_per_interval:None}).unwrap();
         pool.verify_local_images().await;
         let worker=pool.clone(); let call=tokio::spawn(async move {worker.run("fixture",b"x").await});
         tokio::time::timeout(Duration::from_secs(3),async { while pool.state.lock().unwrap().live.is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
