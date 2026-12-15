@@ -20,7 +20,7 @@ pub mod workload;
 #[cfg(unix)]
 pub mod workload_cache;
 pub mod workload_snapshot;
-#[cfg(all(unix, feature = "transport-iroh"))]
+#[cfg(unix)]
 pub mod workload_handover;
 #[cfg(all(unix, feature = "transport-iroh"))]
 pub mod workload_stream;

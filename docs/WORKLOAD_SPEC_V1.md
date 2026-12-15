@@ -204,6 +204,25 @@ independent storage on one host, not power-loss persistence on tmpfs or WAN
 handover. Build `tests/sqlite_fixture` locally and pass its approved Docker
 image ID as `MESH_SQLITE_FIXTURE_IMAGE` to enable the real writer test.
 
+On 2026-12-15 `tests/offline_transfer.rs` exercised the same Store on two
+physical hosts: Linux x86_64 server-100 → macOS arm64 MacBook Pro → server-100.
+Each step reopened the store in a new process. Native SQLite read the same
+random row before export, after epoch 2 and after epoch 3. The revoked sender
+could not read, duplicate delivery was a no-op, and the Mac rejected the old
+packet after return. This run used an already closed writer, not live migration.
+
+Build with `cargo test --locked --test offline_transfer --no-run` on each host.
+Run the test binary with `--ignored --exact host_step --nocapture`, a private
+absolute `MESH_QA_ROOT` per host and `MESH_QA_STEP` set as follows:
+
+1. Run `key` on both. Exchange `node.pub` as `peer.pub` over a trusted channel.
+2. Source: `seed`, `read`, `export`, `fenced`. Copy `out.packet` as `in.packet`
+   to the Mac, verifying SHA-256 at both ends.
+3. Mac: `receive`, `duplicate`, `read`, `export`, `fenced`. Send its `out.packet`
+   back as `in.packet` with the same digest check.
+4. Source: `return`, `read`. Mac: `stale`, `fenced`. Compare all three rows.
+   Remove both private fixture roots, including their keys.
+
 ## Acceptance and current evidence
 
 Acceptance requires isolated real application paths, not just status or mocks:

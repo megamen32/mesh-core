@@ -89,6 +89,7 @@ impl Store {
         let r=self.load()?.context("missing state")?;
         Ok(match r.phase {Phase::Writer(name)|Phase::Checkpointed{name,..}=>Some(name),_=>None})
     }
+    #[cfg(feature = "transport-iroh")]
     pub async fn start(&mut self,manifest:&[u8],policy:&crate::workload_runtime::Policy)->Result<crate::workload_runtime::Container>{
         let m=crate::workload::parse_manifest(manifest,&crate::workload::Policy{trusted_images:policy.trusted_images.clone()})?;
         let state=m.state.and_then(|s|s.durable).context("durable declaration required")?;
@@ -109,6 +110,7 @@ impl Store {
         crate::workload_runtime::launch(manifest,policy,Some((&name,&dir))).await
     }
     /// Only call after admission has drained. An unknown stop retains the claim.
+    #[cfg(feature = "transport-iroh")]
     pub async fn checkpoint_stop(&mut self,effect:&crate::sticky::Action)->Result<()> {
         let mut r=self.load()?.context("missing state")?;
         let Phase::Writer(name)=&r.phase else {anyhow::bail!("no writer")};
@@ -129,6 +131,7 @@ impl Store {
         self.save(&r)
     }
     /// Resume removal only after the clean exit and sealed bytes are durable.
+    #[cfg(feature = "transport-iroh")]
     pub async fn stop(&mut self,effect:&crate::sticky::Action)->Result<()> {
         let mut r=self.load()?.context("missing state")?;
         if matches!(r.phase,Phase::Writer(_)) {
@@ -181,6 +184,7 @@ impl Store {
     }
 }
 
+#[cfg(feature = "transport-iroh")]
 async fn docker(args:&[&str])->Result<String>{
     let out=tokio::time::timeout(std::time::Duration::from_secs(30),tokio::process::Command::new("docker").args(args).kill_on_drop(true).output()).await??;
     ensure!(out.status.success(),"writer operation uncertain; retain claim");
