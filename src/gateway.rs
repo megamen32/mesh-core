@@ -99,6 +99,7 @@ pub fn run(path:&Path)->Result<()> {
 }
 
 async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
+    let accepted=tokio::time::Instant::now();
     let (parts,body)=req.into_parts();
     if parts.headers.get_all(header::AUTHORIZATION).iter().count()!=1 || parts.headers[header::AUTHORIZATION].as_bytes()!=g.auth.as_bytes() {
         return Ok(reply(401,Bytes::from_static(b"{}")));
@@ -111,25 +112,34 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     if method=="GET" && path=="/v1/models" { return Ok(reply(200,g.catalog.clone())); }
     if method=="GET" && path=="/v1/compute/preferences" {
         return Ok(if g.embedding_task.is_some() && g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method=="POST" && binding_matches(&b.path,"/v1/embeddings"))) { reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")) }
-            else if g.embedding_task.is_some() { reply(200,Bytes::from_static(b"{\"version\":1,\"supported\":[]}")) }
+            else if let Some(task)=&g.embedding_task { reply(200,serde_json::to_vec(&serde_json::json!({"version":1,"supported":["latency_budget_ms"],"latency_budget_ms":{"min":1,"max":task.deadline_s*1000}}))?.into()) }
             else { reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")) });
     }
     if method=="POST" && path=="/v1/embeddings" {
+        let mut latency_ms=None;
         let headers=parts.headers.get_all("x-mesh-preferences");
         if headers.iter().count()>1 { return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}"))); }
         if let Some(raw)=headers.iter().next() {
             if g.embedding_task.is_none() { return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}"))); }
             let parsed=if raw.as_bytes().len()<=1024 { serde_json::from_slice::<serde_json::Value>(raw.as_bytes()).ok() } else { None };
-            let Some(serde_json::Value::Object(object))=parsed else { return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}"))); };
+            let Some(serde_json::Value::Object(mut object))=parsed else { return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_preferences\"}"))); };
+            let requested=object.remove("latency_budget_ms");
             if !object.is_empty() { return Ok(reply(422,Bytes::from_static(b"{\"error\":\"unsupported_preferences\"}"))); }
+            if let Some(requested)=requested {
+                let max=g.embedding_task.as_ref().unwrap().deadline_s*1000;
+                let Some(ms)=requested.as_u64().filter(|ms|*ms>=1 && *ms<=max) else {return Ok(reply(422,Bytes::from_static(b"{\"error\":\"invalid_latency_budget\"}")));};
+                latency_ms=Some(ms);
+            }
         }
         if let Some(task)=&g.embedding_task {
             if g.routes.iter().any(|a|a.bindings.iter().any(|b|b.method==method && binding_matches(&b.path,path))) {
                 return Ok(reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}")));
             }
+            let operation=async {
             let Ok(data)=Limited::new(body,2*1024*1024).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
             let mut id=[0;16]; getrandom::fill(&mut id)?;
-            let request=serde_json::to_vec(&serde_json::json!({"task":{"task_id":data_encoding::HEXLOWER.encode(&id),"class":task.class,"deadline_s":task.deadline_s,"max_attempts":1},"input_base64":data_encoding::BASE64.encode(&data.to_bytes()),"mode":"mesh"}))?;
+            let deadline_s=latency_ms.map_or(task.deadline_s,|ms|ms.div_ceil(1000));
+            let request=serde_json::to_vec(&serde_json::json!({"task":{"task_id":data_encoding::HEXLOWER.encode(&id),"class":task.class,"deadline_s":deadline_s,"max_attempts":1},"input_base64":data_encoding::BASE64.encode(&data.to_bytes()),"mode":"mesh"}))?;
             let out=Request::builder().method("POST").uri("/v1/task/run").header(header::HOST,"localhost").header(header::CONTENT_TYPE,"application/json").header(header::CONTENT_LENGTH,request.len()).header(header::CONNECTION,"close").body(Full::new(Bytes::from(request)))?;
             let response=send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out).await?;
             if !response.status().is_success() { return Ok(reply(502,Bytes::from_static(b"{\"error\":\"scheduler_unknown\"}"))); }
@@ -141,7 +151,14 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
             }
             let bytes=data_encoding::BASE64.decode(value["result_base64"].as_str().ok_or_else(||anyhow::anyhow!("missing result"))?.as_bytes())?;
             ensure!(bytes.len()<=32*1024*1024 && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok(),"invalid executor result");
-            return Ok(reply(200,bytes.into()));
+            Ok(reply(200,bytes.into()))
+            };
+            return if let Some(ms)=latency_ms {
+                match tokio::time::timeout_at(accepted+Duration::from_millis(ms),operation).await {
+                    Ok(result)=>result,
+                    Err(_)=>Ok(reply(504,Bytes::from_static(b"{\"error\":\"deadline_exceeded_outcome_unknown\"}"))),
+                }
+            } else { operation.await };
         }
     }
     let job=matches!((method,path),("POST","/v1/jobs")) || method=="GET" &&

@@ -48,16 +48,25 @@ reservation boundary is established.
 
 Only a gateway with `embedding_task` enabled exposes authenticated
 `GET /v1/compute/preferences`. It returns exactly
-`{"version":1,"supported":[]}`: no latency, cold-start or cloud preference
-is implemented. Missing or invalid bearer authorization returns 401; a gateway
+`{"version":1,"supported":["latency_budget_ms"],"latency_budget_ms":{"min":1,"max":N}}`,
+where `N` is the operator's embedding task deadline in milliseconds. Missing or invalid bearer authorization returns 401; a gateway
 without that task route returns 403 `preferences_not_enabled`; a conflicting
 static embedding binding returns 409 `ambiguous_route`.
 
 For `POST /v1/embeddings`, clients may send one `X-Mesh-Preferences` header
 containing a JSON object of at most 1024 bytes. No header or `{}` preserves
-ordinary behavior. Malformed JSON, non-object JSON, oversized or duplicate
-headers return 400 `invalid_preferences`; every nonempty object returns 422
-`unsupported_preferences` **before dispatch**. On a gateway without the task
+ordinary behavior. `{"latency_budget_ms":N}` accepts only an integer from 1
+through the advertised maximum; invalid or out-of-range values return 422
+`invalid_latency_budget` before dispatch. The monotonic budget starts when the
+gateway receives the HTTP headers, includes reading the body, connecting to the
+scheduler and receiving the result. The task deadline is rounded up to whole
+seconds and may be further limited by the scheduler's own operator deadline.
+The gateway returns 504 `deadline_exceeded_outcome_unknown` if the budget
+expires; this does not prove that execution stopped, and the client must not
+blindly retry or switch providers. Malformed JSON, non-object JSON, oversized or
+duplicate headers return 400 `invalid_preferences`. All other preference keys,
+including `cold_start` and `cloud`, return 422 `unsupported_preferences` before
+dispatch, even when combined with a valid latency budget. On a gateway without the task
 route, the header returns 403 `preferences_not_enabled`; it is never forwarded
 to a static provider or executor. Unauthenticated requests return 401 before
 preference parsing. The header on any other gateway route also returns 403;

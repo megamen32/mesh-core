@@ -19,11 +19,11 @@ fn unsupported_embedding_preferences_are_rejected_before_dispatch() -> anyhow::R
     assert!(request(port,"POST","/v1/embeddings",b"{}","X-Mesh-Preferences: nope\r\n").starts_with("HTTP/1.1 401"));
     assert!(request(port,"POST","/v1/jobs",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {}\r\n").starts_with("HTTP/1.1 403"));
     let caps=http(port,"GET","/v1/compute/preferences",b"");
-    assert!(caps.starts_with("HTTP/1.1 200") && caps.ends_with("{\"version\":1,\"supported\":[]}"),"{caps}");
+    assert!(caps.starts_with("HTTP/1.1 200") && caps.contains("\"latency_budget_ms\"") && caps.contains("10000"),"{caps}");
     for (header,status) in [
-        ("X-Mesh-Preferences: {\"latency_budget_ms\":100}\r\n",422),
         ("X-Mesh-Preferences: {\"cold_start\":\"deny\"}\r\n",422),
         ("X-Mesh-Preferences: {\"cloud\":\"deny\"}\r\n",422),
+        ("X-Mesh-Preferences: {\"latency_budget_ms\":100,\"cloud\":\"deny\"}\r\n",422),
         ("X-Mesh-Preferences: nope\r\n",400),
         ("X-Mesh-Preferences: []\r\n",400),
         ("X-Mesh-Preferences: {}\r\nX-Mesh-Preferences: {}\r\n",400),
@@ -38,6 +38,68 @@ fn unsupported_embedding_preferences_are_rejected_before_dispatch() -> anyhow::R
     let response=request(port,"POST","/v1/embeddings",b"{}",&oversized);
     assert!(response.starts_with("HTTP/1.1 400") && response.contains("invalid_preferences"),"{response}");
     assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[test]
+fn latency_budget_is_negotiated_and_propagated_to_scheduler() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?; let socket=dir.path().join("scheduler.sock");
+    let listener=std::os::unix::net::UnixListener::bind(&socket)?; listener.set_nonblocking(true)?;
+    let config=dir.path().join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"synthetic:embedding","deadline_s":10}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new(); BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let caps=http(port,"GET","/v1/compute/preferences",b"");
+    assert!(caps.contains("\"latency_budget_ms\"") && caps.contains("10000"),"{caps}");
+    for value in ["0","-1","1.5","\"100\"","10001"] {
+        let header=format!("Authorization: Bearer fixture\r\nX-Mesh-Preferences: {{\"latency_budget_ms\":{value}}}\r\n");
+        let response=request(port,"POST","/v1/embeddings",b"{}",&header);
+        assert!(response.starts_with("HTTP/1.1 422") && response.contains("invalid_latency_budget"),"{response}");
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+    listener.set_nonblocking(false)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        let (mut stream,_)=listener.accept()?; let mut reader=BufReader::new(stream.try_clone()?);
+        let mut length=0; loop {let mut line=String::new();reader.read_line(&mut line)?;if line=="\r\n" {break} if let Some(v)=line.to_ascii_lowercase().strip_prefix("content-length: ") {length=v.trim().parse()?;}}
+        let mut body=vec![0;length];reader.read_exact(&mut body)?;
+        let value:serde_json::Value=serde_json::from_slice(&body)?;
+        assert_eq!(value["task"]["deadline_s"],2); assert_eq!(value["task"]["max_attempts"],1);
+        let result=serde_json::to_vec(&serde_json::json!({"status":"completed","served_by":"node","result_base64":data_encoding::BASE64.encode(br#"{"data":[]}"#)}))?;
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",result.len())?;stream.write_all(&result)?;Ok(())
+    });
+    let response=request(port,"POST","/v1/embeddings",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"latency_budget_ms\":1500}\r\n");
+    assert!(response.starts_with("HTTP/1.1 200"),"{response}");
+    worker.join().unwrap()?; Ok(())
+}
+
+#[test]
+fn latency_budget_bounds_body_and_unknown_scheduler_result() -> anyhow::Result<()> {
+    let dir=tempfile::tempdir()?; let socket=dir.path().join("scheduler.sock");
+    let listener=std::os::unix::net::UnixListener::bind(&socket)?; listener.set_nonblocking(true)?;
+    let config=dir.path().join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"embedding_task":{"class":"synthetic:embedding","deadline_s":10}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    let mut slow=TcpStream::connect(("127.0.0.1",port))?;slow.set_read_timeout(Some(Duration::from_secs(3)))?;
+    slow.write_all(b"POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture\r\nX-Mesh-Preferences: {\"latency_budget_ms\":100}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")?;
+    let started=Instant::now();let mut response=String::new();slow.read_to_string(&mut response)?;
+    assert!(response.starts_with("HTTP/1.1 504") && response.contains("deadline_exceeded_outcome_unknown"),"{response}");
+    assert!(started.elapsed()<Duration::from_secs(2));
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        let (_stream,_)=listener.accept()?;
+        std::thread::sleep(Duration::from_millis(350));
+        listener.set_nonblocking(true)?;
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock,"timeout must not retry");
+        Ok(())
+    });
+    let started=Instant::now();
+    let response=request(port,"POST","/v1/embeddings",b"{}","Authorization: Bearer fixture\r\nX-Mesh-Preferences: {\"latency_budget_ms\":100}\r\n");
+    assert!(response.starts_with("HTTP/1.1 504") && response.contains("deadline_exceeded_outcome_unknown"),"{response}");
+    assert!(started.elapsed()<Duration::from_secs(2)); worker.join().unwrap()?;
     Ok(())
 }
 
