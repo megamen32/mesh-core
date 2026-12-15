@@ -9,6 +9,26 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::Notify};
 
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressureGuard { pub min_available_mb:u64, pub max_swap_used_mb:u64, pub max_memory_psi_avg10:f64, pub interval_ms:u64 }
+#[derive(Clone, Copy)]
+pub struct PressureSample { pub available_mb:u64, pub swap_used_mb:u64, pub memory_psi_avg10:f64 }
+impl PressureGuard {
+    pub fn valid(&self)->bool { self.min_available_mb>0 && (100..=10_000).contains(&self.interval_ms) && self.max_memory_psi_avg10.is_finite() && (0.0..=100.0).contains(&self.max_memory_psi_avg10) }
+    pub fn allows(&self,sample:Option<PressureSample>)->bool {
+        self.valid() && sample.is_some_and(|s|s.available_mb>=self.min_available_mb && s.swap_used_mb<=self.max_swap_used_mb && s.memory_psi_avg10.is_finite() && s.memory_psi_avg10<=self.max_memory_psi_avg10)
+    }
+}
+fn pressure_sample()->Option<PressureSample> {
+    let mem=std::fs::read_to_string("/proc/meminfo").ok()?;
+    let metric=|name:&str|mem.lines().find_map(|line|line.strip_prefix(name))?.split_whitespace().next()?.parse::<u64>().ok().map(|n|n/1024);
+    let total=metric("SwapTotal:")?; let free=metric("SwapFree:")?;
+    let psi=std::fs::read_to_string("/proc/pressure/memory").ok()?;
+    let avg=psi.lines().find(|line|line.starts_with("full "))?.split_whitespace().find_map(|v|v.strip_prefix("avg10="))?.parse().ok()?;
+    Some(PressureSample { available_mb:metric("MemAvailable:")?,swap_used_mb:total.checked_sub(free)?,memory_psi_avg10:avg })
+}
+
 #[derive(Default)]
 struct State {
     slots: Vec<Slot>,
@@ -24,6 +44,8 @@ pub struct Pool {
     budget: Budget,
     physical_admission_min_free_mb: Option<u64>,
     verified_images: Mutex<std::collections::BTreeSet<String>>,
+    pressure_guard: Option<PressureGuard>,
+    pressure_tripped: std::sync::atomic::AtomicBool,
     docker: String,
     state: Mutex<State>,
     changed: Notify,
@@ -88,11 +110,39 @@ impl Pool {
             budget,
             physical_admission_min_free_mb: None,
             verified_images: Mutex::default(),
+            pressure_guard: None,
+            pressure_tripped: std::sync::atomic::AtomicBool::new(false),
             docker,
             state: Mutex::default(),
             changed: Notify::new(),
             http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),
         })
+    }
+
+    pub fn set_pressure_guard(pool:&mut Arc<Self>,guard:PressureGuard)->Result<()> {
+        anyhow::ensure!(guard.valid() && pool.physical_admission_min_free_mb.is_some_and(|floor|guard.min_available_mb>=floor),"invalid pressure guard");
+        Arc::get_mut(pool).context("pool already shared")?.pressure_guard=Some(guard);
+        Ok(())
+    }
+
+    fn pressure_ok(&self)->bool {
+        !self.pressure_tripped.load(std::sync::atomic::Ordering::SeqCst)
+            && self.pressure_guard.is_none_or(|g|g.allows(pressure_sample()))
+    }
+
+    async fn trip_pressure(&self) {
+        self.pressure_tripped.store(true,std::sync::atomic::Ordering::SeqCst);
+        let names={ let mut state=self.state.lock().unwrap(); state.slots.iter_mut().map(|slot| {slot.removing=true; slot.name.clone()}).collect::<Vec<_>>() };
+        self.changed.notify_waiters();
+        self.remove_confirmed(&names).await;
+    }
+
+    pub async fn pressure_loop(self:Arc<Self>) {
+        let Some(guard)=self.pressure_guard else { return; };
+        loop {
+            if !guard.allows(pressure_sample()) { self.trip_pressure().await; return; }
+            tokio::time::sleep(Duration::from_millis(guard.interval_ms)).await;
+        }
     }
 
     pub fn with_physical_admission(classes: BTreeMap<String, JobClass>, budget: Budget, docker: String, min_free_mb: u64) -> Arc<Self> {
@@ -126,6 +176,7 @@ impl Pool {
 
     pub fn provisionable_classes(&self) -> Vec<String> {
         if self.physical_admission_min_free_mb.is_none() { return self.classes(); }
+        if !self.pressure_ok() { return vec![]; }
         let state=self.state.lock().unwrap();
         self.classes.iter().filter_map(|(name,class)| {
             if !self.verified_images.lock().unwrap().contains(&class.image) { return None; }
@@ -221,7 +272,11 @@ impl Pool {
     /// orphan a container: the name stays live until the CLI exits, and a
     /// slot retired meanwhile is removed right after.
     async fn docker_run(self: &Arc<Self>, name: &str, argv: Vec<String>, input: Option<Vec<u8>>) -> Result<std::process::Output> {
-        self.state.lock().unwrap().live.insert(name.to_owned());
+        {
+            let mut state=self.state.lock().unwrap();
+            anyhow::ensure!(self.pressure_ok() && state.slots.iter().any(|slot|slot.name==name && !slot.removing),"job reservation revoked");
+            state.live.insert(name.to_owned());
+        }
         let pool = self.clone();
         let name = name.to_owned();
         tokio::spawn(async move {
@@ -257,6 +312,7 @@ impl Pool {
 
     /// Once admitted, work keeps its reservation even if the caller disconnects.
     pub async fn run(self: &Arc<Self>, class_name: &str, input: &[u8]) -> Result<Vec<u8>> {
+        anyhow::ensure!(self.pressure_ok(),"pressure guard unavailable");
         let mut class = self.classes.get(class_name).context("unsupported task class")?.clone();
         if self.physical_admission_min_free_mb.is_some() {
             anyhow::ensure!(bounded_cpu(&class),"physical admission requires bounded CPU and no swap");
@@ -276,6 +332,7 @@ impl Pool {
             let notified = self.changed.notified();
             let decision = {
                 let mut state = self.state.lock().unwrap();
+                anyhow::ensure!(self.pressure_ok(),"pressure guard unavailable");
                 match plan_admit(class_name, &class, &state.slots, self.budget) {
                     Admit::Use { name } => {
                         let slot = state.slots.iter_mut().find(|s| s.name == name).expect("planned slot");
@@ -308,7 +365,9 @@ impl Pool {
         drop(waiting);
         let pool = self.clone();
         let input = input.to_vec();
-        tokio::spawn(async move { pool.run_admitted(class, input, lease, evict, start).await }).await?
+        let result=tokio::spawn(async move { pool.run_admitted(class, input, lease, evict, start).await }).await?;
+        anyhow::ensure!(self.pressure_ok(),"pressure guard tripped");
+        result
     }
 
     async fn run_admitted(self: &Arc<Self>, class: JobClass, input: Vec<u8>, mut lease: Lease, evict: Vec<String>, start: bool) -> Result<Vec<u8>> {
@@ -397,12 +456,13 @@ pub struct Executors {
 }
 
 impl Executors {
-    pub fn new(argv: BTreeMap<String, Vec<String>>, jobs: BTreeMap<String, JobClass>, budget: Budget, min_free_mb: Option<u64>) -> Self {
-        let pool = (!jobs.is_empty()).then(|| match min_free_mb {
+    pub fn new(argv: BTreeMap<String, Vec<String>>, jobs: BTreeMap<String, JobClass>, budget: Budget, min_free_mb: Option<u64>, guard: Option<PressureGuard>) -> Result<Self> {
+        let mut pool = (!jobs.is_empty()).then(|| match min_free_mb {
             Some(floor)=>Pool::with_physical_admission(jobs,budget,std::env::var("MESH_DOCKER").unwrap_or_else(|_|"docker".into()),floor),
             None=>Pool::new(jobs,budget),
         });
-        Self { argv, pool }
+        if let Some(guard)=guard { Pool::set_pressure_guard(pool.as_mut().context("pressure guard requires job pool")?,guard)?; }
+        Ok(Self { argv, pool })
     }
 
     pub fn classes(&self) -> Vec<String> {
@@ -450,5 +510,44 @@ async fn drain(mut reply: reqwest::Response) -> bool {
             Ok(Some(c)) if c.len() <= left => left -= c.len(),
             _ => return false,
         }
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[tokio::test]
+    async fn pressure_trip_keeps_reservation_until_removal_is_confirmed() {
+        let dir=tempfile::tempdir().unwrap();
+        let docker=dir.path().join("docker");
+        std::fs::write(&docker,"#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&docker,std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pool=Pool::with_physical_admission(BTreeMap::new(),Budget::default(),docker.to_str().unwrap().into(),1);
+        pool.state.lock().unwrap().slots.push(Slot {class:"fixture".into(),name:"owned".into(),vram_mb:0,ram_mb:10,busy:1,last_used_ms:0,port:Some(1),removing:false});
+        pool.trip_pressure().await;
+        { let state=pool.state.lock().unwrap(); assert_eq!(state.slots.len(),1); assert!(state.slots[0].removing); }
+        assert!(!pool.pressure_ok());
+        std::fs::write(&docker,"#!/bin/sh\nexit 0\n").unwrap();
+        assert!(pool.remove_confirmed(&["owned".into()]).await);
+        assert!(pool.state.lock().unwrap().slots.is_empty());
+        assert!(!pool.pressure_ok());
+    }
+
+    #[tokio::test]
+    async fn pressure_trip_during_launch_retains_and_then_releases_reservation() {
+        let dir=tempfile::tempdir().unwrap(); let docker=dir.path().join("docker");
+        std::fs::write(&docker,format!("#!/bin/sh\ncase \"$1\" in image) echo sha256:{};; run) sleep 0.3; echo result;; rm) exit 0;; esac\n","a".repeat(64))).unwrap();
+        std::fs::set_permissions(&docker,std::fs::Permissions::from_mode(0o755)).unwrap();
+        let class=JobClass { image:format!("sha256:{}","a".repeat(64)),invoke:Invoke::Stdin {args:vec![]},vram_mb:0,ram_mb:1,idle_unload_s:1,concurrency:1,max_queue:1,startup_s:1,docker_args:vec!["--cpus".into(),"1".into(),"--memory-swap".into(),"1m".into()],env:BTreeMap::new() };
+        let mut pool=Pool::with_physical_admission(BTreeMap::from([("fixture".into(),class)]),Budget {vram_mb:0,ram_mb:2},docker.to_str().unwrap().into(),0);
+        Pool::set_pressure_guard(&mut pool,PressureGuard {min_available_mb:1,max_swap_used_mb:u64::MAX,max_memory_psi_avg10:100.0,interval_ms:100}).unwrap();
+        pool.verify_local_images().await;
+        let worker=pool.clone(); let call=tokio::spawn(async move {worker.run("fixture",b"x").await});
+        tokio::time::timeout(Duration::from_secs(3),async { while pool.state.lock().unwrap().live.is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+        pool.trip_pressure().await;
+        { let state=pool.state.lock().unwrap(); assert_eq!(state.slots.len(),1); assert!(state.slots[0].removing); }
+        assert!(call.await.unwrap().is_err());
+        tokio::time::timeout(Duration::from_secs(3),async { while !pool.state.lock().unwrap().slots.is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
     }
 }

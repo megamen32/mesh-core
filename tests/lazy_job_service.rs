@@ -110,6 +110,7 @@ fn embedding_scheduler_admits_and_reserves_selected_worker() -> anyhow::Result<(
         if i>0 {
             mesh["job_budget"]=serde_json::json!({"ram_mb":16,"vram_mb":0});
             mesh["physical_admission_min_free_mb"]=if i==1 {0u64.into()} else {u64::MAX.into()};
+            if i==1 { mesh["pressure_guard"]=serde_json::json!({"min_available_mb":1,"max_swap_used_mb":u64::MAX,"max_memory_psi_avg10":100.0,"interval_ms":100}); }
             mesh["jobs"]=serde_json::json!({"synthetic:embedding":{"image":format!("sha256:{}","a".repeat(64)),"ram_mb":1,"docker_args":["--cpus","1","--memory-swap","1m"],"invoke":{"kind":"stdin"}}});
         }
         let config=root.join(format!("mesh{i}.json")); std::fs::write(&config,serde_json::to_vec(&mesh)?)?;

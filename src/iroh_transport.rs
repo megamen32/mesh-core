@@ -70,6 +70,7 @@ pub struct Config {
     #[serde(default)]
     pub job_budget: JobBudget,
     pub physical_admission_min_free_mb: Option<u64>,
+    pub pressure_guard: Option<crate::container::PressureGuard>,
 }
 
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -102,6 +103,7 @@ impl Default for Config {
             jobs: std::collections::BTreeMap::new(),
             job_budget: JobBudget::default(),
             physical_admission_min_free_mb: None,
+            pressure_guard: None,
         }
     }
 }
@@ -352,7 +354,8 @@ impl MeshTransport {
             config.jobs.clone(),
             crate::jobs::Budget { vram_mb: config.job_budget.vram_mb, ram_mb: config.job_budget.ram_mb },
             config.physical_admission_min_free_mb,
-        ));
+            config.pressure_guard,
+        )?);
         let load_gossip = std::sync::Arc::new(crate::load_gossip::LoadGossip::new(
             endpoint.id(),
             config.peers.iter().map(|p| p.node_id).filter(|id| {
@@ -367,6 +370,7 @@ impl MeshTransport {
         if let Some(pool) = executors.pool.clone() {
             pool.cleanup_orphans().await;
             tokio::spawn(pool.clone().reap_loop());
+            tokio::spawn(pool.clone().pressure_loop());
             let gossip = load_gossip.clone();
             let executors = executors.clone();
             let period = Duration::from_secs(config.load_interval_secs.get());

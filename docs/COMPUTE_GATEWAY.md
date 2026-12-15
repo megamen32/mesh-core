@@ -58,6 +58,18 @@ other daemons or guarantee that unrelated workloads cannot consume RAM later.
 Use one isolated controller and an independently justified safety floor; it is
 not proof of Qwen's runtime footprint, readiness, or production-safe capacity.
 
+An isolated Linux pool may additionally configure `pressure_guard` with
+operator-chosen `min_available_mb`, `max_swap_used_mb`,
+`max_memory_psi_avg10` (the `full` average) and `interval_ms` (100–10000).
+The guard fails closed on missing metrics, insufficient free RAM, excess swap or
+pressure. A trip latches until the controller restarts, stops owned containers
+including in-flight work, and retains slot reservations until removal is
+confirmed. In-flight outcomes are unknown and must not be replayed blindly.
+The guard is an isolated workload stop, not a host-wide reservation: it cannot
+prevent unrelated processes consuming memory between samples. Use a single
+controller, approved mounts, explicit independent safety margins and a tested
+cleanup path; never turn it on for an existing shared pool without authorization.
+
 | Provider | Model IDs | POST routes | Provider readiness |
 |---|---|---|---|
 | Embeddings | `embedding-default`, `embedding-default-query` | `/v1/embeddings` | `/readyz` |

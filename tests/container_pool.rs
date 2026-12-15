@@ -3,6 +3,17 @@
 use mesh_core::{container::Pool, jobs::{Budget, Invoke, JobClass}};
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
+#[test]
+fn pressure_guard_fails_closed_on_missing_or_exceeded_metrics() {
+    use mesh_core::container::{PressureGuard,PressureSample};
+    let guard=PressureGuard { min_available_mb:100, max_swap_used_mb:50, max_memory_psi_avg10:1.0, interval_ms:1000 };
+    assert!(guard.allows(Some(PressureSample { available_mb:101,swap_used_mb:50,memory_psi_avg10:0.1 })));
+    assert!(!guard.allows(Some(PressureSample { available_mb:99,swap_used_mb:0,memory_psi_avg10:0.0 })));
+    assert!(!guard.allows(Some(PressureSample { available_mb:101,swap_used_mb:51,memory_psi_avg10:0.0 })));
+    assert!(!guard.allows(Some(PressureSample { available_mb:101,swap_used_mb:0,memory_psi_avg10:1.1 })));
+    assert!(!guard.allows(None));
+}
+
 fn class(vram: u64) -> JobClass {
     JobClass {
         image: "img".into(), invoke: Invoke::Stdin { args: vec![] }, vram_mb: vram, ram_mb: 0,
