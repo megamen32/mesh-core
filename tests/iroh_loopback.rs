@@ -3,6 +3,24 @@ use iroh::TransportAddr;
 use mesh_core::iroh_transport::{Config, MeshTransport};
 use tempfile::tempdir;
 
+// Fast Linux integration (~0.3s, budget 3s): a cancelled job must not orphan ffmpeg.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelling_executor_stops_descendants() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    let dir = tempdir()?;
+    let marker = dir.path().join("orphan");
+    let argv = ["sh".into(), "-c".into(),
+        "(sleep 0.3; touch \"$0\") & echo ready > \"$0.started\"; wait".into(),
+        marker.display().to_string()];
+    assert!(timeout(Duration::from_millis(150), mesh_core::iroh_transport::run_executor(&argv, b"")).await.is_err());
+    assert!(marker.with_extension("started").exists());
+    sleep(Duration::from_millis(300)).await;
+    assert!(!marker.exists(), "child outlived cancelled executor");
+    Ok(())
+}
+
 #[tokio::test]
 async fn ping_by_public_key_over_loopback() -> anyhow::Result<()> {
     let dir = tempdir()?;

@@ -10,6 +10,8 @@ socket must be dedicated to that principal because the scheduler sees its Unix U
 ```json
 {
   "listen": "127.0.0.1:0",
+  "max_request_bytes": 104857600,
+  "timeout_s": 300,
   "trusted_images": ["sha256:<approved digest>"],
   "routes": [{"manifest": "/absolute/provider.json", "endpoint": "127.0.0.1:PORT"}],
   "job_socket": "/absolute/private/compute.sock"
@@ -23,8 +25,12 @@ roster or `meshd`. Omit `job_socket` when only provider HTTP routes are needed.
 See [standalone portability](WORKLOAD_SPEC_V1.md#standalone-portability-and-http-compatibility). The
 gateway validates manifest pins, not the identity of the process behind a port.
 There is no direct fallback or replay. A missing reply or 502 after dispatch
-requires reconciliation. Requests are limited to 2 MiB, responses to 32 MiB,
-connections to 120 seconds. SIGTERM drains admitted connections.
+requires reconciliation. `max_request_bytes` bounds the complete HTTP body
+(including JSON/base64 or multipart overhead); `timeout_s` covers the inbound
+request and upstream connection. Both must be positive, defaulting to 100 MiB
+and 300 seconds. A timeout before headers returns 504; interrupted streams
+must be reconciled, never replayed automatically. Responses remain bounded to
+32 MiB. SIGTERM drains admitted connections.
 
 `GET /v1/models` lists unique configured model IDs without starting providers.
 Only declared methods and paths are forwarded. Overlapping bindings fail with

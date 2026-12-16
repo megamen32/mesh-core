@@ -65,7 +65,9 @@ remain outside the application protocol.
 
 The request carries the input as base64 bytes. A successful response carries
 result bytes, encoded as base64, and `served_by` identifies the node that ran
-the task. The only task input limit is 32 MiB. Deadlines are finite and
+the task. Configure `max_request_bytes` on scheduler and executor for decoded
+input (default 100 MiB); the HTTP gateway separately bounds encoded requests.
+`task_max_deadline_s` defaults to 300. Deadlines are finite and
 `max_attempts` bounds retries.
 
 Capability classes are advertised with load gossip in the existing

@@ -13,6 +13,10 @@ use tokio::{net::{TcpListener,TcpStream,UnixStream}, task::JoinSet, time::timeou
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddr,
+    #[serde(default = "default_request_bytes")]
+    max_request_bytes: usize,
+    #[serde(default = "default_timeout_s")]
+    timeout_s: u64,
     trusted_images: BTreeSet<String>,
     routes: Vec<Route>,
     #[serde(default)]
@@ -21,6 +25,8 @@ struct Config {
     #[serde(default)]
     embedding_task: Option<EmbeddingTask>,
 }
+fn default_request_bytes() -> usize { 100 << 20 }
+fn default_timeout_s() -> u64 { 300 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmbeddingTask { class: String, deadline_s: u64, #[serde(default)] preference_policy:Option<PreferencePolicy>, #[serde(default)] durable_preferences:bool }
@@ -34,6 +40,8 @@ struct Route { manifest: PathBuf, endpoint: SocketAddr }
 #[serde(deny_unknown_fields)]
 struct Adapter { bindings: Vec<Binding>, endpoint: SocketAddr }
 struct Gateway {
+    max_request_bytes: usize,
+    budget: Duration,
     auth: String,
     routes: Vec<Adapter>,
     catalog: Bytes,
@@ -48,9 +56,11 @@ fn reply(status:u16, body:Bytes)->Response<Body> {
 
 pub fn run(path:&Path)->Result<()> {
     let cfg:Config=serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(cfg.max_request_bytes > 0 && cfg.timeout_s > 0 && cfg.timeout_s.checked_mul(1000).is_some(), "invalid gateway limits");
+    let budget = Duration::from_secs(cfg.timeout_s);
     ensure!(cfg.listen.ip().is_loopback() && cfg.job_socket.as_ref().is_none_or(|p|p.is_absolute()),"invalid gateway address");
     if let Some(task)=&cfg.embedding_task {
-        ensure!(cfg.job_socket.is_some() && !task.class.is_empty() && task.class.len()<=256 && (1..=115).contains(&task.deadline_s),"invalid embedding task route");
+        ensure!(cfg.job_socket.is_some() && !task.class.is_empty() && task.class.len()<=256 && (1..=cfg.timeout_s).contains(&task.deadline_s),"invalid embedding task route");
         if let Some(policy)=&task.preference_policy {
             ensure!(policy.local_nodes.len()<=128 && policy.local_nodes.iter().all(|id|id.parse::<iroh::EndpointId>().is_ok()),"invalid local node policy");
         }
@@ -74,7 +84,7 @@ pub fn run(path:&Path)->Result<()> {
     }
     let data:Vec<_>=models.into_iter().map(|id|serde_json::json!({"id":id,"object":"model","created":0,"owned_by":"mesh-core"})).collect();
     let catalog=serde_json::to_vec(&serde_json::json!({"object":"list","data":data}))?.into();
-    let gateway=Arc::new(Gateway { auth:format!("Bearer {token}"),routes,catalog,jobs:cfg.job_socket,embedding_task:cfg.embedding_task });
+    let gateway=Arc::new(Gateway { max_request_bytes:cfg.max_request_bytes,budget,auth:format!("Bearer {token}"),routes,catalog,jobs:cfg.job_socket,embedding_task:cfg.embedding_task });
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
         let listener=TcpListener::bind(cfg.listen).await?;
         println!("{}",listener.local_addr()?);
@@ -88,12 +98,18 @@ pub fn run(path:&Path)->Result<()> {
                     let (socket,_)=accepted?;
                     let gateway=gateway.clone();
                     active.spawn(async move {
+                        let deadline=tokio::time::Instant::now()+budget;
                         let service=hyper::service::service_fn(move |r| {
                             let g=gateway.clone();
-                            async move { Ok::<_,Infallible>(handle(g,r).await.unwrap_or_else(|_|reply(502,Bytes::from_static(b"{\"error\":\"upstream_unknown\"}")))) }
+                            async move { Ok::<_,Infallible>(match tokio::time::timeout_at(deadline,handle(g,r)).await {
+                                Ok(Ok(response))=>response,
+                                Ok(Err(_))=>reply(502,Bytes::from_static(b"{\"error\":\"upstream_unknown\"}")),
+                                Err(_)=>reply(504,Bytes::from_static(b"{\"error\":\"gateway_timeout\"}")),
+                            }) }
                         });
                         let conn=hyper::server::conn::http1::Builder::new().keep_alive(false).max_buf_size(16384).serve_connection(TokioIo::new(socket),service);
-                        let _=timeout(Duration::from_secs(120),conn).await;
+                        // Allow the timeout response to flush after the request deadline.
+                        let _=tokio::time::timeout_at(deadline+Duration::from_secs(1),conn).await;
                     });
                 }
             }
@@ -111,6 +127,9 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
         return Ok(reply(401,Bytes::from_static(b"{}")));
     }
     let path=parts.uri.path_and_query().map_or("/",|p|p.as_str());
+    if parts.headers.get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n|n>g.max_request_bytes as u64) {
+        return Ok(reply(413,Bytes::from_static(b"{\"error\":\"request_too_large\"}")));
+    }
     let method=parts.method.as_str();
     if parts.headers.contains_key("x-mesh-preferences") && !(method=="POST" && (path=="/v1/embeddings" || path=="/v1/jobs")) {
         return Ok(reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")));
@@ -136,7 +155,7 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     if method=="POST" && (path=="/v1/embeddings" || path=="/v1/jobs") {
         let is_job=path=="/v1/jobs";
         if is_job && g.jobs.is_some() {
-            let Ok(data)=Limited::new(body,2*1024*1024).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
+            let Ok(data)=Limited::new(body,g.max_request_bytes).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
             let mut data:serde_json::Value=match serde_json::from_slice(&data.to_bytes()) {Ok(v)=>v,Err(_)=>return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_job\"}")))};
             let Some(object)=data.as_object_mut() else {return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_job\"}")));};
             if ["warm_only","allowed_nodes","latency_budget_ms"].iter().any(|k|object.contains_key(*k)) {return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_job\"}")));}
@@ -170,7 +189,7 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
             }
             let bytes=serde_json::to_vec(&data)?;
             let out=Request::builder().method("POST").uri("/v1/jobs").header(header::HOST,"localhost").header(header::CONTENT_TYPE,"application/json").header(header::CONTENT_LENGTH,bytes.len()).header(header::CONNECTION,"close").body(Full::new(Bytes::from(bytes)))?;
-            let response=send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out).await?;
+            let response=send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out,g.budget).await?;
             let mut result=Response::builder().status(response.status());for name in [header::CONTENT_TYPE,header::CONTENT_LENGTH,header::LOCATION] {if let Some(v)=response.headers().get(&name){result=result.header(name,v);}}
             return Ok(result.body(Limited::new(response.into_body(),32*1024*1024).boxed_unsync())?);
         }
@@ -213,7 +232,7 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
             }
             if allowed_nodes.is_some_and(Vec::is_empty) {return Ok(reply(503,Bytes::from_static(b"{\"error\":\"no_available_executor\"}")));}
             let operation=async {
-            let Ok(data)=Limited::new(body,2*1024*1024).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
+            let Ok(data)=Limited::new(body,g.max_request_bytes).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
             let mut id=[0;16]; getrandom::fill(&mut id)?;
             let deadline_s=latency_ms.map_or(task.deadline_s,|ms|ms.div_ceil(1000));
             let mut envelope=serde_json::json!({"task":{"task_id":data_encoding::HEXLOWER.encode(&id),"class":task.class,"deadline_s":deadline_s,"max_attempts":1},"input_base64":data_encoding::BASE64.encode(&data.to_bytes()),"mode":"mesh"});
@@ -221,7 +240,7 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
             if let Some(ids)=allowed_nodes {envelope["allowed_nodes"]=serde_json::json!(ids);}
             let request=serde_json::to_vec(&envelope)?;
             let out=Request::builder().method("POST").uri("/v1/task/run").header(header::HOST,"localhost").header(header::CONTENT_TYPE,"application/json").header(header::CONTENT_LENGTH,request.len()).header(header::CONNECTION,"close").body(Full::new(Bytes::from(request)))?;
-            let response=send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out).await?;
+            let response=send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out,g.budget).await?;
             if !response.status().is_success() { return Ok(reply(502,Bytes::from_static(b"{\"error\":\"scheduler_unknown\"}"))); }
             let result=Limited::new(response.into_body(),44*1024*1024).collect().await.map_err(|e|anyhow::anyhow!("scheduler response: {e}"))?.to_bytes();
             let value:serde_json::Value=serde_json::from_slice(&result)?;
@@ -249,7 +268,7 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
         if routes.next().is_some() { return Ok(reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}"))); }
         Some(adapter.endpoint)
     };
-    let Ok(data)=Limited::new(body,2*1024*1024).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
+    let Ok(data)=Limited::new(body,g.max_request_bytes).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
     let data=data.to_bytes();
     let mut out=Request::builder().method(parts.method).uri(path).header(header::HOST,endpoint.map_or_else(||"localhost".into(),|a|a.to_string())).header(header::CONTENT_LENGTH,data.len()).header(header::CONNECTION,"close");
     for name in [header::CONTENT_TYPE,header::HeaderName::from_static("last-event-id")] {
@@ -257,8 +276,8 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     }
     let out=out.body(Full::new(data))?;
     let response=match endpoint {
-        Some(addr)=>send(TcpStream::connect(addr).await?,out).await?,
-        None=>send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out).await?,
+        Some(addr)=>send(TcpStream::connect(addr).await?,out,g.budget).await?,
+        None=>send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out,g.budget).await?,
     };
     let mut result=Response::builder().status(response.status());
     for name in [header::CONTENT_TYPE,header::CONTENT_LENGTH,header::CONTENT_DISPOSITION,header::LOCATION,header::CACHE_CONTROL] {
@@ -267,8 +286,8 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     Ok(result.body(Limited::new(response.into_body(),32*1024*1024).boxed_unsync())?)
 }
 
-async fn send<S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Send+'static>(socket:S,req:Request<Full<Bytes>>)->Result<Response<Incoming>> {
+async fn send<S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Send+'static>(socket:S,req:Request<Full<Bytes>>,budget:Duration)->Result<Response<Incoming>> {
     let (mut sender,conn)=hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
-    tokio::spawn(async move { let _=timeout(Duration::from_secs(120),conn).await; });
+    tokio::spawn(async move { let _=timeout(budget,conn).await; });
     Ok(sender.send_request(req).await?)
 }

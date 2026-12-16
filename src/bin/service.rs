@@ -11,7 +11,8 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, 
 use mesh_core::iroh_transport::{run_executor, MeshTransport, TaskDispatchError};
 use mesh_core::jobs::{order_candidates, Candidate};
 
-const MAX_TASK_INPUT: usize = 32 * 1024 * 1024;
+const MAX_TASK_RESULT: usize = 32 * 1024 * 1024;
+fn default_request_bytes() -> usize { 100 << 20 }
 
 #[derive(Clone, Deserialize, Serialize)]
 struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode, #[serde(default)] warm_only:bool, #[serde(default)] allowed_nodes:Option<Vec<String>> }
@@ -19,6 +20,8 @@ struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode, #[s
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
 #[derive(Deserialize)]
 struct ExecutorConfig {
+    #[serde(default = "default_request_bytes")]
+    max_request_bytes: usize,
     #[serde(default)]
     executors: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default = "default_first_response_ms")]
@@ -54,7 +57,7 @@ impl Default for JobResponseMode { fn default() -> Self { Self::Async } }
 #[derive(Deserialize)]
 struct JobSubmit { task: RunTaskSpec, input_base64:String, mode:Mode, #[serde(default)] response:JobResponseMode, #[serde(default)] warm_only:bool, #[serde(default)] allowed_nodes:Option<Vec<String>>, #[serde(default)] latency_budget_ms:Option<u64> }
 
-fn default_max_deadline_s() -> u64 { 30 }
+fn default_max_deadline_s() -> u64 { 300 }
 /// Node that last completed each class: repeats stay there while it serves.
 type Sticky = Mutex<std::collections::HashMap<String, String>>;
 
@@ -64,6 +67,7 @@ fn default_cooldown_ms() -> u32 { 30_000 }
 impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
+            max_request_bytes: default_request_bytes(),
             executors: Default::default(),
             task_first_response_ms: default_first_response_ms(),
             task_cooldown_ms: default_cooldown_ms(),
@@ -263,7 +267,7 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
     }
     anyhow::ensure!(method == "POST", "unsupported method");
     let length = length.ok_or_else(|| anyhow!("content length required"))?;
-    let limit = if path == "/v1/task/run" || path == "/v1/jobs" { MAX_TASK_INPUT / 3 * 4 + 64 * 1024 } else { 128 * 1024 };
+    let limit = if path == "/v1/task/run" || path == "/v1/jobs" { config.max_request_bytes.div_ceil(3) * 4 + 64 * 1024 } else { 128 * 1024 };
     if length > limit || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
     if path == "/v1/jobs" {
@@ -342,7 +346,7 @@ async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<Exe
     let Some(lazy) = config.lazy.clone() else { return response(stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
     let submit:JobSubmit = match serde_json::from_slice(body) { Ok(v) => v, Err(_) => return response(stream,"400 Bad Request",json!({"error":"invalid_job"})).await };
     let Some(policy) = config.job_policies.get(&submit.task.class).cloned() else { return response(stream,"403 Forbidden",json!({"error":"operation_not_allowed"})).await; };
-    if submit.task.task_id.is_empty() || submit.task.task_id.len() > 512 || submit.task.deadline_s == 0 || data_encoding::BASE64.decode(submit.input_base64.as_bytes()).map_or(true,|v| v.len()>MAX_TASK_INPUT) {
+    if submit.task.task_id.is_empty() || submit.task.task_id.len() > 512 || submit.task.deadline_s == 0 || data_encoding::BASE64.decode(submit.input_base64.as_bytes()).map_or(true,|v| v.len()>config.max_request_bytes) {
         return response(stream,"400 Bad Request",json!({"error":"invalid_job"})).await;
     }
     if submit.latency_budget_ms==Some(0) || submit.allowed_nodes.as_ref().is_some_and(|ids|ids.len()>128 || ids.iter().any(|id|id.parse::<iroh::EndpointId>().is_err())) || (submit.allowed_nodes.is_some() && submit.mode!=Mode::Mesh) {return response(stream,"400 Bad Request",json!({"error":"invalid_job_constraints"})).await;}
@@ -445,8 +449,8 @@ async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<Exe
 async fn response(stream: &mut UnixStream, status:&str, value:Value) -> Result<()> {
     let mut body = serde_json::to_vec(&value)?;
     let mut status = status;
-    // Task results may be as large as task inputs; everything else stays small.
-    if body.len() > MAX_TASK_INPUT / 3 * 4 + 64 * 1024 || (body.len() > 1024 * 1024 && value.get("result_base64").is_none() && value.get("result").is_none()) {
+    // Result limits are independent of operator-configured input limits.
+    if body.len() > MAX_TASK_RESULT / 3 * 4 + 64 * 1024 || (body.len() > 1024 * 1024 && value.get("result_base64").is_none() && value.get("result").is_none()) {
         status = "200 OK";
         body = serde_json::to_vec(&json!({"status":"failed","error":"result too large"}))?;
     }
@@ -474,7 +478,7 @@ async fn run_task(
     if request.allowed_nodes.as_ref().is_some_and(|nodes|nodes.len()>128 || nodes.iter().any(|id|id.parse::<iroh::EndpointId>().is_err())) { return None; }
     if request.allowed_nodes.is_some() && request.mode!=Mode::Mesh { return None; }
     let input = data_encoding::BASE64.decode(request.input_base64.as_bytes()).ok()?;
-    if input.len() > MAX_TASK_INPUT { return Some(Err(anyhow!("task input too large"))); }
+    if input.len() > config.max_request_bytes { return Some(Err(anyhow!("task input too large"))); }
     let deadline = tokio::time::Instant::now()
         + Duration::from_secs(task.deadline_s.min(config.task_max_deadline_s));
     let cooldown = Duration::from_millis(config.task_cooldown_ms.into());
@@ -606,6 +610,7 @@ pub fn meshd() -> Result<()> {
 }
 
 fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_transport::Config>, leader:bool) -> Result<()> {
+    anyhow::ensure!(config.max_request_bytes > 0 && config.max_request_bytes <= (usize::MAX-65536)/4 && config.task_max_deadline_s > 0 && config.task_max_deadline_s.checked_mul(1000).is_some(), "invalid task limits");
     if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
     let catalog_policy=mesh_core::workload::Policy { trusted_images:config.catalog_trusted_images.clone() };
     for path in &config.catalog_manifests {
@@ -643,6 +648,7 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         let view = Arc::new(Mutex::new(Value::Null));
         let transport = Arc::new(match mesh {
             Some(mut mesh_config) => {
+                mesh_config.max_request_bytes = config.max_request_bytes;
                 mesh_config.executors = config.executors.clone();
                 let transport = Arc::new(MeshTransport::start(mesh_config).await?);
                 eprintln!("node_id={}", transport.node_id());

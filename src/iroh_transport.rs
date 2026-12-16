@@ -45,6 +45,7 @@ pub struct Peer {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub max_request_bytes: usize,
     pub relay_policy: Option<Vec<crate::roster::Relay>>,
     pub services: std::collections::BTreeMap<String, PathBuf>,
     #[cfg(unix)]
@@ -84,6 +85,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             relay_policy: None,
+            max_request_bytes: 100 << 20,
             services: Default::default(),
             #[cfg(unix)]
             workload_services: Default::default(),
@@ -383,8 +385,10 @@ impl MeshTransport {
                 }
             });
         }
+        ensure!(config.max_request_bytes > 0 && config.max_request_bytes <= (usize::MAX-65536)/4, "invalid request limit");
         let accept = tokio::spawn(accept_loop(
             endpoint.clone(),
+            config.max_request_bytes,
             load_gossip.clone(),
             rx,
             started,
@@ -815,6 +819,7 @@ fn set_public_lookup(ep: &Endpoint, enabled: bool) {
 
 async fn accept_loop(
     ep: Endpoint,
+    max_request_bytes: usize,
     gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     status: watch::Receiver<Status>,
     started: Instant,
@@ -875,8 +880,10 @@ async fn accept_loop(
                     }
                     if frame[0] == TASK {
                         ensure!(task_peers.contains(&conn.remote_id()), "unlisted task caller");
-                        let request = recv.read_to_end(TASK_WIRE_LIMIT).await?;
+                        // A JSON byte array takes at most four bytes per input byte.
+                        let request = recv.read_to_end(4 * max_request_bytes + 65536).await?;
                         let request: TaskWire = serde_json::from_slice(&request)?;
+                        ensure!(request.input.len() <= max_request_bytes, "task input too large");
                         // JSON whitespace acknowledges receipt without changing the reply format.
                         send.write_all(b" ").await?;
                         // Stop waiting (and give up the queue position) once the caller
@@ -923,20 +930,41 @@ fn worker_deadline(deadline_ms: Option<u64>) -> Duration {
 #[derive(serde::Deserialize, serde::Serialize)]
 struct TaskWireReply { task_id: String, result: Vec<u8> }
 
+// Cancelling wait_with_output must also stop descendants holding the output pipe.
+#[cfg(unix)]
+struct ExecutorGroup(i32);
+
+#[cfg(unix)]
+impl Drop for ExecutorGroup {
+    fn drop(&mut self) {
+        if self.0 > 1 {
+            // SAFETY: process_group(0) below gives this child its own group.
+            unsafe { libc::killpg(self.0, libc::SIGKILL); }
+        }
+    }
+}
+
 pub async fn run_executor(argv: &[String], input: &[u8]) -> Result<Vec<u8>> {
     let command = argv.first().context("empty executor")?;
-    let mut child = tokio::process::Command::new(command)
+    let mut process = tokio::process::Command::new(command);
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process
         .args(&argv[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    #[cfg(unix)]
+    let mut group = ExecutorGroup(child.id().context("missing executor pid")? as i32);
     let mut stdin = child.stdin.take().context("executor stdin")?;
     let (_, output) = tokio::try_join!(
         async move { stdin.write_all(input).await },
         child.wait_with_output(),
     )?;
     anyhow::ensure!(output.status.success(), "executor failed");
+    #[cfg(unix)]
+    { group.0 = 0; }
     Ok(output.stdout)
 }
 
