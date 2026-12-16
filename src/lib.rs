@@ -11,6 +11,8 @@ pub mod progress_priors;
 pub mod lazy_jobs;
 #[cfg(feature = "service")]
 pub mod gateway;
+#[cfg(all(unix, feature = "service"))]
+pub mod ollama;
 #[cfg(feature = "service")]
 pub mod ocr_worker;
 #[cfg(feature = "transport-iroh")]

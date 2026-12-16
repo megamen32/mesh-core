@@ -574,6 +574,12 @@ fn task_response(result: &[u8], served_by: &str) -> Result<Value> {
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode=args.next();
+    #[cfg(unix)]
+    if mode.as_deref()==Some("--ollama") {
+        let path=args.next().context("Ollama config required")?;
+        anyhow::ensure!(args.next().is_none(),"unexpected Ollama argument");
+        return mesh_core::ollama::run(std::path::Path::new(&path));
+    }
     if mode.as_deref()==Some("--ocr-worker") {
         let endpoint=args.next().context("OCR endpoint required")?.parse()?;
         anyhow::ensure!(args.next().is_none(),"unexpected OCR argument");

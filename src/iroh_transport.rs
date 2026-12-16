@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
+#[cfg(all(unix,feature="service"))]
+use std::sync::Arc;
 use tokio::{
     io::AsyncWriteExt,
     task::JoinHandle,
@@ -29,6 +31,8 @@ pub const BULK: u8 = 3;
 pub const TASK: u8 = 4;
 #[cfg(unix)]
 pub const WORKLOAD_STREAM: u8 = 5;
+#[cfg(all(unix,feature="service"))]
+pub const OLLAMA: u8 = 6;
 const ATTEMPT: Duration = Duration::from_secs(10);
 
 #[cfg(target_os = "android")]
@@ -45,6 +49,9 @@ pub struct Peer {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[cfg(all(unix,feature="service"))]
+    #[serde(skip)]
+    pub ollama: Option<Arc<crate::ollama::Runtime>>,
     pub max_request_bytes: usize,
     pub relay_policy: Option<Vec<crate::roster::Relay>>,
     pub services: std::collections::BTreeMap<String, PathBuf>,
@@ -85,6 +92,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             relay_policy: None,
+            #[cfg(all(unix,feature="service"))]
+            ollama: None,
             max_request_bytes: 100 << 20,
             services: Default::default(),
             #[cfg(unix)]
@@ -388,6 +397,8 @@ impl MeshTransport {
         ensure!(config.max_request_bytes > 0 && config.max_request_bytes <= (usize::MAX-65536)/4, "invalid request limit");
         let accept = tokio::spawn(accept_loop(
             endpoint.clone(),
+            #[cfg(all(unix,feature="service"))]
+            config.ollama.clone(),
             config.max_request_bytes,
             load_gossip.clone(),
             rx,
@@ -819,6 +830,8 @@ fn set_public_lookup(ep: &Endpoint, enabled: bool) {
 
 async fn accept_loop(
     ep: Endpoint,
+    #[cfg(all(unix,feature="service"))]
+    ollama: Option<Arc<crate::ollama::Runtime>>,
     max_request_bytes: usize,
     gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     status: watch::Receiver<Status>,
@@ -830,6 +843,8 @@ async fn accept_loop(
     task_peers: std::sync::Arc<std::collections::BTreeSet<EndpointId>>,
 ) {
     while let Some(incoming) = ep.accept().await {
+        #[cfg(all(unix,feature="service"))]
+        let ollama = ollama.clone();
         let task_peers = task_peers.clone();
         let gossip = gossip.clone();
         let status = status.clone();
@@ -840,6 +855,8 @@ async fn accept_loop(
         tokio::spawn(async move {
             let conn = incoming.await?;
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                #[cfg(all(unix,feature="service"))]
+                let ollama = ollama.clone();
                 let gossip = gossip.clone();
                 let conn = conn.clone();
                 let services = services.clone();
@@ -852,6 +869,11 @@ async fn accept_loop(
                 tokio::spawn(async move {
                     let mut frame = [0; 9];
                     recv.read_exact(&mut frame[..1]).await?;
+                    #[cfg(all(unix,feature="service"))]
+                    if frame[0] == OLLAMA {
+                        ensure!(task_peers.contains(&conn.remote_id()), "unlisted inference peer");
+                        return ollama.context("inference disabled")?.serve(tokio::io::join(recv, send), None).await;
+                    }
                     #[cfg(unix)]
                     if frame[0] == WORKLOAD_STREAM {
                         crate::workload_stream::serve(conn.remote_id(), &task_peers, &workload_services, send, recv).await?;

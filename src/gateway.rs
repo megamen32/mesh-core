@@ -286,7 +286,7 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     Ok(result.body(Limited::new(response.into_body(),32*1024*1024).boxed_unsync())?)
 }
 
-async fn send<S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Send+'static>(socket:S,req:Request<Full<Bytes>>,budget:Duration)->Result<Response<Incoming>> {
+pub(crate) async fn send<S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Send+'static>(socket:S,req:Request<Full<Bytes>>,budget:Duration)->Result<Response<Incoming>> {
     let (mut sender,conn)=hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
     tokio::spawn(async move { let _=timeout(budget,conn).await; });
     Ok(sender.send_request(req).await?)
