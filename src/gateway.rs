@@ -6,7 +6,7 @@ use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
 use hyper::{body::{Bytes, Incoming}, header, Request, Response};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use std::{collections::BTreeSet, convert::Infallible, net::SocketAddr, path::{Path,PathBuf}, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, convert::Infallible, net::SocketAddr, path::{Path,PathBuf}, sync::Arc, time::{Duration,SystemTime,UNIX_EPOCH}, pin::Pin, task::{Context,Poll}};
 use tokio::{net::{TcpListener,TcpStream,UnixStream}, task::JoinSet, time::timeout};
 
 #[derive(Deserialize)]
@@ -99,10 +99,12 @@ pub fn run(path:&Path)->Result<()> {
                     let gateway=gateway.clone();
                     active.spawn(async move {
                         let deadline=tokio::time::Instant::now()+budget;
+                        let deadline_ms=(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()+budget).as_millis();
                         let service=hyper::service::service_fn(move |r| {
                             let g=gateway.clone();
-                            async move { Ok::<_,Infallible>(match tokio::time::timeout_at(deadline,handle(g,r)).await {
+                            async move { Ok::<_,Infallible>(match tokio::time::timeout_at(deadline,handle(g,r,deadline,deadline_ms)).await {
                                 Ok(Ok(response))=>response,
+                                Ok(Err(_)) if tokio::time::Instant::now()>=deadline=>reply(504,Bytes::from_static(b"{\"error\":\"gateway_timeout\"}")),
                                 Ok(Err(_))=>reply(502,Bytes::from_static(b"{\"error\":\"upstream_unknown\"}")),
                                 Err(_)=>reply(504,Bytes::from_static(b"{\"error\":\"gateway_timeout\"}")),
                             }) }
@@ -120,7 +122,7 @@ pub fn run(path:&Path)->Result<()> {
     })
 }
 
-async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
+async fn handle(g:Arc<Gateway>,req:Request<Incoming>,deadline:tokio::time::Instant,deadline_ms:u128)->Result<Response<Body>> {
     let accepted=tokio::time::Instant::now();
     let (parts,body)=req.into_parts();
     if parts.headers.get_all(header::AUTHORIZATION).iter().count()!=1 || parts.headers[header::AUTHORIZATION].as_bytes()!=g.auth.as_bytes() {
@@ -270,20 +272,39 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>)->Result<Response<Body>> {
     };
     let Ok(data)=Limited::new(body,g.max_request_bytes).collect().await else {return Ok(reply(413,Bytes::from_static(b"{}")));};
     let data=data.to_bytes();
-    let mut out=Request::builder().method(parts.method).uri(path).header(header::HOST,endpoint.map_or_else(||"localhost".into(),|a|a.to_string())).header(header::CONTENT_LENGTH,data.len()).header(header::CONNECTION,"close");
+    let mut out=Request::builder().method(parts.method).uri(path).header(header::HOST,endpoint.map_or_else(||"localhost".into(),|a|a.to_string())).header(header::CONTENT_LENGTH,data.len()).header(header::CONNECTION,"close").header("x-mesh-deadline-unix-ms",deadline_ms.to_string());
     for name in [header::CONTENT_TYPE,header::HeaderName::from_static("last-event-id")] {
         if let Some(value)=parts.headers.get(&name) { out=out.header(name,value); }
     }
     let out=out.body(Full::new(data))?;
     let response=match endpoint {
-        Some(addr)=>send(TcpStream::connect(addr).await?,out,g.budget).await?,
-        None=>send(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out,g.budget).await?,
+        Some(addr)=>send_cancellable(TcpStream::connect(addr).await?,out,deadline).await?,
+        None=>send_cancellable(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out,deadline).await?,
     };
     let mut result=Response::builder().status(response.status());
     for name in [header::CONTENT_TYPE,header::CONTENT_LENGTH,header::CONTENT_DISPOSITION,header::LOCATION,header::CACHE_CONTROL] {
         if let Some(value)=response.headers().get(&name) { result=result.header(name,value); }
     }
     Ok(result.body(Limited::new(response.into_body(),32*1024*1024).boxed_unsync())?)
+}
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
+struct UpstreamBody { inner: Incoming, _task: AbortOnDrop }
+impl hyper::body::Body for UpstreamBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+    fn poll_frame(mut self:Pin<&mut Self>, cx:&mut Context<'_>)->Poll<Option<Result<hyper::body::Frame<Bytes>,hyper::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+    fn is_end_stream(&self)->bool { self.inner.is_end_stream() }
+    fn size_hint(&self)->hyper::body::SizeHint { self.inner.size_hint() }
+}
+async fn send_cancellable<S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Send+'static>(socket:S,req:Request<Full<Bytes>>,deadline:tokio::time::Instant)->Result<Response<UpstreamBody>> {
+    let (mut sender,conn)=hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
+    let task=AbortOnDrop(tokio::spawn(async move { let _=tokio::time::timeout_at(deadline,conn).await; }));
+    let response=sender.send_request(req).await?;
+    let (parts,inner)=response.into_parts();
+    Ok(Response::from_parts(parts,UpstreamBody { inner, _task:task }))
 }
 
 pub(crate) async fn send<S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Send+'static>(socket:S,req:Request<Full<Bytes>>,budget:Duration)->Result<Response<Incoming>> {

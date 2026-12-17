@@ -32,6 +32,15 @@ and 300 seconds. A timeout before headers returns 504; interrupted streams
 must be reconciled, never replayed automatically. Responses remain bounded to
 32 MiB. SIGTERM drains admitted connections.
 
+For forwarded HTTP adapter requests, the gateway sets
+`X-Mesh-Deadline-Unix-Ms` to the absolute deadline as decimal Unix epoch
+milliseconds. The deadline is set by the gateway, not taken from the caller.
+Adapters can use it to stop queued work; adapters that ignore it continue to
+receive the existing gateway timeout. A disconnected caller or expired
+deadline closes the corresponding upstream connection. This does not prove
+that work already started by an adapter has stopped; adapters must propagate
+cancellation to their own workers.
+
 `GET /v1/models` lists unique configured model IDs without starting providers.
 Only declared methods and paths are forwarded. Overlapping bindings fail with
 409; use separate routing scopes until model/modality routing is implemented.
