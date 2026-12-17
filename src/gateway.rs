@@ -1,4 +1,6 @@
 //! Single-principal compute ingress. Network adapters are fixed by the operator.
+#[path = "stt_placement.rs"]
+mod stt_placement;
 use crate::workload::{binding_matches, parse_manifest, Policy};
 use crate::workload_stream::Binding;
 use anyhow::{ensure, Result};
@@ -13,6 +15,8 @@ use tokio::{net::{TcpListener,TcpStream,UnixStream}, task::JoinSet, time::timeou
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddr,
+    #[serde(default)]
+    stt_nodes: Vec<stt_placement::Node>,
     #[serde(default = "default_request_bytes")]
     max_request_bytes: usize,
     #[serde(default = "default_timeout_s")]
@@ -47,6 +51,8 @@ struct Gateway {
     catalog: Bytes,
     jobs: Option<PathBuf>,
     embedding_task: Option<EmbeddingTask>,
+    stt_nodes: Vec<stt_placement::Node>,
+    stt_state: Arc<tokio::sync::Mutex<stt_placement::State>>,
 }
 type Body = UnsyncBoxBody<Bytes,Box<dyn std::error::Error + Send + Sync>>;
 fn reply(status:u16, body:Bytes)->Response<Body> {
@@ -56,6 +62,7 @@ fn reply(status:u16, body:Bytes)->Response<Body> {
 
 pub fn run(path:&Path)->Result<()> {
     let cfg:Config=serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(stt_placement::validate_nodes(&cfg.stt_nodes), "invalid STT nodes");
     ensure!(cfg.max_request_bytes > 0 && cfg.timeout_s > 0 && cfg.timeout_s.checked_mul(1000).is_some(), "invalid gateway limits");
     let budget = Duration::from_secs(cfg.timeout_s);
     ensure!(cfg.listen.ip().is_loopback() && cfg.job_socket.as_ref().is_none_or(|p|p.is_absolute()),"invalid gateway address");
@@ -84,7 +91,7 @@ pub fn run(path:&Path)->Result<()> {
     }
     let data:Vec<_>=models.into_iter().map(|id|serde_json::json!({"id":id,"object":"model","created":0,"owned_by":"mesh-core"})).collect();
     let catalog=serde_json::to_vec(&serde_json::json!({"object":"list","data":data}))?.into();
-    let gateway=Arc::new(Gateway { max_request_bytes:cfg.max_request_bytes,budget,auth:format!("Bearer {token}"),routes,catalog,jobs:cfg.job_socket,embedding_task:cfg.embedding_task });
+    let gateway=Arc::new(Gateway { max_request_bytes:cfg.max_request_bytes,budget,auth:format!("Bearer {token}"),routes,catalog,jobs:cfg.job_socket,embedding_task:cfg.embedding_task,stt_nodes:cfg.stt_nodes,stt_state:Arc::new(tokio::sync::Mutex::new(stt_placement::State::default())) });
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
         let listener=TcpListener::bind(cfg.listen).await?;
         println!("{}",listener.local_addr()?);
@@ -262,10 +269,18 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>,deadline:tokio::time::Insta
             } else { operation.await };
         }
     }
+    let stt=if method=="POST" && path=="/v1/audio/transcriptions" && !g.stt_nodes.is_empty() && parts.headers.get_all("x-mesh-stt-group").iter().count()==1 && parts.headers.get_all("x-mesh-stt-stage").iter().count()==1 {
+        parts.headers.get("x-mesh-stt-group").and_then(|v|v.to_str().ok()).and_then(|group| parts.headers.get("x-mesh-stt-stage").and_then(|v|v.to_str().ok()).and_then(|stage|stt_placement::request_stage(group,stage).map(|stage|(group,stage))))
+    } else {None};
     let job=matches!((method,path),("POST","/v1/jobs")) || method=="GET" &&
         ["/v1/jobs/{id}","/v1/jobs/{id}/events","/v1/priors"].iter().any(|p|binding_matches(p,path));
     let mut routes=g.routes.iter().filter(|a|a.bindings.iter().any(|b|b.method==method && binding_matches(&b.path,path)));
-    let endpoint=if job && g.jobs.is_some() { None } else {
+    let mut hold=None;
+    let endpoint=if let Some((group,stage))=stt {
+        let (endpoint,lease)=stt_placement::acquire(&g.stt_nodes,g.stt_state.clone(),group,stage,deadline).await?;
+        hold=Some(lease);
+        Some(endpoint)
+    } else if job && g.jobs.is_some() { None } else {
         let Some(adapter)=routes.next() else { return Ok(reply(403,Bytes::from_static(b"{}"))); };
         if routes.next().is_some() { return Ok(reply(409,Bytes::from_static(b"{\"error\":\"ambiguous_route\"}"))); }
         Some(adapter.endpoint)
@@ -277,10 +292,11 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>,deadline:tokio::time::Insta
         if let Some(value)=parts.headers.get(&name) { out=out.header(name,value); }
     }
     let out=out.body(Full::new(data))?;
-    let response=match endpoint {
+    let mut response=match endpoint {
         Some(addr)=>send_cancellable(TcpStream::connect(addr).await?,out,deadline).await?,
         None=>send_cancellable(UnixStream::connect(g.jobs.as_ref().unwrap()).await?,out,deadline).await?,
     };
+    response.body_mut()._hold=hold;
     let mut result=Response::builder().status(response.status());
     for name in [header::CONTENT_TYPE,header::CONTENT_LENGTH,header::CONTENT_DISPOSITION,header::LOCATION,header::CACHE_CONTROL] {
         if let Some(value)=response.headers().get(&name) { result=result.header(name,value); }
@@ -289,7 +305,7 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>,deadline:tokio::time::Insta
 }
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
-struct UpstreamBody { inner: Incoming, _task: AbortOnDrop }
+struct UpstreamBody { inner: Incoming, _task: AbortOnDrop, _hold: Option<stt_placement::Hold> }
 impl hyper::body::Body for UpstreamBody {
     type Data = Bytes;
     type Error = hyper::Error;
@@ -304,7 +320,7 @@ async fn send_cancellable<S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Sen
     let task=AbortOnDrop(tokio::spawn(async move { let _=tokio::time::timeout_at(deadline,conn).await; }));
     let response=sender.send_request(req).await?;
     let (parts,inner)=response.into_parts();
-    Ok(Response::from_parts(parts,UpstreamBody { inner, _task:task }))
+    Ok(Response::from_parts(parts,UpstreamBody { inner, _task:task, _hold:None }))
 }
 
 pub(crate) async fn send<S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Send+'static>(socket:S,req:Request<Full<Bytes>>,budget:Duration)->Result<Response<Incoming>> {

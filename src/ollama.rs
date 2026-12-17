@@ -1,4 +1,6 @@
 //! Native Ollama HTTP on the edge; one authenticated QUIC stream per remote call.
+#[path = "ollama_guard.rs"]
+mod ollama_guard;
 use crate::{
     gateway::send,
     iroh_transport::{Config, MeshTransport, OLLAMA},
@@ -79,6 +81,7 @@ struct Model {
 #[derive(Deserialize)]
 struct Settings {
     listen: Option<SocketAddr>,
+    stt_guard: Option<SocketAddr>,
     upstream: SocketAddr,
     broker: Option<SocketAddr>,
     models: BTreeMap<String, Model>,
@@ -92,6 +95,7 @@ pub struct Runtime {
     client: reqwest::Client,
     busy: AtomicU32,
     lane: Arc<Semaphore>,
+    gate: Arc<ollama_guard::Gate>,
 }
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 fn error(code: u16, reason: &str) -> Response<Body> {
@@ -228,6 +232,7 @@ impl Runtime {
         name: String,
         need: u64,
         lost: Arc<tokio::sync::Notify>,
+        admission: ollama_guard::Ticket,
     ) -> Result<oneshot::Sender<()>> {
         let lane = self.lane.clone().try_acquire_owned()?;
         let broker = self.cfg.broker.context("missing GPU broker")?;
@@ -245,6 +250,7 @@ impl Runtime {
         let rt = self.clone();
         tokio::spawn(async move {
             let _lane = lane;
+            let _admission = admission;
             loop {
                 let beat = rt
                     .post(
@@ -321,6 +327,7 @@ impl Runtime {
         let name = canonical(input["model"].as_str().unwrap_or_default());
         let model = self.cfg.models.get(&name);
         let mut lease = None;
+        let mut admission = None;
         let mut count = false;
         if let Some(mesh) = mesh {
             if let Some(model) = model {
@@ -385,7 +392,8 @@ impl Runtime {
             }) {
                 return Ok(rejected());
             }
-            let Ok(ticket) = self.reserve(name.clone(), m.vram_mb, lost).await else {
+            let active = self.gate.enter().await;
+            let Ok(ticket) = self.reserve(name.clone(), m.vram_mb, lost, active).await else {
                 return Ok(rejected());
             };
             lease = Some(ticket);
@@ -410,6 +418,9 @@ impl Runtime {
         parts
             .headers
             .insert(header::CONTENT_LENGTH, bytes.len().into());
+        if infer && admission.is_none() && lease.is_none() {
+            admission = Some(self.gate.enter().await);
+        }
         let socket = TcpStream::connect(self.cfg.upstream).await?;
         let guard = if count {
             self.busy.fetch_add(1, Ordering::Relaxed);
@@ -422,7 +433,7 @@ impl Runtime {
         response.headers_mut().remove("x-mesh-not-started");
         Ok(response.map(|body| {
             body.map_frame(move |frame| {
-                let _ = (&guard, &lease);
+                let _ = (&guard, &lease, &admission);
                 frame
             })
             .boxed_unsync()
@@ -434,6 +445,7 @@ impl Runtime {
         mesh: Option<Arc<MeshTransport>>,
     ) -> Result<()> {
         let budget = Duration::from_secs(self.cfg.timeout_s);
+        let guarded = self.cfg.stt_guard.is_some();
         let cancel = Arc::new(tokio::sync::Notify::new());
         let signal = cancel.clone();
         let service = service_fn(move |req| {
@@ -441,7 +453,12 @@ impl Runtime {
             let rt = self.clone();
             let mesh = mesh.clone();
             async move {
-                Ok::<_, Infallible>(match timeout(budget, rt.handle(req, mesh, lost)).await {
+                let result = if guarded {
+                    Ok(rt.handle(req, mesh, lost).await)
+                } else {
+                    timeout(budget, rt.handle(req, mesh, lost)).await
+                };
+                Ok::<_, Infallible>(match result {
                     Ok(Ok(r)) => r,
                     Ok(Err(e)) => {
                         eprintln!("Ollama upstream: {e:#}");
@@ -455,7 +472,13 @@ impl Runtime {
         let connection = builder
             .keep_alive(false)
             .serve_connection(TokioIo::new(io), service);
-        tokio::select! { _=cancel.notified()=>anyhow::bail!("GPU lease lost"), result=timeout(budget+Duration::from_secs(1),connection)=>result?? }
+        tokio::select! {
+            _=cancel.notified()=>anyhow::bail!("GPU lease lost"),
+            result=async {
+                if guarded { connection.await?; } else { timeout(budget+Duration::from_secs(1),connection).await??; }
+                Ok::<(), anyhow::Error>(())
+            } => result?,
+        }
         Ok(())
     }
 }
@@ -471,6 +494,7 @@ pub fn run(path: &Path) -> Result<()> {
     let mut config = Config::from_file(path)?;
     ensure!(
         cfg.upstream.ip().is_loopback()
+            && cfg.stt_guard.is_none_or(|addr| addr.ip().is_loopback())
             && cfg.timeout_s > 0
             && cfg.probe_s > 0
             && cfg.max_request_bytes > 0
@@ -495,7 +519,17 @@ pub fn run(path: &Path) -> Result<()> {
                     .build()?,
                 busy: AtomicU32::new(0),
                 lane: Arc::new(Semaphore::new(1)),
+                gate: Arc::new(ollama_guard::Gate::default()),
             });
+            if let Some(addr) = rt.cfg.stt_guard {
+                let listener = TcpListener::bind(addr).await?;
+                let guard = rt.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = ollama_guard::serve(guard, listener).await {
+                        eprintln!("STT guard: {e:#}");
+                    }
+                });
+            }
             if listen.is_none() {
                 ensure!(
                     rt.cfg.broker.is_some_and(|addr| addr.ip().is_loopback()),
