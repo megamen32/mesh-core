@@ -1,5 +1,8 @@
 # One mesh daemon per host
 
+The accepted target lifecycle is recorded in [the meshd lifecycle ADR](ADR-meshd-lifecycle.md);
+the shared GPU scheduler is covered by [the GPU pool ADR](ADR-gpu-pool.md).
+
 > **Current implementation, not target architecture.** The owner-approved
 > target limits `meshd` to networking and cryptographic peer identity; compute
 > APIs and roles belong to mesh-core. Direct GPTAdmin Hub ID connectivity and
