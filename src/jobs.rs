@@ -203,6 +203,16 @@ pub fn order_candidates(candidates: &[Candidate], sticky: Option<&str>) -> Vec<S
     ordered.into_iter().map(|c| c.node_id.clone()).collect()
 }
 
+/// The scheduler must not hand a task to a node whose latest published load
+/// sample shows it is already saturated. Missing samples stay eligible so
+/// older peers keep working; busy nodes return when their load drops.
+pub fn node_accepts_task(load: &crate::load::NodeLoad) -> bool {
+    const MIN_CPU_IDLE: f64 = 0.15;
+    const MIN_RAM_FREE_MB: u64 = 1024;
+    load.cpu_idle.is_none_or(|idle| idle.is_finite() && idle >= MIN_CPU_IDLE)
+        && load.ram_free_mb.is_none_or(|mb| mb >= MIN_RAM_FREE_MB)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +310,32 @@ mod tests {
     }
     fn toml_like() -> JobClass {
         serde_json::from_str(r#"{"image":"whisper:gpu","vram_mb":6000,"invoke":{"kind":"http","port":9000,"path":"/asr"}}"#).unwrap()
+    }
+    #[test]
+    fn cheap_and_busy_nodes() {
+        use crate::load::NodeLoad;
+        let mut load = NodeLoad {
+            node_id: "n".into(),
+            hlc: crate::roster::Hlc { physical_ms: 1, logical: 0 },
+            cpu_idle: Some(0.9),
+            ram_free_mb: Some(8192),
+            accelerators: vec![],
+            queue_len: 0,
+            classes_supported: vec![],
+            reachable_via: None,
+            warm_classes: vec![],
+            warm_only_supported: true,
+        };
+        assert!(node_accepts_task(&load));
+        load.cpu_idle = Some(0.10);
+        assert!(!node_accepts_task(&load), "90% CPU must be skipped");
+        load.cpu_idle = Some(0.15);
+        assert!(node_accepts_task(&load), "85% utilization is the boundary");
+        load.ram_free_mb = Some(512);
+        assert!(!node_accepts_task(&load), "exhausted memory must be skipped");
+        load.ram_free_mb = None;
+        assert!(node_accepts_task(&load), "older peers without memory report stay eligible");
+        load.cpu_idle = None;
+        assert!(node_accepts_task(&load), "older peers without cpu report stay eligible");
     }
 }

@@ -492,6 +492,7 @@ async fn run_task(
             .filter(|(load, _, _)| !request.warm_only || (load.warm_only_supported && load.warm_classes.contains(&task.class)))
             .filter(|(load, _, _)| request.allowed_nodes.as_ref().is_none_or(|ids|ids.contains(&load.node_id)))
             .filter(|(load, _, _)| load.node_id != local.to_string())
+            .filter(|(load, _, _)| mesh_core::jobs::node_accepts_task(load))
             .map(|(load, _, _)| Candidate {
                 warm: load.warm_classes.contains(&task.class),
                 queue_len: load.queue_len,
