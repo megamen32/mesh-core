@@ -1,5 +1,6 @@
-use anyhow::{bail, ensure, Result};
-use mesh_core::roster::{public_key, read_signing_key, SignedRoster};
+use anyhow::{bail, ensure, Context, Result};
+use ed25519_dalek::Signer;
+use mesh_core::roster::{public_key, read_signing_key, unix_seconds, Revision, SignedRoster, FORMAT};
 use std::{
     fs,
     io::{ErrorKind, Write},
@@ -47,17 +48,40 @@ struct Invitation {
     envelope: SignedRoster,
 }
 
-fn publish(dir: &Path, domain: &str, members: &Path) -> Result<()> {
+fn publish(dir: &Path, domain: &str, members: &Path, mut options: &[&str]) -> Result<()> {
+    let (mut ttl, mut stale, mut rotate) = (None, None, false);
+    let mut revoked = std::collections::BTreeSet::new();
+    while !options.is_empty() {
+        options = match options {
+            ["--ttl", n, tail @ ..] => { ttl = Some(n.parse::<u64>()?); tail }
+            ["--max-staleness", n, tail @ ..] => { stale = Some(n.parse::<u64>()?); tail }
+            ["--rotate", tail @ ..] => { rotate = true; tail }
+            ["--revoke", id, tail @ ..] => { revoked.insert((*id).to_owned()); tail }
+            _ => bail!("expected --ttl SECONDS, --max-staleness SECONDS, --revoke NODE_HEX or --rotate"),
+        };
+    }
     fs::create_dir_all(dir)?;
     let key = dir.join("domain.key");
-    let pin = ensure_key(&key)?;
     let path = dir.join("roster.json");
+    // Once rotated, publication only needs the original pin and successor seed.
+    let pin = if path.try_exists()? {
+        fs::read_to_string(dir.join("domain.key.pub"))?.trim().to_owned()
+    } else { ensure_key(&key)? };
     let cache = mesh_core::roster::Cache {
         path: path.clone(),
         key: public_key(&pin)?,
     };
     let mut nodes: Vec<serde_json::Value> = serde_json::from_reader(fs::File::open(members)?)?;
-    ensure!(!nodes.is_empty(), "ordered node list is empty");
+    let previous = path.try_exists()?.then(|| cache.load()).transpose()?;
+    let last = previous.as_ref().and_then(|old| old.revision.as_ref());
+    if let Some(old) = &previous {
+        ensure!(old.domain_id == domain, "different domain");
+    }
+    if let Some(v) = last {
+        revoked.extend(v.revoked_nodes.iter().cloned());
+    }
+    nodes.retain(|node| !node["node_id"].as_str().is_some_and(|id| revoked.contains(id)));
+    ensure!(!nodes.is_empty() || !revoked.is_empty(), "ordered node list is empty");
     for (priority, node) in nodes.iter_mut().enumerate() {
         let row = node
             .as_object_mut()
@@ -65,17 +89,31 @@ fn publish(dir: &Path, domain: &str, members: &Path) -> Result<()> {
         row.insert("priority".into(), priority.into());
         row.insert("roles".into(), serde_json::json!(["candidate"]));
     }
-    let previous = if path.try_exists()? {
-        Some(cache.load()?)
-    } else {
-        None
+    let serial = previous.as_ref().map_or(0, |r| r.version).checked_add(1).context("serial exhausted")?;
+    let issued_at = unix_seconds();
+    let ttl = ttl.or_else(|| last.map(|v| v.expires_at - v.issued_at)).unwrap_or(86400);
+    let mut revision = Revision {
+        format: FORMAT.into(), serial, issued_at,
+        expires_at: issued_at.checked_add(ttl).context("expiry overflow")?,
+        max_staleness: stale.or_else(|| last.map(|v| v.max_staleness)).unwrap_or(ttl),
+        revoked_nodes: revoked.into_iter().collect(),
+        successor_root_pk: last.and_then(|v| v.successor_root_pk.clone()),
+        successor_sig: last.and_then(|v| v.successor_sig.clone()),
     };
-    if let Some(old) = &previous {
-        ensure!(old.domain_id == domain, "different domain");
+    let successor = dir.join("successor.key");
+    if rotate {
+        ensure!(revision.successor_root_pk.is_none(), "root already rotated");
+        let pk = ensure_key(&successor)?;
+        ensure!(pk != pin, "successor equals current key");
+        let sig = read_signing_key(&key)?.sign(public_key(&pk)?.as_bytes());
+        revision.successor_root_pk = Some(pk);
+        revision.successor_sig = Some(data_encoding::HEXLOWER.encode(&sig.to_bytes()));
     }
-    let version = previous.map_or(1, |r| r.version + 1);
-    let payload = serde_json::json!({"domain_id":domain,"version":version,"issued_at_hlc":{"physical_ms":0,"logical":0},"nodes":nodes});
-    let envelope = SignedRoster::sign(payload, &read_signing_key(&key)?)?;
+    let signing = if revision.successor_root_pk.is_some() { &successor } else { &key };
+    let mut payload = serde_json::to_value(&revision)?;
+    payload["domain_id"] = domain.into();
+    payload["nodes"] = nodes.into();
+    let envelope = SignedRoster::sign(payload, &read_signing_key(signing)?)?;
     ensure!(
         cache.accept(&envelope)?.1,
         "concurrent roster update; retry"
@@ -95,10 +133,7 @@ fn join(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let pin = dir.join("domain.key.pub");
     write_once(&pin, format!("{}\n", invite.domain_pubkey).as_bytes())?;
-    ensure!(
-        public_key(&fs::read_to_string(pin)?)? == key,
-        "different domain pin"
-    );
+    let key = public_key(&fs::read_to_string(pin)?)?;
     mesh_core::roster::Cache {
         path: dir.join("roster.json"),
         key,
@@ -110,7 +145,7 @@ fn join(dir: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["publish", dir, domain, nodes] => publish(Path::new(dir), domain, Path::new(nodes))?,
+        ["publish", dir, domain, nodes, options @ ..] => publish(Path::new(dir), domain, Path::new(nodes), options)?,
         ["join", dir] => join(Path::new(dir))?,
         ["template", mode] => {
             let draft = match *mode {
@@ -131,10 +166,11 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&SignedRoster::sign(payload, &key)?)?);
         }
         ["verify", path, "--pubkey", key] => {
-            let roster = SignedRoster::read(Path::new(path))?.verify(&public_key(key)?)?;
-            println!("verified domain={} version={}", roster.domain_id, roster.version);
+            let envelope = SignedRoster::read(Path::new(path))?;
+            envelope.verify(&public_key(key)?)?;
+            println!("{}", envelope.roster);
         }
-        _ => bail!("usage: mesh-roster template peer|central|nested | keygen --key FILE | sign ROSTER --key FILE | verify SIGNED --pubkey HEX"),
+        _ => bail!("usage: mesh-roster publish DIR DOMAIN NODES [--ttl SECONDS] [--max-staleness SECONDS] [--revoke NODE_HEX]... [--rotate] | join DIR | template peer|central|nested | keygen --key FILE | sign ROSTER --key FILE | verify SIGNED --pubkey HEX"),
     }
     Ok(())
 }

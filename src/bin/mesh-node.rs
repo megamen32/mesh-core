@@ -17,6 +17,11 @@ fn write_status(path: &Path, view: &Snapshot, transport: &MeshTransport) -> Resu
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     let mut snapshot = serde_json::to_value(view)?;
+    snapshot["limited"] = transport.limited().into();
+    if let Some(v) = transport.roster().and_then(|r| r.revision) {
+        snapshot["serial"] = v.serial.into();
+        snapshot["last_confirmed_at"] = v.issued_at.into();
+    }
     if let Some(preferred) = transport.preferred_relay() {
         snapshot["preferred_relay"] = serde_json::to_value(preferred)?;
     }

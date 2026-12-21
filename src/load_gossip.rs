@@ -48,9 +48,13 @@ impl LoadGossip {
             .unwrap()
             .set_classes_supported(classes);
     }
-    pub(crate) async fn receive(&self, conn: &Connection, recv: &mut RecvStream) -> Result<()> {
+    pub(crate) async fn receive(&self, conn: &Connection, recv: &mut RecvStream,
+        membership: Option<&crate::live_roster::Membership>) -> Result<()> {
         let id = conn.remote_id();
-        ensure!(self.peers.contains(&id), "unlisted load publisher");
+        let listed = membership.map_or_else(|| self.peers.contains(&id), |m| {
+            m.roster.nodes.iter().any(|n| n.child_domain_id.is_none() && n.node_id.parse::<EndpointId>().ok() == Some(id))
+        });
+        ensure!(listed, "unlisted load publisher");
         let bytes = timeout(self.period, recv.read_to_end(1024 * 1024)).await??;
         let mut load: NodeLoad = serde_json::from_slice(&bytes)?;
         ensure!(load.node_id == id.to_string(), "load identity mismatch");
@@ -69,11 +73,23 @@ impl LoadGossip {
     pub async fn publish(&self, transport: &MeshTransport) -> Result<()> {
         let mut peers: Vec<_> = self.peers.iter().map(|&id| (id, None)).collect();
         loop {
+            if let Some(roster) = transport.roster() {
+                let ids: BTreeSet<EndpointId> = roster.nodes.iter().filter(|n| n.child_domain_id.is_none())
+                    .filter_map(|n| n.node_id.parse().ok()).filter(|id| *id != transport.node_id()).collect();
+                peers.retain(|(id, _)| ids.contains(id));
+                for id in ids {
+                    if !peers.iter().any(|(peer, _)| *peer == id) { peers.push((id, None)); }
+                }
+            }
             let next = tokio::time::Instant::now() + self.period;
             let collector = self.collector.clone();
             let load =
                 tokio::task::spawn_blocking(move || collector.lock().unwrap().collect()).await?;
             self.local.observe(load.clone());
+            if !transport.writer_allowed(transport.node_id()) {
+                tokio::time::sleep_until(next).await;
+                continue;
+            }
             let mut frame = vec![GOSSIP];
             serde_json::to_writer(&mut frame, &load)?;
             let frame = &frame;

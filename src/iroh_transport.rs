@@ -1,5 +1,6 @@
 //! Optional embedded public-key transport. A stream carries one operation.
-use crate::quality::{Load, Policy, Reply, Status};
+use crate::quality::{Load, Reply, Status};
+use crate::live_roster::Live;
 use anyhow::{ensure, Context, Result};
 use iroh::{
     endpoint::{presets, Connection, TransportAddrUsage},
@@ -132,17 +133,8 @@ fn domain_tag(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
 }
 
-struct Candidates {
-    roster: crate::roster::Roster,
-    domain_tag: [u8; 32],
-    ordered_roles: Vec<String>,
-    children: std::collections::BTreeMap<EndpointId, String>,
-    nodes: Vec<(EndpointId, u32)>,
-    policy: Option<Policy>,
-}
-
 impl Config {
-    fn apply_roster(&mut self) -> Result<Option<Candidates>> {
+    fn apply_roster(&mut self) -> Result<Option<(crate::roster::Cache, crate::roster::Roster)>> {
         if self.domain_pubkey.is_none() && self.roster_file.is_none() && self.roster_cache.is_none()
         {
             return Ok(None);
@@ -156,33 +148,22 @@ impl Config {
             Some(path) => path.clone(),
             None => mesh_path("roster.json")?,
         };
-        let roster = crate::roster::Cache { path, key }.startup(self.roster_file.as_deref())?;
-        let verified = roster.clone();
-        let mut relays = self.relay_policy.take().unwrap_or(roster.relays);
+        let cache = crate::roster::Cache { path, key };
+        let roster = cache.startup(self.roster_file.as_deref())?;
+        let mut relays = self.relay_policy.take().unwrap_or_else(|| roster.relays.clone());
         relays.sort_by_key(|r| (r.class, std::cmp::Reverse(r.weight.unwrap_or(1))));
         self.relays = relays
             .into_iter()
             .filter_map(|relay| parse_hint(&relay.url, "relay URL"))
             .collect();
-        let mut candidates = Vec::new();
-        let mut children = std::collections::BTreeMap::new();
         self.peers = roster
             .nodes
-            .into_iter()
+            .iter()
             .filter_map(|node| {
                 let node_id = parse_hint(&node.node_id, "peer ID")?;
-                if let Some(child) = node.child_domain_id {
-                    children.insert(node_id, child);
-                } else if node
-                    .roles
-                    .iter()
-                    .any(|r| matches!(r, crate::roster::Role::Candidate))
-                {
-                    candidates.push((node_id, node.priority));
-                }
                 Some(Peer {
                     node_id,
-                    addresses: node.addrs_hint,
+                    addresses: node.addrs_hint.clone(),
                     relay_url: node
                         .relay_url
                         .as_deref()
@@ -190,14 +171,7 @@ impl Config {
                 })
             })
             .collect();
-        Ok(Some(Candidates {
-            roster: verified,
-            domain_tag: domain_tag(&roster.domain_id),
-            ordered_roles: roster.ordered_roles,
-            children,
-            nodes: candidates,
-            policy: roster.owner_policy,
-        }))
+        Ok(Some((cache, roster)))
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -262,7 +236,7 @@ pub struct MeshTransport {
     pub relay_usage: crate::relay_usage::RelayUsageSink,
     endpoint: Endpoint,
     config: Config,
-    candidates: Option<Candidates>,
+    live: Live,
     status: watch::Sender<Status>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
@@ -352,6 +326,9 @@ impl MeshTransport {
                 .then(|| tokio::spawn(relay_policy(endpoint.clone(), config.relays.clone())));
             (policy, None)
         };
+        let live = candidates.map(|(cache, roster)| {
+            Live::start(cache, config.roster_file.clone(), roster, endpoint.id())
+        }).unwrap_or_default();
         let started = Instant::now();
         let (status, rx) = watch::channel(Status {
             owned_domain: None,
@@ -370,9 +347,8 @@ impl MeshTransport {
         let load_gossip = std::sync::Arc::new(crate::load_gossip::LoadGossip::new(
             endpoint.id(),
             config.peers.iter().map(|p| p.node_id).filter(|id| {
-                candidates
-                    .as_ref()
-                    .is_none_or(|c| !c.children.contains_key(id))
+                live.current().is_none_or(|m| !m.roster.nodes.iter().any(|n|
+                    n.child_domain_id.is_some() && n.node_id.parse::<EndpointId>().ok() == Some(*id)))
             }),
             Duration::from_secs(config.load_interval_secs.get()),
         ));
@@ -397,6 +373,7 @@ impl MeshTransport {
         ensure!(config.max_request_bytes > 0 && config.max_request_bytes <= (usize::MAX-65536)/4, "invalid request limit");
         let accept = tokio::spawn(accept_loop(
             endpoint.clone(),
+            live.clone(),
             #[cfg(all(unix,feature="service"))]
             config.ollama.clone(),
             config.max_request_bytes,
@@ -404,7 +381,7 @@ impl MeshTransport {
             rx,
             started,
             executors.clone(),
-            std::sync::Arc::new(crate::named_service::Services::new(config.services.clone(),config.peers.iter().map(|p| p.node_id).collect())),
+            std::sync::Arc::new(crate::named_service::Services::new(config.services.clone())),
             #[cfg(unix)]
             std::sync::Arc::new(config.workload_services.clone()),
             std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),
@@ -413,7 +390,7 @@ impl MeshTransport {
             relay_usage,
             endpoint,
             config,
-            candidates,
+            live,
             status,
             started,
             policy,
@@ -429,32 +406,53 @@ impl MeshTransport {
         &self,
         mut publish: impl FnMut(&crate::leader::Snapshot),
     ) -> Result<()> {
+        let start = Instant::now();
+        let mut previous = None;
+        loop {
+            let membership = self.live.current().context("mesh-node requires a verified roster")?;
+            previous = Some(self.drive_revision(membership, previous, start, &mut publish).await);
+        }
+    }
+
+    async fn drive_revision(
+        &self,
+        membership: std::sync::Arc<crate::live_roster::Membership>,
+        previous: Option<crate::leader::Leader>,
+        start: Instant,
+        publish: &mut impl FnMut(&crate::leader::Snapshot),
+    ) -> crate::leader::Leader {
         use crate::leader::Leader;
         use std::collections::BTreeMap;
         use tokio::time::{interval, MissedTickBehavior};
 
-        let candidates = self
-            .candidates
-            .as_ref()
-            .context("mesh-node requires a verified roster")?;
         let settings = self.config.leader;
+        let roster = &membership.roster;
+        let mut children = BTreeMap::new();
+        let nodes: Vec<_> = roster.nodes.iter().filter_map(|n| {
+            let id = n.node_id.parse::<EndpointId>().ok()?;
+            if !membership.permits(id) { return None; }
+            if let Some(child) = &n.child_domain_id {
+                children.insert(id, child.clone());
+                return None;
+            }
+            n.roles.iter().any(|r| matches!(r, crate::roster::Role::Candidate)).then_some((id, n.priority))
+        }).collect();
         let mut state = Leader::new(
             self.node_id().to_string(),
-            candidates
-                .nodes
+            nodes
                 .iter()
                 .map(|(id, priority)| (id.to_string(), *priority)),
             settings,
-            0,
+            start.elapsed().as_millis() as u64,
         )
-        .with_policy(candidates.policy.clone())
-        .with_ordered_roles(&candidates.ordered_roles);
-        let mut peers: BTreeMap<_, Option<Connection>> = candidates
-            .nodes
+        .with_policy(roster.owner_policy.clone())
+        .with_ordered_roles(&roster.ordered_roles);
+        state.resume_grants(previous.as_ref(), membership.limited(), &children);
+        let mut peers: BTreeMap<_, Option<Connection>> = nodes
             .iter()
             .filter(|(id, _)| *id != self.node_id())
             .map(|(id, _)| *id)
-            .chain(candidates.children.keys().copied())
+            .chain(children.keys().copied())
             .map(|id| (id, None))
             .collect();
         let mut budgets: BTreeMap<_, ProbeBudget> = peers
@@ -467,14 +465,20 @@ impl MeshTransport {
         let relay_paths = self.config.use_n0_public_relays
             || !self.config.relays.is_empty()
             || self.config.peers.iter().any(|peer| peer.relay_url.is_some());
-        let start = Instant::now();
         let mut ticks = interval(period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let drop_file = std::env::var_os("MESH_TEST_DROP_PING_TO_FILE").map(PathBuf::from);
         let mut sampler = crate::load_sample::Sampler::default();
+        self.status.send_modify(|s| {
+            s.owned_domain = (state.snapshot().owner_node_id.as_deref() == Some(&self.node_id().to_string()))
+                .then(|| domain_tag(&roster.domain_id));
+        });
         publish(state.snapshot());
         loop {
-            ticks.tick().await;
+            tokio::select! {
+                _ = self.live.changed(&membership) => return state,
+                _ = ticks.tick() => {}
+            }
             let drop_id = drop_file
                 .as_ref()
                 .and_then(|p| fs::read_to_string(p).ok())
@@ -499,7 +503,10 @@ impl MeshTransport {
                 }
                 (id, reply)
             }});
-            let results = futures::future::join_all(probes).await;
+            let results = tokio::select! {
+                _ = self.live.changed(&membership) => return state,
+                results = futures::future::join_all(probes) => results,
+            };
             for (id, reply) in &results {
                 if let Some(reply) = reply {
                     budgets.entry(*id).or_default().record(reply.rtt_ms);
@@ -515,7 +522,7 @@ impl MeshTransport {
             let mut owners = BTreeMap::new();
             let mut members = Vec::new();
             for (id, reply) in results {
-                if let Some(domain) = candidates.children.get(&id) {
+                if let Some(domain) = children.get(&id) {
                     let owner = owners.entry(domain.clone()).or_insert(None);
                     if owner.is_none()
                         && reply.and_then(|r| r.status).and_then(|s| s.owned_domain)
@@ -527,11 +534,17 @@ impl MeshTransport {
                     members.push((id.to_string(), reply));
                 }
             }
-            state.set_child_owners(owners);
-            let mut status =
-                state.observe_round(start.elapsed().as_millis() as u64, &members, local);
+            if !std::sync::Arc::ptr_eq(&membership, &self.live.current().unwrap()) {
+                return state;
+            }
+            let mut status = if membership.limited() {
+                local
+            } else {
+                state.set_child_owners(owners);
+                state.observe_round(start.elapsed().as_millis() as u64, &members, local)
+            };
             if state.snapshot().owner_node_id.as_deref() == Some(&self.node_id().to_string()) {
-                status.owned_domain = Some(candidates.domain_tag);
+                status.owned_domain = Some(domain_tag(&roster.domain_id));
             }
             self.status.send_replace(status);
             publish(state.snapshot());
@@ -558,8 +571,17 @@ impl MeshTransport {
         self.endpoint.bound_sockets()
     }
 
-    pub fn roster(&self) -> Option<&crate::roster::Roster> {
-        self.candidates.as_ref().map(|c| &c.roster)
+    pub fn roster(&self) -> Option<crate::roster::Roster> {
+        self.live.current().map(|m| m.roster.clone())
+    }
+
+    pub fn limited(&self) -> bool {
+        self.live.current().is_some_and(|m| m.limited())
+    }
+
+    pub fn writer_allowed(&self, peer: EndpointId) -> bool {
+        self.live.current().is_none_or(|m| m.roster.revision.is_none() ||
+            (m.permits(peer) && m.writers().contains(&peer)))
     }
 
     pub fn connected_relay(&self) -> Option<RelayUrl> {
@@ -567,6 +589,10 @@ impl MeshTransport {
     }
 
     pub fn peer_ids(&self) -> Vec<EndpointId> {
+        if let Some(m) = self.live.current() {
+            return m.roster.nodes.iter().filter_map(|n| n.node_id.parse().ok())
+                .filter(|id| m.permits(*id)).collect();
+        }
         self.config.peers.iter().map(|peer| peer.node_id).collect()
     }
 
@@ -587,21 +613,33 @@ impl MeshTransport {
         hints: &[SocketAddr],
         retry_routes: bool,
     ) -> Result<Connection> {
+        ensure!(self.live.permits(node_id), "not a roster member");
         let mut addr = EndpointAddr::new(node_id);
         for ip in hints {
             addr = addr.with_ip_addr(*ip);
         }
         let mut relay_hints = Vec::new();
-        for peer in self.config.peers.iter().filter(|p| p.node_id == node_id) {
-            for ip in &peer.addresses {
-                addr = addr.with_ip_addr(*ip);
+        if let Some(m) = self.live.current() {
+            for node in m.roster.nodes.iter().filter(|n| n.node_id.parse::<EndpointId>().ok() == Some(node_id)) {
+                for ip in &node.addrs_hint { addr = addr.with_ip_addr(*ip); }
+                if let Some(url) = node.relay_url.as_deref().and_then(|s| s.parse::<RelayUrl>().ok()) {
+                    relay_hints.push(url);
+                }
             }
-            if let Some(url) = &peer.relay_url {
-                relay_hints.push(url.clone());
+        } else {
+            for peer in self.config.peers.iter().filter(|p| p.node_id == node_id) {
+                for ip in &peer.addresses {
+                    addr = addr.with_ip_addr(*ip);
+                }
+                if let Some(url) = &peer.relay_url {
+                    relay_hints.push(url.clone());
+                }
             }
         }
         let dial = |addr| async {
-            Ok::<_, anyhow::Error>(timeout(ATTEMPT, self.endpoint.connect(addr, ALPN)).await??)
+            let conn = timeout(ATTEMPT, self.endpoint.connect(addr, ALPN)).await??;
+            self.live.guard(&conn)?;
+            Ok::<_, anyhow::Error>(conn)
         };
         if !retry_routes {
             for url in self.preferred_relay().iter().chain(&self.config.relays).chain(&relay_hints) {
@@ -830,6 +868,7 @@ fn set_public_lookup(ep: &Endpoint, enabled: bool) {
 
 async fn accept_loop(
     ep: Endpoint,
+    live: Live,
     #[cfg(all(unix,feature="service"))]
     ollama: Option<Arc<crate::ollama::Runtime>>,
     max_request_bytes: usize,
@@ -843,6 +882,7 @@ async fn accept_loop(
     task_peers: std::sync::Arc<std::collections::BTreeSet<EndpointId>>,
 ) {
     while let Some(incoming) = ep.accept().await {
+        let live = live.clone();
         #[cfg(all(unix,feature="service"))]
         let ollama = ollama.clone();
         let task_peers = task_peers.clone();
@@ -854,7 +894,11 @@ async fn accept_loop(
         let workload_services = workload_services.clone();
         tokio::spawn(async move {
             let conn = incoming.await?;
+            live.guard(&conn)?;
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let live = live.clone();
+                let peer = conn.remote_id();
+                ensure!(live.permits(peer), "revoked stream");
                 #[cfg(all(unix,feature="service"))]
                 let ollama = ollama.clone();
                 let gossip = gossip.clone();
@@ -862,13 +906,18 @@ async fn accept_loop(
                 let services = services.clone();
                 let executors = executors.clone();
                 let task_peers = task_peers.clone();
+                let admission = live.clone();
                 #[cfg(unix)]
                 let workload_services = workload_services.clone();
                 let mut snapshot = *status.borrow();
                 snapshot.uptime_s = started.elapsed().as_secs();
                 tokio::spawn(async move {
+                    let operation = async move {
                     let mut frame = [0; 9];
                     recv.read_exact(&mut frame[..1]).await?;
+                    let membership = admission.current();
+                    ensure!(admission.permits(peer), "revoked stream");
+                    let task_peers = membership.as_ref().map_or(task_peers.as_ref(), |m| m.writers());
                     #[cfg(all(unix,feature="service"))]
                     if frame[0] == OLLAMA {
                         ensure!(task_peers.contains(&conn.remote_id()), "unlisted inference peer");
@@ -876,20 +925,22 @@ async fn accept_loop(
                     }
                     #[cfg(unix)]
                     if frame[0] == WORKLOAD_STREAM {
-                        crate::workload_stream::serve(conn.remote_id(), &task_peers, &workload_services, send, recv).await?;
+                        let readers = membership.as_ref().map_or(task_peers, |m| &m.members);
+                        crate::workload_stream::serve(peer, readers, task_peers, &workload_services, send, recv).await?;
                         return Ok::<_, anyhow::Error>(());
                     }
                     if frame[0] == RPC {
                         timeout(crate::named_service::DEADLINE, async {
                             let bytes = recv.read_to_end(crate::named_service::LIMIT).await?;
-                            let reply = services.call(conn.remote_id(), &bytes).await?;
+                            let reply = services.call(conn.remote_id(), task_peers, &bytes).await?;
                             send.write_all(&reply).await?;
                             send.finish()?;
                             Ok::<_, anyhow::Error>(())
                         }).await??;
                     }
                     if frame[0] == GOSSIP {
-                        gossip.receive(&conn, &mut recv).await?;
+                        ensure!(task_peers.contains(&peer), "new load publisher in limited mode");
+                        gossip.receive(&conn, &mut recv, membership.as_deref()).await?;
                         send.finish()?;
                     }
                     if frame[0] == PING {
@@ -920,6 +971,12 @@ async fn accept_loop(
                         send.finish()?;
                     }
                     Ok::<_, anyhow::Error>(())
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = live.revoked(peer) => anyhow::bail!("roster membership revoked"),
+                        result = operation => result,
+                    }
                 });
             }
             Ok::<_, anyhow::Error>(())
@@ -1016,6 +1073,7 @@ impl MeshTransport {
     ) -> std::result::Result<Vec<u8>, TaskDispatchError> {
         let started = Instant::now();
         let preflight = async {
+            ensure!(self.writer_allowed(self.node_id()), "new task caller in limited mode");
             let conn = self.connect_with_routes(node_id, &[], false).await?;
             let (send, recv) = conn.open_bi().await?;
             Ok::<_, anyhow::Error>((conn, send, recv))

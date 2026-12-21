@@ -142,6 +142,35 @@ impl Leader {
         self.snapshot.child_owners = owners;
     }
 
+    #[cfg(feature = "transport-iroh")]
+    pub(crate) fn resume_grants(&mut self, previous: Option<&Self>, limited: bool,
+        children: &BTreeMap<iroh::EndpointId, String>) {
+        let s = &mut self.snapshot;
+        let old = previous.map(Self::snapshot);
+        if !limited && old.is_none() { return; }
+        // On a cold stale start there is no evidence of an earlier grant.
+        // A refresh must not reset epochs or promote a replacement while stale.
+        let retain = |id: &String| s.alive_table.contains_key(id);
+        s.owner_node_id = old.and_then(|o| o.owner_node_id.as_ref()).filter(|id| retain(id)).cloned();
+        s.epoch = old.map_or(0, |o| o.epoch + u64::from(o.owner_node_id != s.owner_node_id));
+        if let Some(o) = old {
+            s.since_ms = o.since_ms;
+            for (domain, owner) in &o.child_owners {
+                if let Some(id) = owner.as_ref().filter(|id| id.parse::<iroh::EndpointId>().ok()
+                    .and_then(|key| children.get(&key)) == Some(domain)) {
+                    s.child_owners.insert(domain.clone(), Some(id.clone()));
+                }
+            }
+        }
+        for (name, role) in &mut s.roles {
+            *role = old.and_then(|o| o.roles.get(name)).map(|prior| {
+                let owner = prior.owner_node_id.as_ref().filter(|id| retain(id)).cloned();
+                let epoch = prior.epoch + u64::from(owner != prior.owner_node_id);
+                RoleOwner::initial(owner, epoch, prior.since_ms)
+            }).unwrap_or_default();
+        }
+    }
+
     fn sync_ordered(&mut self) {
         let s = &mut self.snapshot;
         for role in s.roles.values_mut() {

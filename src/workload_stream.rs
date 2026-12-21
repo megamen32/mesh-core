@@ -108,6 +108,7 @@ impl Response {
 pub async fn open(mesh: &MeshTransport, node: EndpointId, request: Request) -> Result<Response> {
     validate(&request)?;
     ensure!(mesh.peer_ids().contains(&node), "unlisted workload peer");
+    ensure!(request.method == "GET" || mesh.writer_allowed(mesh.node_id()), "new writer in limited mode");
     let bytes = serde_json::to_vec(&request)?;
     ensure!(bytes.len() <= MAX_REQUEST, "request too large");
     let deadline = Instant::now() + LIMIT;
@@ -122,13 +123,14 @@ pub async fn open(mesh: &MeshTransport, node: EndpointId, request: Request) -> R
     Ok(Response { _connection: connection, recv, total: 0, deadline })
 }
 
-pub(crate) async fn serve(peer: EndpointId, peers: &BTreeSet<EndpointId>, services: &BTreeMap<String, Service>, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+pub(crate) async fn serve(peer: EndpointId, peers: &BTreeSet<EndpointId>, writers: &BTreeSet<EndpointId>, services: &BTreeMap<String, Service>, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
     ensure!(peers.contains(&peer), "unlisted workload caller");
     timeout(LIMIT, async {
         let bytes = recv.read_to_end(MAX_REQUEST).await?;
         let request: Request = serde_json::from_slice(&bytes)?;
         validate(&request)?;
         let service = services.get(&request.class).context("unconfigured workload")?;
+        ensure!(request.method == "GET" || writers.contains(&peer), "new writer in limited mode");
         ensure!(service.bindings.iter().any(|b| b.method == request.method && crate::workload::binding_matches(&b.path, &request.path)), "undeclared operation");
         let forwarded = if let Some(authority) = &service.external_authority {
             ensure!(authority.len() <= 255 && !authority.contains('@') && authority.is_ascii(), "invalid configured authority");

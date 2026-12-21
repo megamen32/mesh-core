@@ -34,6 +34,8 @@ pub mod transport;
 
 #[cfg(feature = "transport-iroh")]
 pub mod iroh_transport;
+#[cfg(feature = "transport-iroh")]
+mod live_roster;
 pub mod roster;
 pub mod leader;
 pub mod quality;

@@ -335,7 +335,7 @@ impl Runtime {
                     .get("keep_alive")
                     .is_some_and(|v| v == 0 || v == "0" || v == "0s");
                 let (remote, local) = self.select(&mesh, &name, model);
-                if let Some(id) = remote.filter(|_| !unload) {
+                if let Some(id) = remote.filter(|_| !unload && mesh.writer_allowed(mesh.node_id())) {
                     // Fail over only before dispatch, or on an explicit pre-admission rejection.
                     let open = async {
                         let conn = mesh.connect(id, &[]).await?;

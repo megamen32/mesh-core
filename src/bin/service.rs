@@ -244,9 +244,11 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
                 json!({"loads":loads})
             }
             "/v1/status" => {
-                let state = view.lock().unwrap();
+                let state = current_owners(mesh, &view.lock().unwrap());
+                let roster = mesh.roster();
                 json!({
-                    "node_id": mesh.node_id(), "roster": mesh.roster(), "peers": peers(),
+                    "node_id": mesh.node_id(), "roster": roster, "peers": peers(),
+                    "limited":mesh.limited(), "last_confirmed_at":roster.as_ref().and_then(|r| r.revision.as_ref()).map(|v| v.issued_at),
                     "owners": state["roles"], "child_owners": state["child_owners"],
                     "epoch": state["epoch"], "since_ms": state["since_ms"],
                     "owner_node_id": state["owner_node_id"], "alive_table": state["alive_table"],
@@ -259,7 +261,8 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
                 let Some((_,role)) = role else {
                     return response(&mut stream,"400 Bad Request", json!({"error":"role_required"})).await;
                 };
-                json!({"role":role, "owner":view.lock().unwrap()["roles"][role.as_ref()]})
+                let state = current_owners(mesh, &view.lock().unwrap());
+                json!({"role":role, "owner":state["roles"][role.as_ref()], "limited":mesh.limited()})
             }
             _ => return response(&mut stream,"404 Not Found",json!({"error":"unknown_operation"})).await,
         };
@@ -299,6 +302,24 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
         }
     };
     response(&mut stream,status,value).await
+}
+
+// A membership change may arrive before the leader's next probe completes.
+fn current_owners(mesh: &MeshTransport, view: &Value) -> Value {
+    let mut state = view.clone();
+    let clear = |owner: &mut Value| {
+        if owner.as_str().is_some_and(|id| !id.parse().is_ok_and(|id| mesh.writer_allowed(id))) {
+            *owner = Value::Null;
+        }
+    };
+    if let Some(primary) = state.get_mut("owner_node_id") { clear(primary); }
+    if let Some(roles) = state.get_mut("roles").and_then(Value::as_object_mut) {
+        for role in roles.values_mut() { clear(&mut role["owner_node_id"]); }
+    }
+    if let Some(children) = state.get_mut("child_owners").and_then(Value::as_object_mut) {
+        for owner in children.values_mut() { clear(owner); }
+    }
+    state
 }
 
 async fn job_events(stream:&mut UnixStream, lazy:&LazyRuntime, owner:&str, id:&str, mut cursor:u64) -> Result<()> {

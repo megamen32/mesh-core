@@ -25,7 +25,6 @@ pub struct Request {
 
 pub struct Services {
     paths: BTreeMap<String, PathBuf>,
-    peers: BTreeSet<EndpointId>,
     receipts: Mutex<VecDeque<Receipt>>,
 }
 
@@ -39,16 +38,15 @@ struct Receipt {
 }
 
 impl Services {
-    pub(crate) fn new(paths: BTreeMap<String, PathBuf>, peers: BTreeSet<EndpointId>) -> Self {
+    pub(crate) fn new(paths: BTreeMap<String, PathBuf>) -> Self {
         Self {
             paths,
-            peers,
             receipts: Default::default(),
         }
     }
 
-    pub(crate) async fn call(&self, sender: EndpointId, bytes: &[u8]) -> Result<Vec<u8>> {
-        ensure!(self.peers.contains(&sender), "unlisted RPC caller");
+    pub(crate) async fn call(&self, sender: EndpointId, peers: &BTreeSet<EndpointId>, bytes: &[u8]) -> Result<Vec<u8>> {
+        ensure!(peers.contains(&sender), "unlisted RPC caller");
         let request: Request = serde_json::from_slice(bytes)?;
         ensure!(
             !request.task_id.is_empty() && request.task_id.len() <= 256,
@@ -117,6 +115,7 @@ async fn forward(_: &std::path::Path, _: EndpointId, _: &Request) -> Result<Vec<
 }
 
 pub async fn send(mesh: &MeshTransport, peer: EndpointId, mut req: Request) -> Result<Value> {
+    ensure!(mesh.writer_allowed(mesh.node_id()), "new RPC caller in limited mode");
     ensure!(mesh.peer_ids().contains(&peer), "unknown peer");
     if req.task_id.is_empty() {
         use sha2::{Digest, Sha256};
