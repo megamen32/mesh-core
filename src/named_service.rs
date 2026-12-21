@@ -50,6 +50,10 @@ impl Services {
         }
     }
 
+    pub(crate) fn admits_external(&self, peer: EndpointId) -> bool {
+        self.pairs.admits(peer)
+    }
+
     pub(crate) async fn serve_external(self: Arc<Self>, conn: iroh::endpoint::Connection) -> Result<()> {
         let peer = conn.remote_id();
         ensure!(self.pairs.admits(peer), "unlisted peer");

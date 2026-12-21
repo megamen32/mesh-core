@@ -931,7 +931,9 @@ async fn accept_loop(
             let conn = incoming.await?;
             let remote = conn.remote_id();
             let known = live.current().map_or_else(|| task_peers.contains(&remote), |m| m.members.contains(&remote));
-            if !known {
+            // Standalone mesh-ping has no roster. Its public probe grants no other stream kind.
+            let ping_only = !known && live.current().is_none() && !services.admits_external(remote);
+            if !known && !ping_only {
                 // Never promote this connection into the administrative dispatcher,
                 // even if a later roster includes the remote key.
                 return services.serve_external(conn).await;
@@ -957,6 +959,7 @@ async fn accept_loop(
                     let operation = async move {
                     let mut frame = [0; 9];
                     recv.read_exact(&mut frame[..1]).await?;
+                    ensure!(!ping_only || frame[0] == PING, "unlisted stream");
                     let membership = admission.current();
                     ensure!(admission.permits(peer), "revoked stream");
                     ensure!(membership.as_ref().is_none_or(|m| m.members.contains(&peer)), "unlisted stream");
