@@ -1,11 +1,12 @@
 //! RPC stream kind 2. Applications own their durable idempotency receipts.
 use crate::iroh_transport::{MeshTransport, RPC};
+use crate::pairing::{Direction, Pairs, HANDSHAKE};
 use anyhow::{ensure, Context, Result};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -25,6 +26,7 @@ pub struct Request {
 
 pub struct Services {
     paths: BTreeMap<String, PathBuf>,
+    pairs: Arc<Pairs>,
     receipts: Mutex<VecDeque<Receipt>>,
 }
 
@@ -38,24 +40,56 @@ struct Receipt {
 }
 
 impl Services {
-    pub(crate) fn new(paths: BTreeMap<String, PathBuf>) -> Self {
+    pub(crate) fn new(paths: BTreeMap<String, PathBuf>, pairs: Arc<Pairs>) -> Self {
         Self {
             paths,
+            pairs,
             receipts: Default::default(),
         }
     }
 
-    pub(crate) async fn call(&self, sender: EndpointId, peers: &BTreeSet<EndpointId>, bytes: &[u8]) -> Result<Vec<u8>> {
-        ensure!(peers.contains(&sender), "unlisted RPC caller");
+    pub(crate) async fn serve_external(self: Arc<Self>, conn: iroh::endpoint::Connection) -> Result<()> {
+        let peer = conn.remote_id();
+        ensure!(self.pairs.admits(peer), "unlisted peer");
+        while let Ok((mut tx, mut rx)) = conn.accept_bi().await {
+            ensure!(self.pairs.admits(peer), "unlisted stream");
+            let services = self.clone();
+            tokio::spawn(async move {
+                tokio::time::timeout(DEADLINE, async {
+                    ensure!(rx.read_u8().await? == RPC, "expected named RPC");
+                    let bytes = rx.read_to_end(LIMIT).await?;
+                    let reply = services.call(peer, true, &bytes).await?;
+                    services.pairs.check(peer)?;
+                    tx.write_all(&reply).await?;
+                    tx.finish()?;
+                    Ok::<_, anyhow::Error>(())
+                }).await?
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn call(&self, sender: EndpointId, external: bool, bytes: &[u8]) -> Result<Vec<u8>> {
         let request: Request = serde_json::from_slice(bytes)?;
         ensure!(
             !request.task_id.is_empty() && request.task_id.len() <= 256,
             "invalid task_id"
         );
+        if external && request.service != HANDSHAKE {
+            self.pairs.route(sender, &request.service, Direction::Inbound)?;
+        }
         let path = self
             .paths
             .get(&request.service)
             .context("unknown service")?;
+        // Pairing has its own durable one-use reservation. Never cache a ticket
+        // or let a prior RPC receipt stand in for the live pairing listener.
+        if request.service == HANDSHAKE {
+            let matched = self.pairs.claim(sender, &request.body, Direction::Inbound)?;
+            let reply = forward(path, sender, &request).await?;
+            self.pairs.finish(matched, &serde_json::from_slice(&reply)?)?;
+            return Ok(reply);
+        }
         use sha2::{Digest, Sha256};
         let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&request.body)?).into();
         let cell = {
@@ -87,9 +121,11 @@ impl Services {
                 cell
             }
         };
-        cell.get_or_try_init(|| forward(path, sender, &request))
-            .await
-            .cloned()
+        let reply = cell.get_or_try_init(|| forward(path, sender, &request)).await?;
+        if external {
+            self.pairs.route(sender, &request.service, Direction::Inbound)?;
+        }
+        Ok(reply.clone())
     }
 }
 
@@ -116,7 +152,6 @@ async fn forward(_: &std::path::Path, _: EndpointId, _: &Request) -> Result<Vec<
 
 pub async fn send(mesh: &MeshTransport, peer: EndpointId, mut req: Request) -> Result<Value> {
     ensure!(mesh.writer_allowed(mesh.node_id()), "new RPC caller in limited mode");
-    ensure!(mesh.peer_ids().contains(&peer), "unknown peer");
     if req.task_id.is_empty() {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(serde_json::to_vec(&req.body)?);
@@ -124,13 +159,35 @@ pub async fn send(mesh: &MeshTransport, peer: EndpointId, mut req: Request) -> R
     }
     let bytes = serde_json::to_vec(&req)?;
     ensure!(bytes.len() <= LIMIT, "request too large");
+    let matched = if req.service == HANDSHAKE {
+        Some(mesh.pairs.claim(peer, &req.body, Direction::Outbound)?)
+    } else { None };
+    let external = !mesh.peer_ids().contains(&peer);
     tokio::time::timeout(DEADLINE, async {
-        let conn = mesh.connect(peer, &[]).await?;
+        let conn = if let Some(pair) = &matched {
+            mesh.connect_pair(peer, &pair.route.addrs_hint).await?
+        } else if external {
+            let route = mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
+            mesh.connect_pair(peer, &route.addrs_hint).await?
+        } else {
+            mesh.connect(peer, &[]).await?
+        };
         let (mut tx, mut rx) = conn.open_bi().await?;
+        if let Some(pair) = &matched {
+            mesh.pairs.active(pair)?;
+        } else if external {
+            mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
+        }
         tx.write_u8(RPC).await?;
         tx.write_all(&bytes).await?;
         tx.finish()?;
-        Ok(serde_json::from_slice(&rx.read_to_end(LIMIT).await?)?)
+        let reply = serde_json::from_slice(&rx.read_to_end(LIMIT).await?)?;
+        if let Some(pair) = matched {
+            mesh.pairs.finish(pair, &reply)?;
+        } else if external {
+            mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
+        }
+        Ok(reply)
     })
     .await?
 }

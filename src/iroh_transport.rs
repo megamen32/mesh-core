@@ -237,6 +237,7 @@ pub struct MeshTransport {
     endpoint: Endpoint,
     config: Config,
     live: Live,
+    pub(crate) pairs: std::sync::Arc<crate::pairing::Pairs>,
     status: watch::Sender<Status>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
@@ -274,10 +275,11 @@ impl ProbeBudget {
 impl MeshTransport {
     pub async fn start(mut config: Config) -> Result<Self> {
         let candidates = config.apply_roster()?;
-        let key = match &config.key_path {
-            Some(path) => load_key(path)?,
-            None => load_key(&mesh_path("node.key")?)?,
+        let key_path = match &config.key_path {
+            Some(path) => path.clone(),
+            None => mesh_path("node.key")?,
         };
+        let key = load_key(&key_path)?;
         let ranked = candidates.is_some() && !config.relays.is_empty();
         let public_only = config.relays.is_empty() && config.use_n0_public_relays;
         let mut builder = if public_only {
@@ -329,6 +331,7 @@ impl MeshTransport {
         let live = candidates.map(|(cache, roster)| {
             Live::start(cache, config.roster_file.clone(), roster, endpoint.id())
         }).unwrap_or_default();
+        let pairs = std::sync::Arc::new(crate::pairing::Pairs::open(&key_path, endpoint.id(), live.clone())?);
         let started = Instant::now();
         let (status, rx) = watch::channel(Status {
             owned_domain: None,
@@ -381,7 +384,7 @@ impl MeshTransport {
             rx,
             started,
             executors.clone(),
-            std::sync::Arc::new(crate::named_service::Services::new(config.services.clone())),
+            std::sync::Arc::new(crate::named_service::Services::new(config.services.clone(), pairs.clone())),
             #[cfg(unix)]
             std::sync::Arc::new(config.workload_services.clone()),
             std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),
@@ -391,6 +394,7 @@ impl MeshTransport {
             endpoint,
             config,
             live,
+            pairs,
             status,
             started,
             policy,
@@ -605,6 +609,33 @@ impl MeshTransport {
 
     pub async fn connect(&self, node_id: EndpointId, hints: &[SocketAddr]) -> Result<Connection> {
         self.connect_with_routes(node_id, hints, true).await
+    }
+
+    pub fn prepare_pair(&self, body: &[u8]) -> Result<()> {
+        self.pairs.prepare(body)
+    }
+
+    pub fn revoke_pair(&self, body: &[u8]) -> Result<()> {
+        self.pairs.revoke(body)
+    }
+
+    pub(crate) async fn connect_pair(&self, peer: EndpointId, hints: &[SocketAddr]) -> Result<Connection> {
+        self.pairs.check(peer)?;
+        if self.peer_ids().contains(&peer) {
+            return self.connect(peer, hints).await;
+        }
+        let mut addr = EndpointAddr::new(peer);
+        for ip in hints { addr = addr.with_ip_addr(*ip); }
+        for relay in &self.config.relays { addr = addr.with_relay_url(relay.clone()); }
+        if self.config.use_n0_public_relays && !self.config.relays.is_empty() {
+            for relay in iroh::defaults::prod::default_relay_map().urls::<Vec<_>>() {
+                addr = addr.with_relay_url(relay);
+            }
+        }
+        let conn = self.endpoint.connect(addr, ALPN).await?;
+        ensure!(conn.remote_id() == peer, "wrong pairing peer");
+        self.pairs.check(peer)?;
+        Ok(conn)
     }
 
     async fn connect_with_routes(
@@ -894,6 +925,13 @@ async fn accept_loop(
         let workload_services = workload_services.clone();
         tokio::spawn(async move {
             let conn = incoming.await?;
+            let remote = conn.remote_id();
+            let known = live.current().map_or_else(|| task_peers.contains(&remote), |m| m.members.contains(&remote));
+            if !known {
+                // Never promote this connection into the administrative dispatcher,
+                // even if a later roster includes the remote key.
+                return services.serve_external(conn).await;
+            }
             live.guard(&conn)?;
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                 let live = live.clone();
@@ -917,6 +955,7 @@ async fn accept_loop(
                     recv.read_exact(&mut frame[..1]).await?;
                     let membership = admission.current();
                     ensure!(admission.permits(peer), "revoked stream");
+                    ensure!(membership.as_ref().is_none_or(|m| m.members.contains(&peer)), "unlisted stream");
                     let task_peers = membership.as_ref().map_or(task_peers.as_ref(), |m| m.writers());
                     #[cfg(all(unix,feature="service"))]
                     if frame[0] == OLLAMA {
@@ -932,7 +971,8 @@ async fn accept_loop(
                     if frame[0] == RPC {
                         timeout(crate::named_service::DEADLINE, async {
                             let bytes = recv.read_to_end(crate::named_service::LIMIT).await?;
-                            let reply = services.call(conn.remote_id(), task_peers, &bytes).await?;
+                            ensure!(task_peers.contains(&peer), "unlisted RPC caller");
+                            let reply = services.call(peer, false, &bytes).await?;
                             send.write_all(&reply).await?;
                             send.finish()?;
                             Ok::<_, anyhow::Error>(())

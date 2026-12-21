@@ -277,6 +277,15 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
         return submit_job(&mut stream, peer_uid, &body, config.clone(), local_id.clone(), transport.clone(), health.clone(), sticky.clone()).await;
     }
     // Never include input, credentials, URLs or parser messages in a public error.
+    if matches!(path, "/v1/pair/prepare" | "/v1/pair/revoke") {
+        let result = transport.as_ref().as_ref().context("mesh unavailable").and_then(|mesh| {
+            if path == "/v1/pair/prepare" { mesh.prepare_pair(&body) } else { mesh.revoke_pair(&body) }
+        });
+        return match result {
+            Ok(()) => response(&mut stream,"200 OK",json!({"ok":true})).await,
+            Err(_) => response(&mut stream,"400 Bad Request",json!({"error":"pair_rejected"})).await,
+        };
+    }
     if path == "/v1/send" {
         #[derive(Deserialize)]
         struct Send { peer: iroh::EndpointId, #[serde(flatten)] request: mesh_core::named_service::Request }
