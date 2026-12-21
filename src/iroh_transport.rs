@@ -56,6 +56,7 @@ pub struct Config {
     pub max_request_bytes: usize,
     pub relay_policy: Option<Vec<crate::roster::Relay>>,
     pub services: std::collections::BTreeMap<String, PathBuf>,
+    pub live_services: std::collections::BTreeSet<String>,
     #[cfg(unix)]
     pub workload_services: std::collections::BTreeMap<String, crate::workload_stream::Service>,
     pub status_file: Option<PathBuf>,
@@ -97,6 +98,7 @@ impl Default for Config {
             ollama: None,
             max_request_bytes: 100 << 20,
             services: Default::default(),
+            live_services: Default::default(),
             #[cfg(unix)]
             workload_services: Default::default(),
             status_file: None,
@@ -384,7 +386,9 @@ impl MeshTransport {
             rx,
             started,
             executors.clone(),
-            std::sync::Arc::new(crate::named_service::Services::new(config.services.clone(), pairs.clone())),
+            std::sync::Arc::new(crate::named_service::Services::new(
+                config.services.clone(), config.live_services.clone(), pairs.clone(),
+            )),
             #[cfg(unix)]
             std::sync::Arc::new(config.workload_services.clone()),
             std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),

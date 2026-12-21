@@ -87,7 +87,13 @@ with `peer`, `task_id` and `body` to the mapped socket, shuts down its write
 half and reads one JSON result through EOF. Streams have a 128 KiB limit
 per message and a three-second deadline.
 
-The receiver coalesces concurrent calls and retains the most recent 32
+For services that authorize every call and own a durable journal, set
+`live_services = ["workspace"]` at the top level of the receiver TOML, before
+`[services]`. Use the actual service name. The standard Bez Hands socket ending
+in `direct-mcp/service.sock` always uses this mode. Each delivery reaches the
+executor, including retries with a fresh ciphertext for the same operation.
+
+For other services the receiver coalesces concurrent calls and retains the most recent 32
 keys in memory. A key is scoped to caller and service. Reusing the key with
 a different body fails. Omitting the key derives it from the JSON body;
 supply distinct keys for intentionally separate identical operations.

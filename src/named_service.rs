@@ -6,7 +6,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -26,6 +26,7 @@ pub struct Request {
 
 pub struct Services {
     paths: BTreeMap<String, PathBuf>,
+    live: BTreeSet<String>,
     pairs: Arc<Pairs>,
     receipts: Mutex<VecDeque<Receipt>>,
 }
@@ -40,9 +41,10 @@ struct Receipt {
 }
 
 impl Services {
-    pub(crate) fn new(paths: BTreeMap<String, PathBuf>, pairs: Arc<Pairs>) -> Self {
+    pub(crate) fn new(paths: BTreeMap<String, PathBuf>, live: BTreeSet<String>, pairs: Arc<Pairs>) -> Self {
         Self {
             paths,
+            live,
             pairs,
             receipts: Default::default(),
         }
@@ -88,6 +90,14 @@ impl Services {
             let matched = self.pairs.claim(sender, &request.body, Direction::Inbound)?;
             let reply = forward(path, sender, &request).await?;
             self.pairs.finish(matched, &serde_json::from_slice(&reply)?)?;
+            return Ok(reply);
+        }
+        // Only the receiver can reauthorize a retry and compare decrypted commands.
+        if self.live.contains(&request.service) || path.ends_with("direct-mcp/service.sock") {
+            let reply = forward(path, sender, &request).await?;
+            if external {
+                self.pairs.route(sender, &request.service, Direction::Inbound)?;
+            }
             return Ok(reply);
         }
         use sha2::{Digest, Sha256};
