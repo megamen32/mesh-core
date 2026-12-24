@@ -70,3 +70,10 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+[dev-dependencies]
+iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"] }
+
+# iroh 1.5.0 plus one fix, see vendor/iroh/PATCH.md.
+[patch.crates-io]
+iroh = { path = "vendor/iroh" }
