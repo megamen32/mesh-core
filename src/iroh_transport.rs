@@ -34,6 +34,8 @@ pub const TASK: u8 = 4;
 pub const WORKLOAD_STREAM: u8 = 5;
 #[cfg(all(unix,feature="service"))]
 pub const OLLAMA: u8 = 6;
+#[cfg(unix)]
+pub const SERVICE_STREAM: u8 = 7;
 const ATTEMPT: Duration = Duration::from_secs(10);
 
 #[cfg(target_os = "android")]
@@ -57,6 +59,9 @@ pub struct Config {
     pub relay_policy: Option<Vec<crate::roster::Relay>>,
     pub services: std::collections::BTreeMap<String, PathBuf>,
     pub live_services: std::collections::BTreeSet<String>,
+    /// Long-lived byte streams: service name to an absolute local socket.
+    #[cfg(unix)]
+    pub stream_services: std::collections::BTreeMap<String, PathBuf>,
     #[cfg(unix)]
     pub workload_services: std::collections::BTreeMap<String, crate::workload_stream::Service>,
     pub status_file: Option<PathBuf>,
@@ -99,6 +104,8 @@ impl Default for Config {
             max_request_bytes: 100 << 20,
             services: Default::default(),
             live_services: Default::default(),
+            #[cfg(unix)]
+            stream_services: Default::default(),
             #[cfg(unix)]
             workload_services: Default::default(),
             status_file: None,
@@ -240,6 +247,8 @@ pub struct MeshTransport {
     config: Config,
     live: Live,
     pub(crate) pairs: std::sync::Arc<crate::pairing::Pairs>,
+    #[cfg(unix)]
+    pub(crate) service_connections: crate::service_stream::Connections,
     status: watch::Sender<Status>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
@@ -391,6 +400,8 @@ impl MeshTransport {
             )),
             #[cfg(unix)]
             std::sync::Arc::new(config.workload_services.clone()),
+            #[cfg(unix)]
+            std::sync::Arc::new(config.stream_services.clone()),
             std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),
         ));
         Ok(Self {
@@ -399,6 +410,8 @@ impl MeshTransport {
             config,
             live,
             pairs,
+            #[cfg(unix)]
+            service_connections: Default::default(),
             status,
             started,
             policy,
@@ -914,6 +927,8 @@ async fn accept_loop(
     services: std::sync::Arc<crate::named_service::Services>,
     #[cfg(unix)]
     workload_services: std::sync::Arc<std::collections::BTreeMap<String, crate::workload_stream::Service>>,
+    #[cfg(unix)]
+    stream_services: std::sync::Arc<std::collections::BTreeMap<String, PathBuf>>,
     task_peers: std::sync::Arc<std::collections::BTreeSet<EndpointId>>,
 ) {
     while let Some(incoming) = ep.accept().await {
@@ -927,6 +942,8 @@ async fn accept_loop(
         let executors = executors.clone();
         #[cfg(unix)]
         let workload_services = workload_services.clone();
+        #[cfg(unix)]
+        let stream_services = stream_services.clone();
         tokio::spawn(async move {
             let conn = incoming.await?;
             let remote = conn.remote_id();
@@ -953,6 +970,8 @@ async fn accept_loop(
                 let admission = live.clone();
                 #[cfg(unix)]
                 let workload_services = workload_services.clone();
+                #[cfg(unix)]
+                let stream_services = stream_services.clone();
                 let mut snapshot = *status.borrow();
                 snapshot.uptime_s = started.elapsed().as_secs();
                 tokio::spawn(async move {
@@ -974,6 +993,11 @@ async fn accept_loop(
                         let readers = membership.as_ref().map_or(task_peers, |m| &m.members);
                         crate::workload_stream::serve(peer, readers, task_peers, &workload_services, send, recv).await?;
                         return Ok::<_, anyhow::Error>(());
+                    }
+                    #[cfg(unix)]
+                    if frame[0] == SERVICE_STREAM {
+                        ensure!(task_peers.contains(&peer), "unlisted stream caller");
+                        return crate::service_stream::serve(peer, &stream_services, send, recv).await;
                     }
                     if frame[0] == RPC {
                         timeout(crate::named_service::DEADLINE, async {

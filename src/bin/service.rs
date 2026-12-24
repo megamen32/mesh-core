@@ -148,7 +148,48 @@ fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
     }
 }
 
-async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>) -> Result<()> {
+/// A local client that asked for a byte stream to a peer's service. It is
+/// opened after its request slot is free: a slow peer must not block status.
+struct Upgrade { local: UnixStream, peer: iroh::EndpointId, service: String, budget: Duration }
+
+const STREAM_BUDGET: Duration = Duration::from_secs(3);
+const MAX_STREAM_BUDGET_MS: u64 = 15_000;
+const MAX_STREAMS: usize = 128;
+
+fn stream_request(query: &str) -> Option<(iroh::EndpointId, String, Duration)> {
+    let mut fields = std::collections::BTreeMap::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if fields.insert(key.into_owned(), value.into_owned()).is_some() { return None; }
+    }
+    let peer = fields.remove("peer")?.parse().ok()?;
+    let service = fields.remove("service")?;
+    let budget = match fields.remove("budget_ms") {
+        Some(ms) => Duration::from_millis(ms.parse::<u64>().ok().filter(|ms| (1..=MAX_STREAM_BUDGET_MS).contains(ms))?),
+        None => STREAM_BUDGET,
+    };
+    fields.is_empty().then_some((peer, service, budget))
+}
+
+async fn run_stream(mut up: Upgrade, transport: Arc<Option<Arc<MeshTransport>>>, streams: Arc<Semaphore>) -> Result<()> {
+    let Ok(_permit) = streams.try_acquire_owned() else {
+        return response(&mut up.local, "503 Service Unavailable", json!({"error":"streams_busy"})).await;
+    };
+    let mesh = transport.as_ref().as_ref().context("mesh unavailable")?;
+    let Ok(remote) = mesh.open_service(up.peer, &up.service, up.budget).await else {
+        return response(&mut up.local, "502 Bad Gateway", json!({"error":"stream_unavailable"})).await;
+    };
+    up.local.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mesh-stream\r\n\r\n").await?;
+    mesh_core::service_stream::relay(up.local, remote).await
+}
+
+async fn handle(stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>) -> Result<Option<Upgrade>> {
+    let mut upgrade = None;
+    handle_request(stream, uid, config, local_id, transport, health, view, sticky, &mut upgrade).await?;
+    Ok(upgrade)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>, upgrade: &mut Option<Upgrade>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
     let peer_uid = stream.peer_cred()?.uid();
@@ -231,6 +272,20 @@ async fn handle(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, l
         let Some(mesh) = transport.as_ref().as_ref() else {
             return response(&mut stream, "503 Service Unavailable", json!({"error":"mesh_unavailable"})).await;
         };
+        if let Some(query) = path.strip_prefix("/v1/stream?") {
+            let Some((peer, service, budget)) = stream_request(query) else {
+                return response(&mut stream, "400 Bad Request", json!({"error":"invalid_stream_request"})).await;
+            };
+            *upgrade = Some(Upgrade { local: stream, peer, service, budget });
+            return Ok(());
+        }
+        if let Some(query) = path.strip_prefix("/v1/path?") {
+            let peer = url::form_urlencoded::parse(query.as_bytes()).find(|(key,_)| key == "peer").and_then(|(_,id)| id.parse().ok());
+            let Some(peer) = peer else {
+                return response(&mut stream, "400 Bad Request", json!({"error":"peer_required"})).await;
+            };
+            return response(&mut stream, "200 OK", json!({"path":mesh.service_path(peer)})).await;
+        }
         let peers = || mesh.peer_ids().into_iter()
             .filter(|id| *id != mesh.node_id()).collect::<Vec<_>>();
         let result = match path {
@@ -709,6 +764,7 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
         let slots = Arc::new(Semaphore::new(8));
+        let streams = Arc::new(Semaphore::new(MAX_STREAMS));
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let serving = async {
@@ -722,9 +778,11 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
                 let health = health.clone();
                 let view = view.clone();
                 let sticky = sticky.clone();
+                let streams = streams.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = timeout(request_budget, handle(stream, uid, config, local_id, transport, health, view, sticky)).await;
+                    let handled = timeout(request_budget, handle(stream, uid, config, local_id, transport.clone(), health, view, sticky)).await;
+                    drop(permit);
+                    if let Ok(Ok(Some(up))) = handled { let _ = run_stream(up, transport, streams).await; }
                 });
             }
             #[allow(unreachable_code)]
@@ -830,7 +888,7 @@ mod tests {
         if caller == 0 { return; } // Root is explicitly allowed for every owner.
         let result = handle(stream, caller ^ 1, Arc::default(), Arc::default(),
             Arc::new(None), Arc::default(), Arc::default(), Arc::default()).await;
-        assert_eq!(result.unwrap_err().to_string(), "foreign Unix peer");
+        assert_eq!(result.err().unwrap().to_string(), "foreign Unix peer");
     }
     #[test]
     fn stateless_call_keeps_ids_and_does_not_learn_other_call_topology() {

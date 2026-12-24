@@ -52,6 +52,8 @@ pub mod relay_usage;
 
 #[cfg(feature = "transport-iroh")]
 pub mod named_service;
+#[cfg(all(unix, feature = "transport-iroh"))]
+pub mod service_stream;
 
 #[cfg(feature = "transport-iroh")]
 mod pairing;
