@@ -44,3 +44,14 @@ fn pick_matching_gpu_before_dispatch() {
     );
     assert_eq!(choose_peer(&[Slot { free: 1, ..remote }], 5500), None);
 }
+
+#[test]
+fn reject_busy_or_unobservable_disk_before_model_admission() {
+    use mesh_core::ollama::io_pressure_allows;
+    assert!(io_pressure_allows(Some("some avg10=20.0 avg60=10.0 avg300=4.0 total=1\nfull avg10=2.0 avg60=5.0 avg300=2.0 total=1"),5.0));
+    assert!(!io_pressure_allows(Some("full avg10=3.0 avg60=62.55 avg300=20.0 total=1"),5.0));
+    assert!(!io_pressure_allows(Some("some avg60=0.1"),5.0));
+    assert!(!io_pressure_allows(Some("full avg60=NaN"),5.0));
+    assert!(!io_pressure_allows(None,5.0));
+    assert!(!io_pressure_allows(Some("full avg60=0.1"),f64::NAN));
+}
