@@ -22,6 +22,7 @@ const app = net.createServer({allowHalfOpen:true}, socket => {
     socket.end(JSON.stringify({task_id, body, calls:++calls}));
   });
 });
+const raw = net.createServer({allowHalfOpen:true}, socket => { socket.on('error',()=>{}); socket.pipe(socket); });
 let calls = 0;
 try {
   assert.equal(await clients[0].status(), null);
@@ -45,10 +46,14 @@ try {
   const appPath = join(base,'echo.sock');
   app.listen(appPath);
   await once(app,'listening');
+  const rawPath = join(base,'raw.sock');
+  raw.listen(rawPath);
+  await once(raw,'listening');
   for (const [i,p] of paths.entries()) {
     const config = execFileSync(process.env.MESHD,['init-config',signed,pub,join(p,'core.sock'),p],{encoding:'utf8'});
-    await writeFile(join(p,'config'), 'load_interval_secs = 1\nbind_addr = "'+nodes[i].addrs_hint[0]+'"\n'+config.replace('use_n0_public_relays = true','use_n0_public_relays = false')+'\n[services]\necho = '+JSON.stringify(appPath));
-    const child = spawn(process.env.MESHD,['--config',join(p,'config')],{stdio:['ignore','ignore','inherit']});
+    await writeFile(join(p,'config'), 'load_interval_secs = 1\nbind_addr = "'+nodes[i].addrs_hint[0]+'"\n'+config.replace('use_n0_public_relays = true','use_n0_public_relays = false')+'\n[services]\necho = '+JSON.stringify(appPath)+'\n[stream_services]\nraw = '+JSON.stringify(rawPath));
+    // A host may still run the former unit with 64 descriptors.
+    const child = spawn('sh',['-c','ulimit -n 64; exec "$0" --config "$1"',process.env.MESHD,join(p,'config')],{stdio:['ignore','ignore','inherit']});
     children.push(child);
   }
   let loads;
@@ -72,12 +77,61 @@ try {
   const automatic = {peer:nodes[1].node_id,service:'echo',body:'automatic'};
   assert.deepEqual(await clients[0].send(automatic), await clients[0].send(automatic));
   assert.equal(calls,2);
+  // A byte stream to the peer's service has neither the RPC deadline nor its limit.
+  const sockets = [];
+  const open = (service) => new Promise((resolve, reject) => {
+    const socket = net.connect({path:join(paths[0],'core.sock'), allowHalfOpen:true});
+    sockets.push(socket);
+    socket.on('error', reject);
+    socket.on('end', () => reject(new Error('closed before the response head')));
+    let head = Buffer.alloc(0);
+    const read = chunk => {
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      socket.off('data', read);
+      resolve({status:Number(head.toString('latin1').split(' ')[1]), rest:head.subarray(end+4), socket});
+    };
+    socket.on('data', read);
+    socket.write(`GET /v1/stream?peer=${nodes[1].node_id}&service=${service} HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: mesh-stream\r\n\r\n`);
+  });
+  const refused = await open('absent');
+  assert.equal(refused.status, 502);
+  refused.socket.destroy();
+  const stream = await open('raw');
+  assert.equal(stream.status, 101);
+  const chunks = [stream.rest];
+  stream.socket.on('data', chunk => chunks.push(chunk));
+  const payload = Buffer.alloc(400000, 'x');
+  stream.socket.write(payload);
+  // Many open streams must not take the slots of ordinary requests.
+  const held = await Promise.all(Array.from({length:20}, () => open('raw')));
+  assert.deepEqual(held.map(h => h.status), Array(20).fill(101));
+  assert.equal((await clients[0].peers()).peers.length, 1);
+  held.forEach(h => h.socket.destroy());
+  await sleep(3200);
+  stream.socket.end('tail');
+  await once(stream.socket, 'end');
+  const received = Buffer.concat(chunks).toString();
+  const line = received.indexOf('\n');
+  assert.deepEqual(JSON.parse(received.slice(0,line)), {peer:nodes[0].node_id, service:'raw'});
+  assert.equal(received.slice(line+1), payload.toString()+'tail');
+  // More streams than descriptors: the daemon refuses or waits, but stays up.
+  const flood = Array.from({length:80}, () => open('raw').catch(() => null));
+  await sleep(1500);
+  sockets.forEach(s => s.destroy());
+  await Promise.race([Promise.all(flood), sleep(100)]);
+  assert.equal(children[0].exitCode, null);
+  let after;
+  for (let i=0;i<50 && after?.status!==101;i++) { await sleep(100); after = await open('raw').catch(() => null); }
+  assert.equal(after?.status, 101);
+  after.socket.destroy();
   console.log('PASS signed roster, owner, peers, fresh loads, normalize, named RPC replay and absent daemon');
 } finally {
   await Promise.all(children.map(async child => {
     if (child.exitCode!==null || child.signalCode!==null) return;
     const stopped=once(child,'exit'); child.kill(); await stopped;
   }));
-  app.close();
+  app.close(); raw.close();
   await rm(base,{recursive:true,force:true});
 }

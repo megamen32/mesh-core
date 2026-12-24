@@ -24,6 +24,8 @@ is optional. Adoption by those products is a separate rollout.
 | GET /v1/loads | `loads` contains the local sample and received gossip. Each row has `load`, `age_ms` and `stale`. An unobserved node has no row. |
 | GET /v1/owner?role=NAME | URL-encoded role and its `owner` record. An unknown role returns null. |
 | POST /v1/send | Sends JSON to a single named service on a roster peer. Returns the service's JSON reply. |
+| GET /v1/stream?peer=ID&service=NAME[&budget_ms=1..15000] | Opens a byte stream to a `stream_services` entry of a roster peer. See [Service streams](#service-streams). |
+| GET /v1/path?peer=ID | `path` is the route iroh selected for service streams: `kind` (`direct` or `relay`), `remote` and `rtt_ms`. Null without a live connection. |
 | POST /v1/normalize, /v1/place, /v1/topology, /v1/task/run | Existing private core contracts, including the caller-supplied placement snapshot. |
 | GET /v1/models | Operator-approved, policy-allowed catalog models; does not launch a container. |
 | POST /v1/jobs | When configured, persist and start a bounded detached task; async replies `202` with `Location`, hybrid waits for the caller-specified bound. |
@@ -101,6 +103,35 @@ For side effects the application must persist the key and result with the
 effect. This allows lost acknowledgements, daemon restarts and cache eviction
 to be reconciled at the component that owns the operation.
 
+## Service streams
+
+Named requests are bounded to three seconds and 128 KiB. A service stream has
+no size or time limit and suits HTTP or another protocol between two hosts.
+
+```toml
+[stream_services]
+hub = "/run/user/1000/product/hub.sock"
+```
+
+The caller sends `GET /v1/stream?peer=ID&service=hub` to its local socket. `101
+Switching Protocols` means the remote daemon has already connected `hub.sock`;
+raw bytes follow in both directions, with half-close. Any other answer (`502`,
+`503`, `400`) means that no byte of the caller reached the peer, so the caller
+may use another route. After `101` a broken stream says nothing about delivery:
+the daemon never resends, and the caller must not either unless its request is
+safe to repeat. The default budget for opening is three seconds.
+
+The receiving service first reads one JSON line, `{"peer":"ID","service":"hub"}`,
+written by its own daemon. It identifies the roster peer and grants nothing.
+Only the account that owns the private socket can write that line.
+
+All streams to one peer share an iroh connection. When the direct path is lost,
+iroh moves the running streams to the relay; bytes in flight are delivered once.
+An older daemon refuses the unknown stream kind, which the caller sees as `502`.
+A daemon carries at most 128 outgoing and 128 incoming streams. A further
+outgoing one receives `503`. A receiver at its limit refuses the stream, which
+the caller sees as `502`.
+
 ## Install on Linux
 
 Use the signed domain roster, its independently provisioned public key and
@@ -149,7 +180,8 @@ set a top-level `relay_policy` array of roster-style entries. The
 `use_n0_public_relays` option appends public fallback. The generated
 `[limits]` section sets 25% CPU, MemoryHigh 32 MiB, MemoryMax 64 MiB and
 16 tasks. Re-run the installer after editing limits. The unit also sets
-MemorySwapMax=0 and LimitNOFILE=64. Restart the service after editing other
+MemorySwapMax=0 and LimitNOFILE=512, one descriptor for each of the 256 possible
+streams and a reserve. Raise `memory_max_mib` for many large streams. Restart the service after editing other
 runtime settings.
 
 ## T14 acceptance
