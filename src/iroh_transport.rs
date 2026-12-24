@@ -3,7 +3,7 @@ use crate::quality::{Load, Reply, Status};
 use crate::live_roster::Live;
 use anyhow::{ensure, Context, Result};
 use iroh::{
-    endpoint::{presets, Connection, TransportAddrUsage},
+    endpoint::{presets, Connection, QuicTransportConfig, TransportAddrUsage},
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher,
 };
@@ -37,6 +37,11 @@ pub const OLLAMA: u8 = 6;
 #[cfg(unix)]
 pub const SERVICE_STREAM: u8 = 7;
 const ATTEMPT: Duration = Duration::from_secs(10);
+/// A silent path is given up after this long, and the connection moves to
+/// another one. Three missed probes declare a peer dead after 15 seconds, so a
+/// path must be replaced well before that, not at the same moment.
+const PATH_IDLE: Duration = Duration::from_secs(5);
+const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "android")]
 pub use iroh::dns::install_android_jni_context;
@@ -311,8 +316,13 @@ impl MeshTransport {
             builder = builder.clear_ip_transports().bind_addr(addr)?;
         }
         let relay_usage = crate::relay_usage::RelayUsageSink::default();
+        let transport = QuicTransportConfig::builder()
+            .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
+            .default_path_max_idle_timeout(PATH_IDLE)
+            .build();
         let endpoint = builder
             .hooks(relay_usage.clone())
+            .transport_config(transport)
             .secret_key(key)
             .alpns(vec![ALPN.to_vec()])
             .bind()
@@ -514,14 +524,11 @@ impl MeshTransport {
                 let reply = if Some(id) == drop_id {
                     None
                 } else {
-                    timeout(timeout_budget, self.probe(id, connection))
+                    timeout(timeout_budget, self.probe(id, connection, timeout_budget / 3))
                         .await
                         .ok()
                         .and_then(Result::ok)
                 };
-                if reply.is_none() {
-                    *connection = None;
-                }
                 (id, reply)
             }});
             let results = tokio::select! {
@@ -572,16 +579,34 @@ impl MeshTransport {
         }
     }
 
-    async fn probe(&self, id: EndpointId, cached: &mut Option<Connection>) -> Result<Reply> {
-        if let Some(conn) = cached {
-            if let Ok(reply) = echo(conn).await {
-                return Ok(reply);
+    /// Ask the peer over the connection in use. When it stays silent for `patience`,
+    /// ask over a new connection as well and keep whichever answers: a lost path
+    /// moves to the relay inside the old connection, a restarted peer only
+    /// answers a new one.
+    async fn probe(&self, id: EndpointId, cached: &mut Option<Connection>, patience: Duration) -> Result<Reply> {
+        let current = cached.clone();
+        let known = async {
+            match &current {
+                Some(conn) => echo(conn).await,
+                None => anyhow::bail!("no connection yet"),
             }
+        };
+        let fresh = async {
+            if current.is_some() {
+                sleep(patience).await;
+            }
+            let conn = self.connect(id, &[]).await?;
+            let reply = echo(&conn).await?;
+            Ok::<_, anyhow::Error>((conn, reply))
+        };
+        tokio::select! {
+            Ok(reply) = known => Ok(reply),
+            Ok((conn, reply)) = fresh => {
+                *cached = Some(conn);
+                Ok(reply)
+            }
+            else => anyhow::bail!("peer did not answer"),
         }
-        let conn = self.connect(id, &[]).await?;
-        let reply = echo(&conn).await?;
-        *cached = Some(conn);
-        Ok(reply)
     }
 
     pub fn node_id(&self) -> EndpointId {
