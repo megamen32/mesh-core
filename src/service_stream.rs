@@ -13,12 +13,13 @@ use iroh::{
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{copy_bidirectional_with_sizes, AsyncReadExt, AsyncWriteExt, Join},
     net::UnixStream,
+    sync::Semaphore,
     time::{timeout_at, Instant},
 };
 
@@ -26,6 +27,8 @@ const BUFFER: usize = 32 * 1024;
 const NAME_LIMIT: usize = 128;
 const ACCEPTED: u8 = 1;
 const ADMISSION: Duration = Duration::from_secs(3);
+/// Streams a daemon carries at once, counted separately for each direction.
+pub const MAX_STREAMS: usize = 128;
 /// How long an idle connection may take to prove that its peer still answers.
 const REUSE: Duration = Duration::from_millis(1200);
 
@@ -122,9 +125,27 @@ async fn admit(peer: EndpointId, services: &BTreeMap<String, PathBuf>, recv: &mu
     Ok(local)
 }
 
-pub(crate) async fn serve(peer: EndpointId, services: &BTreeMap<String, PathBuf>, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
-    let admitted = timeout_at(Instant::now() + ADMISSION, admit(peer, services, &mut recv)).await;
-    let Ok(Ok(local)) = admitted else {
+/// Services offered to roster peers and the slots their streams share.
+#[derive(Clone)]
+pub(crate) struct Offered {
+    services: Arc<BTreeMap<String, PathBuf>>,
+    slots: Arc<Semaphore>,
+}
+
+impl Offered {
+    pub(crate) fn new(services: BTreeMap<String, PathBuf>) -> Self {
+        Self { services: Arc::new(services), slots: Arc::new(Semaphore::new(MAX_STREAMS)) }
+    }
+}
+
+pub(crate) async fn serve(peer: EndpointId, offered: Offered, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+    // Held until the stream ends, so peers together cannot exhaust sockets.
+    let slot = offered.slots.try_acquire();
+    let admitted = match &slot {
+        Ok(_) => timeout_at(Instant::now() + ADMISSION, admit(peer, &offered.services, &mut recv)).await.ok().and_then(Result::ok),
+        Err(_) => None,
+    };
+    let Some(local) = admitted else {
         send.write_u8(0).await?;
         send.finish()?;
         return Ok(());

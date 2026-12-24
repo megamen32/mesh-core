@@ -128,7 +128,9 @@ Only the account that owns the private socket can write that line.
 All streams to one peer share an iroh connection. When the direct path is lost,
 iroh moves the running streams to the relay; bytes in flight are delivered once.
 An older daemon refuses the unknown stream kind, which the caller sees as `502`.
-At most 128 streams are open per daemon; further ones receive `503`.
+A daemon carries at most 128 outgoing and 128 incoming streams. A further
+outgoing one receives `503`. A receiver at its limit refuses the stream, which
+the caller sees as `502`.
 
 ## Install on Linux
 

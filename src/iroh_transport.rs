@@ -401,7 +401,7 @@ impl MeshTransport {
             #[cfg(unix)]
             std::sync::Arc::new(config.workload_services.clone()),
             #[cfg(unix)]
-            std::sync::Arc::new(config.stream_services.clone()),
+            crate::service_stream::Offered::new(config.stream_services.clone()),
             std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),
         ));
         Ok(Self {
@@ -928,7 +928,7 @@ async fn accept_loop(
     #[cfg(unix)]
     workload_services: std::sync::Arc<std::collections::BTreeMap<String, crate::workload_stream::Service>>,
     #[cfg(unix)]
-    stream_services: std::sync::Arc<std::collections::BTreeMap<String, PathBuf>>,
+    stream_services: crate::service_stream::Offered,
     task_peers: std::sync::Arc<std::collections::BTreeSet<EndpointId>>,
 ) {
     while let Some(incoming) = ep.accept().await {
@@ -997,7 +997,7 @@ async fn accept_loop(
                     #[cfg(unix)]
                     if frame[0] == SERVICE_STREAM {
                         ensure!(task_peers.contains(&peer), "unlisted stream caller");
-                        return crate::service_stream::serve(peer, &stream_services, send, recv).await;
+                        return crate::service_stream::serve(peer, stream_services, send, recv).await;
                     }
                     if frame[0] == RPC {
                         timeout(crate::named_service::DEADLINE, async {

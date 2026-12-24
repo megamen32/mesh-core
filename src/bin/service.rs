@@ -154,7 +154,6 @@ struct Upgrade { local: UnixStream, peer: iroh::EndpointId, service: String, bud
 
 const STREAM_BUDGET: Duration = Duration::from_secs(3);
 const MAX_STREAM_BUDGET_MS: u64 = 15_000;
-const MAX_STREAMS: usize = 128;
 
 fn stream_request(query: &str) -> Option<(iroh::EndpointId, String, Duration)> {
     let mut fields = std::collections::BTreeMap::new();
@@ -764,7 +763,7 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
         let slots = Arc::new(Semaphore::new(8));
-        let streams = Arc::new(Semaphore::new(MAX_STREAMS));
+        let streams = Arc::new(Semaphore::new(mesh_core::service_stream::MAX_STREAMS));
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let serving = async {

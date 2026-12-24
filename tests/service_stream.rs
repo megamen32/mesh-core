@@ -1,6 +1,7 @@
 //! A stream to a peer's local service: no size limit and no RPC deadline.
 #![cfg(all(unix, feature = "transport-iroh"))]
 use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
+use mesh_core::service_stream::MAX_STREAMS;
 use std::{path::Path, sync::Arc, time::Duration};
 use tempfile::tempdir;
 use tokio::{
@@ -145,5 +146,39 @@ async fn a_restarted_peer_is_reached_again() -> anyhow::Result<()> {
     timeout(Duration::from_secs(2), stream.read_exact(&mut first)).await??;
     assert_eq!(&first, b"{");
     server.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_peers_share_the_receivers_stream_limit() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let callers = [key(dir.path(), "first"), key(dir.path(), "second")];
+    let socket = dir.path().join("hub.sock");
+    echo(&socket);
+    let server = MeshTransport::start(Config {
+        stream_services: [("hub".into(), socket)].into(),
+        peers: callers.map(|node_id| Peer { node_id, addresses: vec![], relay_url: None }).into(),
+        ..local(dir.path(), "server")
+    }).await?;
+    let mut clients = vec![];
+    for name in ["first", "second"] {
+        clients.push(MeshTransport::start(Config {
+            peers: vec![Peer { node_id: server.node_id(), addresses: server.bound_sockets(), relay_url: None }],
+            ..local(dir.path(), name)
+        }).await?);
+    }
+    let mut open = vec![];
+    for n in 0..MAX_STREAMS {
+        open.push(clients[n % 2].open_service(server.node_id(), "hub", BUDGET).await?);
+    }
+    for client in &clients {
+        assert!(client.open_service(server.node_id(), "hub", BUDGET).await.is_err(), "stream above the limit");
+    }
+    // Ending one stream gives its slot to any peer.
+    let mut ended = open.pop().unwrap();
+    ended.shutdown().await?;
+    timeout(BUDGET, ended.read_to_end(&mut vec![])).await??;
+    sleep(Duration::from_millis(200)).await;
+    clients[0].open_service(server.node_id(), "hub", BUDGET).await?;
     Ok(())
 }
