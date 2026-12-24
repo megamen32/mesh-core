@@ -4,7 +4,8 @@ ARG RUNTIME_IMAGE
 FROM ${BUILD_IMAGE} AS builder
 WORKDIR /src
 COPY . .
-RUN cargo build --locked --release --features service --bin mesh-core-service
+ENV CARGO_INCREMENTAL=0
+RUN cargo build --locked --release --features service --bin mesh-core-service -j 2
 FROM ${RUNTIME_IMAGE}
 COPY --from=builder /src/target/release/mesh-core-service /usr/local/bin/mesh-core-service
 COPY deploy/k3s/controller.py /usr/local/bin/meshcompute-controller.py
