@@ -17,7 +17,7 @@ MemoryHigh=32M
 MemoryMax=64M
 MemorySwapMax=0
 TasksMax=16
-LimitNOFILE=64
+LimitNOFILE=512
 
 [Install]
 WantedBy=default.target

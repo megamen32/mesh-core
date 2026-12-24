@@ -52,7 +52,8 @@ try {
   for (const [i,p] of paths.entries()) {
     const config = execFileSync(process.env.MESHD,['init-config',signed,pub,join(p,'core.sock'),p],{encoding:'utf8'});
     await writeFile(join(p,'config'), 'load_interval_secs = 1\nbind_addr = "'+nodes[i].addrs_hint[0]+'"\n'+config.replace('use_n0_public_relays = true','use_n0_public_relays = false')+'\n[services]\necho = '+JSON.stringify(appPath)+'\n[stream_services]\nraw = '+JSON.stringify(rawPath));
-    const child = spawn(process.env.MESHD,['--config',join(p,'config')],{stdio:['ignore','ignore','inherit']});
+    // A host may still run the former unit with 64 descriptors.
+    const child = spawn('sh',['-c','ulimit -n 64; exec "$0" --config "$1"',process.env.MESHD,join(p,'config')],{stdio:['ignore','ignore','inherit']});
     children.push(child);
   }
   let loads;
@@ -77,9 +78,12 @@ try {
   assert.deepEqual(await clients[0].send(automatic), await clients[0].send(automatic));
   assert.equal(calls,2);
   // A byte stream to the peer's service has neither the RPC deadline nor its limit.
+  const sockets = [];
   const open = (service) => new Promise((resolve, reject) => {
     const socket = net.connect({path:join(paths[0],'core.sock'), allowHalfOpen:true});
+    sockets.push(socket);
     socket.on('error', reject);
+    socket.on('end', () => reject(new Error('closed before the response head')));
     let head = Buffer.alloc(0);
     const read = chunk => {
       head = Buffer.concat([head, chunk]);
@@ -102,6 +106,7 @@ try {
   stream.socket.write(payload);
   // Many open streams must not take the slots of ordinary requests.
   const held = await Promise.all(Array.from({length:20}, () => open('raw')));
+  assert.deepEqual(held.map(h => h.status), Array(20).fill(101));
   assert.equal((await clients[0].peers()).peers.length, 1);
   held.forEach(h => h.socket.destroy());
   await sleep(3200);
@@ -111,6 +116,16 @@ try {
   const line = received.indexOf('\n');
   assert.deepEqual(JSON.parse(received.slice(0,line)), {peer:nodes[0].node_id, service:'raw'});
   assert.equal(received.slice(line+1), payload.toString()+'tail');
+  // More streams than descriptors: the daemon refuses or waits, but stays up.
+  const flood = Array.from({length:80}, () => open('raw').catch(() => null));
+  await sleep(1500);
+  sockets.forEach(s => s.destroy());
+  await Promise.race([Promise.all(flood), sleep(100)]);
+  assert.equal(children[0].exitCode, null);
+  let after;
+  for (let i=0;i<50 && after?.status!==101;i++) { await sleep(100); after = await open('raw').catch(() => null); }
+  assert.equal(after?.status, 101);
+  after.socket.destroy();
   console.log('PASS signed roster, owner, peers, fresh loads, normalize, named RPC replay and absent daemon');
 } finally {
   await Promise.all(children.map(async child => {

@@ -154,6 +154,7 @@ struct Upgrade { local: UnixStream, peer: iroh::EndpointId, service: String, bud
 
 const STREAM_BUDGET: Duration = Duration::from_secs(3);
 const MAX_STREAM_BUDGET_MS: u64 = 15_000;
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
 fn stream_request(query: &str) -> Option<(iroh::EndpointId, String, Duration)> {
     let mut fields = std::collections::BTreeMap::new();
@@ -769,7 +770,11 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         let serving = async {
             loop {
                 let permit = slots.clone().acquire_owned().await?;
-                let (stream, _) = listener.accept().await?;
+                // Out of descriptors, the daemon keeps its streams and tries again.
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(_) => { tokio::time::sleep(ACCEPT_RETRY).await; continue; }
+                };
                 let uid = owned.uid();
                 let config = config.clone();
                 let local_id = local_id.clone();

@@ -180,7 +180,8 @@ set a top-level `relay_policy` array of roster-style entries. The
 `use_n0_public_relays` option appends public fallback. The generated
 `[limits]` section sets 25% CPU, MemoryHigh 32 MiB, MemoryMax 64 MiB and
 16 tasks. Re-run the installer after editing limits. The unit also sets
-MemorySwapMax=0 and LimitNOFILE=64. Restart the service after editing other
+MemorySwapMax=0 and LimitNOFILE=512, one descriptor for each of the 256 possible
+streams and a reserve. Raise `memory_max_mib` for many large streams. Restart the service after editing other
 runtime settings.
 
 ## T14 acceptance

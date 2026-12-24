@@ -45,14 +45,25 @@ pub struct ServicePath {
 /// The latest connection to each peer. Streams keep their own handle, so a
 /// replaced connection closes when its last stream ends.
 #[derive(Default)]
-pub(crate) struct Connections(Mutex<BTreeMap<EndpointId, Connection>>);
+pub(crate) struct Connections {
+    latest: Mutex<BTreeMap<EndpointId, Connection>>,
+    /// One dial at a time per peer: simultaneous streams wait and share it.
+    dialing: Mutex<BTreeMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    dialed: std::sync::atomic::AtomicUsize,
+}
 
 impl Connections {
     fn get(&self, peer: EndpointId) -> Option<Connection> {
-        self.0.lock().unwrap().get(&peer).filter(|c| c.close_reason().is_none()).cloned()
+        self.latest.lock().unwrap().get(&peer).filter(|c| c.close_reason().is_none()).cloned()
     }
     fn put(&self, peer: EndpointId, conn: Connection) {
-        self.0.lock().unwrap().insert(peer, conn);
+        self.latest.lock().unwrap().insert(peer, conn);
+        #[cfg(test)]
+        self.dialed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn dial(&self, peer: EndpointId) -> Arc<tokio::sync::Mutex<()>> {
+        self.dialing.lock().unwrap().entry(peer).or_default().clone()
     }
 }
 
@@ -93,16 +104,29 @@ impl MeshTransport {
         ensure!(peer != self.node_id() && self.peer_ids().contains(&peer), "unlisted service peer");
         ensure!(self.writer_allowed(self.node_id()), "new service caller in limited mode");
         let deadline = Instant::now() + budget;
-        if let Some(conn) = self.service_connections.get(peer) {
+        let cached = self.service_connections.get(peer);
+        if let Some(conn) = &cached {
             // A quiet connection may belong to a peer that has restarted.
-            match timeout_at(deadline.min(Instant::now() + REUSE), offer(&conn, service)).await {
+            match timeout_at(deadline.min(Instant::now() + REUSE), offer(conn, service)).await {
                 Ok(Ok(Some(stream))) => return Ok(stream),
                 Ok(Ok(None)) => anyhow::bail!("peer refused the service"),
                 _ => {}
             }
         }
-        let conn = timeout_at(deadline, self.connect(peer, &[])).await??;
-        self.service_connections.put(peer, conn.clone());
+        let dial = self.service_connections.dial(peer);
+        let dialing = timeout_at(deadline, dial.lock()).await?;
+        // Another request may have replaced the connection during the wait.
+        let replaced = self.service_connections.get(peer)
+            .filter(|conn| cached.as_ref().is_none_or(|old| old.stable_id() != conn.stable_id()));
+        let conn = match replaced {
+            Some(conn) => conn,
+            None => {
+                let conn = timeout_at(deadline, self.connect(peer, &[])).await??;
+                self.service_connections.put(peer, conn.clone());
+                conn
+            }
+        };
+        drop(dialing);
         timeout_at(deadline, offer(&conn, service)).await??.context("peer refused the service")
     }
 
@@ -158,4 +182,42 @@ pub(crate) async fn serve(peer: EndpointId, offered: Offered, mut send: SendStre
 pub async fn relay(mut local: UnixStream, mut remote: ServiceStream) -> Result<()> {
     copy_bidirectional_with_sizes(&mut local, &mut remote, BUFFER, BUFFER).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iroh_transport::{Config, Peer};
+
+    fn local(dir: &Path, name: &str) -> Config {
+        Config { key_path: Some(dir.join(name)), use_n0_public_relays: false,
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()), ..Config::default() }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_first_streams_share_one_connection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = iroh::SecretKey::generate();
+        std::fs::write(dir.path().join("client"), key.to_bytes())?;
+        let socket = dir.path().join("hub.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket)?;
+        let server = MeshTransport::start(Config {
+            stream_services: [("hub".into(), socket)].into(),
+            peers: vec![Peer { node_id: key.public(), addresses: vec![], relay_url: None }],
+            ..local(dir.path(), "server")
+        }).await?;
+        let client = Arc::new(MeshTransport::start(Config {
+            peers: vec![Peer { node_id: server.node_id(), addresses: server.bound_sockets(), relay_url: None }],
+            ..local(dir.path(), "client")
+        }).await?);
+        let peer = server.node_id();
+        let opening: Vec<_> = (0..8).map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move { client.open_service(peer, "hub", Duration::from_secs(3)).await })
+        }).collect();
+        let mut streams = vec![];
+        for stream in opening { streams.push(stream.await??); }
+        assert_eq!(client.service_connections.dialed.load(std::sync::atomic::Ordering::Relaxed), 1);
+        Ok(())
+    }
 }
