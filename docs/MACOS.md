@@ -35,3 +35,16 @@ Product adoption is explicit: Herder uses `AGENT_HERDER_MESH_CORE_SOCKET`,
 GPTAdmin uses its existing configured core client, and GrepMesh pins the common
 Rust library. Statically linked GrepMesh needs a rebuilt product for new library
 code; publishing a common-core commit does not change running binaries.
+
+## meshd and the Local Network permission
+
+macOS 15 and later block LAN sends from a LaunchAgent until the user grants it
+the Local Network permission. meshd then gets EHOSTUNREACH (os error 65) for
+every direct path to a LAN peer, falls back to the relay, and named-service
+calls fail with send_failed. The same binary started over SSH works, because
+Apple exempts it; see TN3179. System LaunchDaemons are exempt as well.
+
+deploy/meshd-macos-daemon.sh installs meshd as a LaunchDaemon that still runs as
+the ordinary user. It needs sudo once; "uninstall" returns to the LaunchAgent.
+Granting the permission in System Settings also works, but macOS tracks it by
+code identity, so an unsigned binary can lose it on every update.
