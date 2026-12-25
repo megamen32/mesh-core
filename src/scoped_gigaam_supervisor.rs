@@ -364,3 +364,19 @@ impl<C: ContainerReceipts> Effects for HostEffects<C> {
         child.stop_confirmed(plan,self.stop_timeout)
     }
 }
+
+
+#[cfg(all(test,feature="transport-iroh"))]
+pub(crate) static TEST_SCOPE_LOCK:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
+
+// Preserve the production launcher's cleared env. Fixture-only scripts use
+// the test runner's actual Python interpreter rather than an OS shim, which
+// can serialize startup under a parallel test suite.
+#[cfg(all(test,feature="transport-iroh"))]
+pub(crate) fn fixture_launcher_bytes(source:&str)->String {
+    let python=std::env::var_os("PATH").and_then(|path|std::env::split_paths(&path)
+        .map(|dir|dir.join("python3")).find(|path|path.is_file()))
+        .and_then(|path|path.canonicalize().ok())
+        .expect("Python 3 fixture interpreter");
+    format!("#!{}\n{}",python.display(),source.lines().skip(1).collect::<Vec<_>>().join("\n"))
+}

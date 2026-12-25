@@ -121,12 +121,14 @@ unresolved until trusted reconciliation; failed/malformed list output, root
 identity changes, or current live scope activity cannot be treated as clear.
 It never deletes, restarts or releases an orphan.
 
-Next: connect the tested collector/reservation and scoped receipt supervisor
-to the existing admitted task lifecycle (`Pool::start_http` and
-completion/idle/pressure callbacks), and supply a trusted verified runtime
-binding on boot. Require the startup inventory proof, keep the existing
-isolated CPU admission unchanged, and verify Linux physical/GPU effects before
-activation. A dedicated GPU admission policy, verified local launcher/cache,
+The scoped admitted task runtime now attaches the reservation and supervisor
+to actual Pool slot ownership, reuses the existing local HTTP port/health
+and completion path, and routes idle/pressure reaper callbacks through the
+retained scope receipts. The remaining activation boundary is the trusted
+verified runtime binding on boot and reviewed connection from the exact
+public class eligibility/admission path. Require the startup inventory proof,
+keep the isolated CPU admission unchanged, and verify Linux physical/GPU
+effects before activation. A dedicated GPU admission policy, verified local launcher/cache,
 and actual eligible host status are prerequisites of any attach call; a
 raw class or config entry cannot advertise or run. No alternative argv
 executor may bypass this scope. Test actual
@@ -214,11 +216,42 @@ against the actual Pool state, including stale artifacts, changed pressure or
 capacity, and wrong image digest. No real GPU, Docker daemon or broker calls
 were made.
 
-This is still not Pool activation: the exact class remains excluded from
-advertisement, warm classes and all execution paths. A trusted provisioner
-must establish real host broker/cache binding, and the existing admitted
-task/idle/pressure lifecycle must call this reservation/supervisor boundary
-and retain its ownership through confirmed retirement. Validate complete
-cold load/idle removal and Linux pressure guards on an eligible single-CUDA
-host before enabling the class. No production config or deployment is
-supplied.
+## Staged admitted-task and idle/pressure integration
+
+`Reserved.into_runtime` now attaches the existing owned Supervisor and
+ContainerReceipts to the exact Pool slot and holds its scope process through
+task execution and reaping. A cold request starts the private socket first,
+uses the existing Docker run receipt, checks an exact single loopback
+published port and /health readiness, and sends the existing bounded HTTP
+invocation. Complete responses return the busy claim to the idle slot; the
+same warm scope handles another task, and the actual Pool idle reaper calls
+the retained supervisor for Docker removal, broker reconciliation, then
+facade shutdown and final slot release. No duplicate transport or generic
+executor was added. A task deadline, truncated/failed reply, or uncertain
+startup retains the reservation and attached scope; dropping the caller
+does not cancel admitted execution. Ordinary idle removal cannot stop
+quarantined work. Existing emergency host pressure removal is preserved,
+with scoped cleanup/retries still retaining ownership until Docker is
+confirmed absent, broker proof is fresh, and the owned facade exits.
+Scoped retirement is separately scheduled (one outstanding waiter per
+scope), so stalled scoped reconciliation does not block the ordinary CPU
+job reaper. The current pressure-trip Docker removal still runs immediately;
+scoped receipt finalization remains gated.
+
+The source integration is tested by isolated fake Docker, fake physical
+collector and loopback worker/broker fixtures, including cold result, warm
+reuse, actual idle reaper, unknown timeout retention, and caller loss. Weak
+Pool references avoid a supervisor/Pool reference cycle. A pressure trip
+before an admitted scope starts, or an ambiguous launcher startup without a
+complete supervisor handle, remains conservatively reserved pending trusted
+reconciliation; do not recycle or force-release to speed recovery. Future
+public activation must pass the actual remaining admitted deadline (including
+startup) through this staged path.
+
+This is still not live Pool activation: the exact class remains excluded
+from advertisement, warm classes and public/argv execution entry points.
+A trusted provisioner must establish real host broker/cache binding and
+connect the exact verified class to these staged collector/reservation/
+execution boundaries. Validate complete cold load/idle removal and Linux
+pressure guards on an eligible single-CUDA host before enabling the class.
+No production config or deployment is supplied.

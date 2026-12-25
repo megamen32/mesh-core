@@ -9,7 +9,7 @@ use crate::scoped_gigaam::{Plan, Removal, StartOutcome, CLASS, VRAM_MB, Phase};
 use crate::scoped_gigaam_supervisor::{ContainerReceipts, HostEffects, Supervisor};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
-use std::{sync::Arc,time::Duration};
+use std::{sync::{Arc,Weak},time::Duration};
 use tokio::runtime::Handle;
 
 #[derive(Debug)]
@@ -26,7 +26,7 @@ impl Record {
 /// Calls existing asynchronous Pool receipt edges from a dedicated blocking
 /// scoped supervisor. Never use on an async scheduler/reactor thread.
 pub(super) struct Adapter {
-    pool: Arc<Pool>,
+    pool: Weak<Pool>,
     runtime: Handle,
     name: String,
     profile: String,
@@ -45,20 +45,22 @@ impl Adapter {
             ensure!(!state.scoped.values().any(|r|r.profile==plan.profile()),"scope profile already assigned");
             state.scoped.insert(name.clone(),Record::new(plan.profile()));
         }
-        Ok(Self{pool,runtime,name,profile:plan.profile().to_owned()})
+        Ok(Self{pool:Arc::downgrade(&pool),runtime,name,profile:plan.profile().to_owned()})
     }
 
     /// Construct the receipt handle after the atomic admission already
     /// reserved and bound the generation under the Pool lock.
     pub(super) fn for_reserved(pool:Arc<Pool>,runtime:Handle,name:String,plan:&Plan)->Result<Self>{
-        let adapter=Self{pool,runtime,name,profile:plan.profile().to_owned()};
+        let adapter=Self{pool:Arc::downgrade(&pool),runtime,name,profile:plan.profile().to_owned()};
         adapter.verify(plan)?;
         Ok(adapter)
     }
 
+    fn pool(&self)->Result<Arc<Pool>>{self.pool.upgrade().context("scoped Pool unavailable")}
     fn verify(&self, plan:&Plan)->Result<()> {
         ensure!(plan.profile()==self.profile,"profile mismatch");
-        let state=self.pool.state.lock().unwrap();
+        let pool=self.pool()?;
+        let state=pool.state.lock().unwrap();
         let record=state.scoped.get(&self.name).context("scoped reservation missing")?;
         ensure!(record.profile==self.profile && state.slots.iter().any(|s|s.name==self.name && s.class==CLASS),
             "scoped slot ownership mismatch");
@@ -71,16 +73,18 @@ impl Adapter {
         ensure!(supervisor.profile()==self.profile && supervisor.slot_name()==self.name
             && supervisor.phase()==Phase::Retired && !supervisor.holds_scope()
             && !supervisor.holds_reservation(),"scope shutdown proof missing");
-        let mut state=self.pool.state.lock().unwrap();
+        let pool=self.pool()?;
+        let mut state=pool.state.lock().unwrap();
         let record=state.scoped.get(&self.name).context("scoped reservation already missing")?;
         let slot=state.slots.iter().find(|s|s.name==self.name).context("scope slot missing")?;
         ensure!(record.profile==self.profile && record.docker_gone && record.broker_clear
-            && !state.live.contains(&self.name) && (slot.busy==0 || (slot.removing && !self.pool.pressure_ok())),
+            && !state.live.contains(&self.name) && (slot.busy==0 || (slot.removing && !pool.pressure_ok())),
             "Docker, broker or busy-state reconciliation missing");
         state.scoped.remove(&self.name);
+        state.scoped_runtimes.remove(&self.name);
         state.slots.retain(|s|s.name!=self.name);
         drop(state);
-        self.pool.changed.notify_waiters();
+        pool.changed.notify_waiters();
         Ok(())
     }
 }
@@ -88,15 +92,16 @@ impl Adapter {
 impl ContainerReceipts for Adapter {
     fn start(&mut self,plan:&Plan,argv:&[String])->Result<StartOutcome> {
         self.verify(plan)?;
+        let pool=self.pool()?;
         ensure!(argv==plan.docker_argv(&self.name),"unexpected scoped Docker invocation");
         {
-            let mut state=self.pool.state.lock().unwrap();
+            let mut state=pool.state.lock().unwrap();
             let record=state.scoped.get_mut(&self.name).context("scope reservation missing")?;
             ensure!(!record.started && !record.docker_gone,"scope Docker start already attempted");
             record.started=true; // never repeat a possibly admitted start
         }
         // Existing Docker edge handles live-run receipts and caller loss.
-        match self.runtime.block_on(self.pool.docker_run(&self.name,argv.to_vec(),None)) {
+        match self.runtime.block_on(pool.docker_run(&self.name,argv.to_vec(),None)) {
             Ok(output) if output.status.success()=>Ok(StartOutcome::Started),
             _=>Ok(StartOutcome::Unknown),
         }
@@ -104,33 +109,35 @@ impl ContainerReceipts for Adapter {
 
     fn remove(&mut self,plan:&Plan,name:&str)->Result<Removal> {
         self.verify(plan)?;
+        let pool=self.pool()?;
         ensure!(self.name==name,"foreign scoped slot");
         {
-            let mut state=self.pool.state.lock().unwrap();
+            let mut state=pool.state.lock().unwrap();
             let slot=state.slots.iter_mut().find(|s|s.name==name).context("scope slot missing")?;
-            ensure!(slot.busy==0 || (slot.removing && !self.pool.pressure_ok()),"scoped slot still busy");
+            ensure!(slot.busy==0 || (slot.removing && !pool.pressure_ok()),"scoped slot still busy");
             slot.removing=true;
         }
-        if !self.pool.state.lock().unwrap().scoped.get(name).context("scope lost")?.docker_gone {
+        if !pool.state.lock().unwrap().scoped.get(name).context("scope lost")?.docker_gone {
             // This exact command path never drops a scoped slot budget.
-            self.runtime.block_on(self.pool.remove_confirmed(&[name.to_owned()]));
+            self.runtime.block_on(pool.remove_confirmed(&[name.to_owned()]));
         }
-        let state=self.pool.state.lock().unwrap();
+        let state=pool.state.lock().unwrap();
         let record=state.scoped.get(name).context("scope lost")?;
         Ok(if record.docker_gone && !state.live.contains(name) {Removal::Confirmed} else {Removal::Unknown})
     }
 
     fn broker_reconciled(&mut self,plan:&Plan)->Result<bool> {
         self.verify(plan)?;
+        let pool=self.pool()?;
         {
-            let state=self.pool.state.lock().unwrap();
+            let state=pool.state.lock().unwrap();
             ensure!(state.scoped.get(&self.name).context("scope lost")?.docker_gone
                 && !state.live.contains(&self.name),"Docker removal not confirmed");
         }
         // Existing broker remains on its authorized host loopback interface.
         // No status route is exposed to worker or peer, no proxy/redirect.
         let cleared=self.runtime.block_on(async {
-            let response=self.pool.http
+            let response=pool.http
                 .get(format!("http://127.0.0.1:{}/v1/status",plan.broker_port()))
                 .timeout(Duration::from_secs(3)).send().await?;
             ensure!(response.status().is_success(),"broker status unavailable");
@@ -138,7 +145,7 @@ impl ContainerReceipts for Adapter {
             broker_profile_clear(&bytes,&self.profile,now_ms())
         })?;
         if cleared {
-            let mut state=self.pool.state.lock().unwrap();
+            let mut state=pool.state.lock().unwrap();
             let record=state.scoped.get_mut(&self.name).context("scope lost")?;
             ensure!(record.profile==self.profile && record.docker_gone,"scope changed during broker inspection");
             record.broker_clear=true;
@@ -274,13 +281,15 @@ echo 012345abcdef
 
     #[tokio::test]
     async fn actual_scoped_receipts_retain_pool_budget_until_supervisor_retired() {
+        let _serial=crate::scoped_gigaam_supervisor::TEST_SCOPE_LOCK.lock().await;
+        let launcher_bytes=crate::scoped_gigaam_supervisor::fixture_launcher_bytes(LAUNCHER);
         let dir=tempfile::Builder::new().prefix("mg-").tempdir_in("/tmp").unwrap();
         let root=dir.path().canonicalize().unwrap();
         let scope_root=root.join("scope");
         fs::create_dir(&scope_root).unwrap();
         fs::set_permissions(&scope_root,fs::Permissions::from_mode(0o700)).unwrap();
         let launcher=root.join("gigaam-scope");
-        fs::write(&launcher,LAUNCHER).unwrap();
+        fs::write(&launcher,&launcher_bytes).unwrap();
         fs::set_permissions(&launcher,fs::Permissions::from_mode(0o700)).unwrap();
         let model_cache=root.join("gigaam-cache");
         fs::create_dir(&model_cache).unwrap();
@@ -290,7 +299,7 @@ echo 012345abcdef
             path:"/mesh/gigaam".into(),content_type:"application/json".into(),health_path:Some("/health".into()),
             args:vec!["mesh-provider".into(),"--port".into(),"9000".into()]},vram_mb:2000,ram_mb:4096,
             idle_unload_s:120,concurrency:1,max_queue:16,startup_s:300,docker_args:vec![],env:BTreeMap::new()};
-        let config=Config{launcher,launcher_sha256:data_encoding::HEXLOWER.encode(&Sha256::digest(LAUNCHER.as_bytes())),
+        let config=Config{launcher,launcher_sha256:data_encoding::HEXLOWER.encode(&Sha256::digest(launcher_bytes.as_bytes())),
             state_root:scope_root,broker_port,model_cache,cpu_limit:3};
         let plan=Plan::new(&config,CLASS,&class,[5;16],Evidence{verified_local_image:true,trusted_launcher:true,
             scope_root_private:true,physical_admission:true,pressure_ok:true,broker_admission:true,
@@ -333,7 +342,7 @@ esac
         let pool_for_test=pool.clone();
         tokio::task::spawn_blocking(move||{
             let adapter=Adapter::attach(pool_for_test.clone(),runtime,name.clone(),&plan).unwrap();
-            let mut effects=HostEffects::new(adapter,Duration::from_secs(3),Duration::from_secs(2)).unwrap();
+            let mut effects=HostEffects::new(adapter,Duration::from_secs(10),Duration::from_secs(5)).unwrap();
             let mut scope=Supervisor::new(plan,name.clone()).unwrap();
             scope.start(&mut effects).unwrap();
             assert!(socket.exists());

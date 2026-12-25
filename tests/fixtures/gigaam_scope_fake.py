@@ -20,6 +20,6 @@ def stop(*_):
     raise SystemExit(0)
 signal.signal(signal.SIGTERM,stop)
 signal.signal(signal.SIGALRM,stop)
-signal.alarm(8)
+signal.alarm(30)
 while True:
     time.sleep(0.05)

@@ -134,13 +134,23 @@ where R:'static {
     Ok(Collected{profile,host,broker,broker_received,inventory_root_identity:inventory.root_identity,proof})
 }
 
-struct Reserved {
+pub(super) struct Reserved {
     plan:scope::Plan,
     name:String,
     receipts:scoped_receipts::Adapter,
 }
 
 impl Reserved {
+    pub(super) fn into_runtime(self,pool:&Arc<Pool>)->Result<Arc<super::scoped_runtime::Runtime>>{
+        let (supervisor,effects)=self.into_supervisor()?;
+        super::scoped_runtime::Runtime::attach(pool,supervisor,effects)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(plan:scope::Plan,name:String,receipts:scoped_receipts::Adapter)->Self{
+        Self{plan,name,receipts}
+    }
+
     /// Transfer to the existing scoped supervisor. Future admitted-task
     /// integration must retain these until successful ordered retirement.
     fn into_supervisor(self)->Result<(Supervisor<HostEffects<scoped_receipts::Adapter>>,HostEffects<scoped_receipts::Adapter>)>{
@@ -294,7 +304,8 @@ mod tests {
             assert_eq!(state.slots[0].vram_mb,2000);assert_eq!(state.slots[0].ram_mb,4096);
             assert!(state.slots[0].busy==1 && state.slots[0].port.is_none());
         }
-        let (_supervisor,_effects)=reserved.into_supervisor().unwrap();
+        let _runtime=reserved.into_runtime(&f.pool).unwrap();
+        assert_eq!(f.pool.state.lock().unwrap().scoped_runtimes.len(),1);
         // No live class advertisement nor a bypassing run/Docker startup.
         assert!(!f.pool.provisionable_classes().contains(&scope::CLASS.into()));
         assert!(f.pool.run(scope::CLASS,b"not executed").await.is_err());

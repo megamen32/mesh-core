@@ -14,6 +14,9 @@ mod scoped_receipts;
 #[cfg(unix)]
 #[allow(dead_code)] // staged trusted collector; live admission remains disabled
 mod scoped_admission;
+#[cfg(unix)]
+#[allow(dead_code)] // no production host binding/activation yet
+mod scoped_runtime;
 
 fn unverified_scoped_class(name: &str) -> bool {
     // Exact GigaAM remains disabled until the separately verified GPU
@@ -57,6 +60,8 @@ struct State {
     live: std::collections::BTreeSet<String>,
     #[cfg(unix)]
     scoped: BTreeMap<String, scoped_receipts::Record>,
+    #[cfg(unix)]
+    scoped_runtimes: BTreeMap<String, Arc<scoped_runtime::Runtime>>,
 }
 
 pub struct Pool {
@@ -159,6 +164,15 @@ impl Pool {
         let names={ let mut state=self.state.lock().unwrap(); state.slots.iter_mut().map(|slot| {slot.removing=true; slot.name.clone()}).collect::<Vec<_>>() };
         self.changed.notify_waiters();
         self.remove_confirmed(&names).await;
+        #[cfg(unix)]
+        {
+            // Preserve immediate existing pressure removal, then reconcile
+            // scoped workers through their retained supervisor. It waits for
+            // the admitted task to observe the removal/complete; the receipt
+            // still holds the resource reservation and facade meantime.
+            let scopes:Vec<_>=self.state.lock().unwrap().scoped_runtimes.values().cloned().collect();
+            for runtime in scopes {runtime.schedule_retirement();}
+        }
     }
 
     pub async fn pressure_loop(self:Arc<Self>) {
@@ -251,15 +265,38 @@ impl Pool {
     pub async fn reap_loop(self: Arc<Self>) {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            let victims = {
-                let mut state = self.state.lock().unwrap();
-                let mut victims = plan_reap(&state.slots, &self.classes, now_ms());
-                victims.extend(state.slots.iter().filter(|s| s.removing && s.busy == 0).map(|s| s.name.clone()));
-                for slot in state.slots.iter_mut().filter(|s| victims.contains(&s.name)) { slot.removing = true; }
-                victims
-            };
-            self.remove_confirmed(&victims).await;
+            self.reap_once().await;
         }
+    }
+
+    async fn reap_once(&self){
+        let victims = {
+            let mut state = self.state.lock().unwrap();
+            let mut victims = plan_reap(&state.slots, &self.classes, now_ms());
+            victims.extend(state.slots.iter().filter(|s| s.removing && s.busy == 0).map(|s| s.name.clone()));
+            #[cfg(unix)]
+            if self.pressure_tripped.load(std::sync::atomic::Ordering::SeqCst) {
+                // Retain uncertain scoped work, but keep retrying actual
+                // pressure-triggered Docker/lease reconciliation.
+                victims.extend(state.scoped_runtimes.keys().cloned());
+            }
+            let mut seen=std::collections::BTreeSet::new();
+            victims.retain(|name|seen.insert(name.clone()));
+            for slot in state.slots.iter_mut().filter(|s| victims.contains(&s.name)) { slot.removing = true; }
+            victims
+        };
+        #[cfg(unix)]
+        let victims={
+            let (scopes,ordinary)={
+                let state=self.state.lock().unwrap();
+                let scopes:Vec<_>=victims.iter().filter_map(|name|state.scoped_runtimes.get(name).cloned()).collect();
+                let ordinary:Vec<_>=victims.into_iter().filter(|name|!state.scoped_runtimes.contains_key(name)).collect();
+                (scopes,ordinary)
+            };
+            for runtime in scopes{runtime.schedule_retirement();}
+            ordinary
+        };
+        self.remove_confirmed(&victims).await;
     }
 
     /// Mark slots as removing (they keep their resources) and remove them in
@@ -442,22 +479,31 @@ impl Pool {
                 // A failed or truncated response does not prove execution stopped.
                 lease.remove = false;
                 lease.hold_unknown = true;
-                let reply = self.http
-                    .post(format!("http://127.0.0.1:{host_port}{path}"))
-                    .header("content-type", content_type.as_str())
-                    .body(input.to_vec())
-                    .send().await.map_err(|_| anyhow!("job container unreachable"))?;
-                if !reply.status().is_success() {
-                    let code = reply.status().as_u16();
-                    let complete = tokio::time::timeout(Duration::from_secs(5), drain(reply)).await.unwrap_or(false);
-                    if complete { lease.hold_unknown = false; lease.remove = !(400..500).contains(&code); }
-                    bail!("job container answered {code}");
+                match self.invoke_http(host_port,path,content_type,input).await {
+                    HttpCompletion::Complete {result,retire}=> {
+                        lease.hold_unknown=false; lease.remove=retire; result
+                    }
+                    HttpCompletion::Unknown(error)=>Err(error),
                 }
-                let body = read_capped(reply, MAX_RESULT).await?;
-                lease.hold_unknown = false;
-                lease.remove = false;
-                Ok(body)
             }
+        }
+    }
+
+    async fn invoke_http(&self,host_port:u16,path:&str,content_type:&str,input:Vec<u8>)->HttpCompletion {
+        let reply=match self.http.post(format!("http://127.0.0.1:{host_port}{path}"))
+            .header("content-type",content_type).body(input).send().await {
+            Ok(reply)=>reply,Err(_)=>return HttpCompletion::Unknown(anyhow!("job container unreachable")),
+        };
+        if !reply.status().is_success() {
+            let code=reply.status().as_u16();
+            let error=anyhow!("job container answered {code}");
+            let complete=tokio::time::timeout(Duration::from_secs(5),drain(reply)).await.unwrap_or(false);
+            if complete {return HttpCompletion::Complete{result:Err(error),retire:!(400..500).contains(&code)};}
+            return HttpCompletion::Unknown(error);
+        }
+        match read_capped(reply,MAX_RESULT).await {
+            Ok(body)=>HttpCompletion::Complete{result:Ok(body),retire:false},
+            Err(error)=>HttpCompletion::Unknown(error),
         }
     }
 
@@ -470,11 +516,26 @@ impl Pool {
     async fn start_http(self: &Arc<Self>, class: &JobClass, name: &str, port: u16, health: Option<&str>) -> Result<u16> {
         let out = self.docker_run(name, docker_run_argv(class, name), None).await?;
         anyhow::ensure!(out.status.success(), "job container did not start");
-        let out = Command::new(&self.docker).args(["port", name, &format!("{port}/tcp")]).output().await?;
+        self.wait_http_port(class,name,port,health,false).await
+    }
+
+    async fn wait_http_port(&self,class:&JobClass,name:&str,port:u16,health:Option<&str>,scoped:bool)->Result<u16>{
+        let mut command=Command::new(&self.docker);
+        command.args(["port",name,&format!("{port}/tcp")]);
+        let out=if scoped{
+            tokio::time::timeout(Duration::from_secs(5),command.kill_on_drop(true).output()).await??
+        }else{command.output().await?};
         let mapped = String::from_utf8_lossy(&out.stdout);
-        let host_port: u16 = mapped.lines().next()
-            .and_then(|l| l.rsplit(':').next()).and_then(|p| p.trim().parse().ok())
-            .context("job container port unknown")?;
+        let host_port: u16 = if scoped {
+            anyhow::ensure!(out.status.success() && mapped.lines().count()==1,
+                "scoped worker port not exclusively loopback");
+            mapped.lines().next().and_then(|line|line.strip_prefix("127.0.0.1:"))
+                .and_then(|port|port.trim().parse::<u16>().ok()).filter(|p|*p!=0)
+                .context("scoped worker port not exclusively loopback")?
+        }else{
+            mapped.lines().next().and_then(|l|l.rsplit(':').next())
+                .and_then(|p|p.trim().parse().ok()).context("job container port unknown")?
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(class.startup_s);
         loop {
             let ready = match health {
@@ -490,6 +551,11 @@ impl Pool {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
+}
+
+enum HttpCompletion {
+    Complete { result:Result<Vec<u8>>, retire:bool },
+    Unknown(anyhow::Error),
 }
 
 fn bounded_cpu(class:&JobClass)->bool {
