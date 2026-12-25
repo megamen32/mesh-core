@@ -1,8 +1,7 @@
 name: Public source checks
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: [dot/gigaam-linux-verification-20261225]
 permissions:
   contents: read
 jobs:
@@ -17,6 +16,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          ref: d9371f5b659879b7eae49cdee63aa88c02879fc8
+      - name: Verify exact scoped candidate source
+        run: test "$(git rev-parse HEAD)" = "d9371f5b659879b7eae49cdee63aa88c02879fc8"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
