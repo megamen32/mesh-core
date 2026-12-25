@@ -154,6 +154,8 @@ impl Drop for Node {
 
 struct Mesh {
     gpu: Shared,
+    /// Card of the second GPU peer, when there is one.
+    other: Option<Shared>,
     edge: SocketAddr,
     _nodes: Vec<Node>,
     _dir: tempfile::TempDir,
@@ -164,42 +166,53 @@ fn free_udp() -> SocketAddr {
 }
 
 async fn mesh(wait: u64, hold: u64) -> Result<Mesh> {
+    start_mesh(wait, hold, &[GPU_ROW]).await
+}
+
+/// An edge without a card and one GPU peer for each `nvidia-smi` row.
+async fn start_mesh(wait: u64, hold: u64, cards: &[&str]) -> Result<Mesh> {
     let dir = tempfile::tempdir()?;
-    let gpu = Shared::default();
-    let upstream = fake(gpu.clone(), false).await?;
-    let broker = fake(gpu.clone(), true).await?;
     let edge = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
     let smi = dir.path().join("nvidia-smi");
     std::fs::write(&smi, "#!/bin/sh\necho \"${FAKE_GPU}\"\n")?;
     std::fs::set_permissions(&smi, PermissionsExt::from_mode(0o755))?;
-    let keys = [iroh::SecretKey::generate(), iroh::SecretKey::generate()];
-    let udp = [free_udp(), free_udp()];
     let models = json!({
         "one:latest":{"digest":DIGEST,"vram_mb":1000},
         "two:latest":{"digest":DIGEST,"vram_mb":1000},
         "nobody:latest":{"digest":"0".repeat(64),"vram_mb":1000},
     });
+    let mut gpus = vec![];
+    let mut extra = vec![(json!({"listen":edge,"upstream":"127.0.0.1:1","queue_wait_s":wait}), "")];
+    for card in cards {
+        let gpu = Shared::default();
+        let upstream = fake(gpu.clone(), false).await?;
+        let broker = fake(gpu.clone(), true).await?;
+        extra.push((json!({"upstream":upstream,"broker":broker,"idle_hold_s":hold}), *card));
+        gpus.push(gpu);
+    }
+    let ids: Vec<_> = extra
+        .iter()
+        .map(|_| (iroh::SecretKey::generate(), free_udp()))
+        .collect();
+    let peer = |i: usize| json!({"node_id":ids[i].0.public(),"addresses":[ids[i].1]});
     let mut nodes = vec![];
-    for (i, extra) in [
-        json!({"listen":edge,"upstream":"127.0.0.1:1","queue_wait_s":wait}),
-        json!({"upstream":upstream,"broker":broker,"idle_hold_s":hold}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, (extra, card)) in extra.into_iter().enumerate() {
         let key = dir.path().join(format!("{i}.key"));
-        std::fs::write(&key, keys[i].to_bytes())?;
+        std::fs::write(&key, ids[i].0.to_bytes())?;
         std::fs::set_permissions(&key, PermissionsExt::from_mode(0o600))?;
+        let peers: Vec<_> = (0..ids.len()).filter(|n| *n != i).map(peer).collect();
         let mut cfg = json!({
-            "key_path":key,"bind_addr":udp[i],"use_n0_public_relays":false,
-            "peers":[{"node_id":keys[1-i].public(),"addresses":[udp[1-i]]}],
+            "key_path":key,"bind_addr":ids[i].1,"use_n0_public_relays":false,
+            "peers":peers,
             "load_interval_secs":1,"probe_s":1,"timeout_s":30,
             "max_request_bytes":1048576,"keep_alive_s":60,"models":models,
         });
         cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        nodes.push(start(dir.path(), i, &cfg)?);
+        nodes.push(start(dir.path(), i, card, &cfg)?);
     }
-    let mesh = Mesh { gpu, edge, _nodes: nodes, _dir: dir };
+    let mut gpus = gpus.into_iter();
+    let gpu = gpus.next().context("no card")?;
+    let mesh = Mesh { gpu, other: gpus.next(), edge, _nodes: nodes, _dir: dir };
     // Gossip has arrived once a request passes.
     timeout(Duration::from_secs(10), async {
         while mesh.ask("one").await.unwrap_or(0) != 200 {
@@ -211,7 +224,7 @@ async fn mesh(wait: u64, hold: u64) -> Result<Mesh> {
     Ok(mesh)
 }
 
-fn start(dir: &Path, i: usize, cfg: &Value) -> Result<Node> {
+fn start(dir: &Path, i: usize, card: &str, cfg: &Value) -> Result<Node> {
     let path = dir.join(format!("{i}.json"));
     std::fs::write(&path, cfg.to_string())?;
     let search = format!("{}:{}", dir.display(), std::env::var("PATH")?);
@@ -220,8 +233,7 @@ fn start(dir: &Path, i: usize, cfg: &Value) -> Result<Node> {
             .arg("--ollama")
             .arg(path)
             .env("PATH", search)
-            // Only the peer has a card.
-            .env("FAKE_GPU", if i == 1 { GPU_ROW } else { "" })
+            .env("FAKE_GPU", card)
             .stdout(Stdio::null())
             .spawn()?,
     ))
@@ -310,5 +322,32 @@ async fn the_model_stays_loaded_between_requests_until_it_is_needed_elsewhere() 
     assert_eq!(mesh.ask("one").await?, 200);
     mesh.until(|g| matches!(g.lease, Some((_, false)))).await;
     mesh.until(|g| g.lease.is_none()).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_free_card_answers_when_the_bigger_one_refuses() -> Result<()> {
+    // Without a queue there is no second round: both peers are asked in the first.
+    let mesh = start_mesh(0, 0, &["Big card, 24000, 0", "Small card, 12000, 0"]).await?;
+    let small = mesh.other.clone().context("second card")?;
+    timeout(Duration::from_secs(10), async {
+        // Both peers are known once each of them has answered.
+        for (busy, free) in [(&mesh.gpu, &small), (&small, &mesh.gpu)] {
+            busy.lock().unwrap().taken = true;
+            let before = free.lock().unwrap().leases;
+            while mesh.ask("one").await? != 200 || free.lock().unwrap().leases == before {
+                sleep(Duration::from_millis(200)).await;
+            }
+            busy.lock().unwrap().taken = false;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("one of the peers never answered")??;
+    mesh.until(|g| g.lease.is_none()).await;
+    mesh.gpu(|g| g.taken = true);
+    for _ in 0..3 {
+        assert_eq!(mesh.ask("one").await?, 200);
+    }
     Ok(())
 }

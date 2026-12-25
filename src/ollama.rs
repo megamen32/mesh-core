@@ -239,6 +239,7 @@ impl Runtime {
         mesh: &MeshTransport,
         name: &str,
         m: &Model,
+        refused: &[iroh::EndpointId],
     ) -> (Pick, bool) {
         let key = class(name, m);
         let mut slots = vec![];
@@ -249,7 +250,7 @@ impl Runtime {
             .into_iter()
             .chain(mesh.load_gossip.table.snapshot())
         {
-            if stale {
+            if stale || refused.iter().any(|id| id.to_string() == load.node_id) {
                 continue;
             }
             let Some(free) = load
@@ -498,8 +499,10 @@ impl Runtime {
                     .is_some_and(|v| v == 0 || v == "0" || v == "0s");
                 let started = Instant::now();
                 let wait = Duration::from_secs(if unload { 0 } else { self.cfg.queue_wait_s });
+                // Peers that turned this request down in the current round.
+                let mut refused = vec![];
                 loop {
-                    let (pick, local) = self.select(&mesh, &name, model);
+                    let (pick, local) = self.select(&mesh, &name, model, &refused);
                     let peer = match pick {
                         Pick::Remote(id) => Some(id),
                         Pick::Busy(id) if !wait.is_zero() => Some(id),
@@ -513,12 +516,14 @@ impl Runtime {
                         {
                             return Ok(response);
                         }
+                        refused.push(id);
+                        continue;
                     }
                     if local || unload {
                         break;
                     }
                     let limit = match pick {
-                        Pick::Unsupported => wait.min(UNSUPPORTED_GRACE),
+                        Pick::Unsupported if refused.is_empty() => wait.min(UNSUPPORTED_GRACE),
                         _ => wait,
                     };
                     if started.elapsed() + QUEUE_POLL > limit {
@@ -527,6 +532,7 @@ impl Runtime {
                         }
                         return Ok(rejected());
                     }
+                    refused.clear();
                     sleep(QUEUE_POLL).await;
                 }
                 count = true;
