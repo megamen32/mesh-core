@@ -3,7 +3,7 @@
 The controller is an ordinary unprivileged pod, not a compute worker. K3s may
 place it on any sufficiently provisioned node. It runs the existing MeshCore
 scheduler and authenticated loopback gateway as one generation; the private
-internal proxy exposes only the three model API routes. The separate mesh peer
+internal proxy exposes only the model API routes. The separate mesh peer
 Service is ClusterIP UDP. No host paths, Docker socket, cluster API credential,
 LoadBalancer, or public ingress are installed. Workers remain the operator-owned
 MeshCore runtime, which must advertise only compatible and physically admissible
@@ -20,14 +20,15 @@ classes. This package does not create worker permissions or load models.
    no jobs or local executors. The launcher owns the runtime key path and UDP
    bind address. `executors.json` supplies scheduler limits, no local executors
    and no durable job state; this staging controller exposes synchronous APIs only.
-   `gateway.json` supplies the exact local chat and embedding tasks. Example
+   `gateway.json` supplies the exact local chat and embedding tasks; an optional local GigaAM task accepts prepared WAV chunks. Example
    **non-runnable** skeleton (replace every ID with an enrolled local identity):
 
 ```json
 {
   "listen":"127.0.0.1:19000","timeout_s":300,"trusted_images":[],"routes":[],
   "chat_task":{"class":"gemma4:text","model":"gemma4:latest","deadline_s":180,"local_nodes":["<local-1>","<local-2>"]},
-  "embedding_task":{"class":"embeddings","deadline_s":180,"preference_policy":{"allow_cloud":false,"allow_cold_start":true,"local_nodes":["<local-1>","<local-2>"]}}
+  "embedding_task":{"class":"embeddings","deadline_s":180,"preference_policy":{"allow_cloud":false,"allow_cold_start":true,"local_nodes":["<local-1>","<local-2>"]}},
+  "stt_task":{"class":"stt:gigaam-v3","model":"gigaam-v3","deadline_s":100,"local_nodes":["<local-1>","<local-2>"]}
 }
 ```
 
@@ -74,3 +75,17 @@ blue/green HA and durable job handoff require a separate ownership contract.
   end-to-end admission and compatibility are confirmed.
 
 This package has no live fleet deployment or GPU inference proof yet.
+
+## Optional GigaAM synchronous task
+
+If `stt_task` is present, authenticated `POST /v1/audio/transcriptions`
+accepts only the prepared WAV chunk (at most 1 MiB), exact `gigaam-v3` model,
+non-streaming JSON response; the controller forwards a bounded JSON task
+with `model` and `audio_base64` to one eligible enrolled local executor.
+No fallback or automatic replay. Legacy group/static routes cannot coexist
+with this scheduler route in the same gateway. Worker admission and the
+idle container lifecycle belong to MeshCompute's existing job runtime;
+configuration alone does not demonstrate that a cold worker starts or stops.
+Before switching consumers, verify the pinned worker image, a real inference
+on each eligible worker, idle release to zero, and behavior with no available
+capacity. Keep explicit legacy speech models/diarization separate.

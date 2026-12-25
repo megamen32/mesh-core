@@ -1,6 +1,8 @@
 //! Single-principal compute ingress. Network adapters are fixed by the operator.
 #[path = "stt_placement.rs"]
 mod stt_placement;
+#[path = "stt_task.rs"]
+mod stt_task;
 use crate::workload::{binding_matches, parse_manifest, Policy};
 use crate::workload_stream::Binding;
 use anyhow::{ensure, Result};
@@ -30,6 +32,8 @@ struct Config {
     embedding_task: Option<EmbeddingTask>,
     #[serde(default)]
     chat_task: Option<ChatTask>,
+    #[serde(default)]
+    stt_task: Option<ChatTask>,
 }
 fn default_request_bytes() -> usize { 100 << 20 }
 fn default_timeout_s() -> u64 { 300 }
@@ -62,6 +66,7 @@ struct Gateway {
     jobs: Option<PathBuf>,
     embedding_task: Option<EmbeddingTask>,
     chat_task: Option<ChatTask>,
+    stt_task: Option<ChatTask>,
     stt_nodes: Vec<stt_placement::Node>,
     stt_state: Arc<tokio::sync::Mutex<stt_placement::State>>,
 }
@@ -92,6 +97,15 @@ pub fn run(path:&Path)->Result<()> {
             && task.local_nodes.iter().collect::<BTreeSet<_>>().len() == task.local_nodes.len(), "invalid chat local node policy");
         ensure!(cfg.embedding_task.as_ref().is_none_or(|embedding| embedding.class != task.class), "chat and embedding class conflict");
     }
+    if let Some(task) = &cfg.stt_task {
+        ensure!(cfg.job_socket.is_some() && task.class == "stt:gigaam-v3" && task.model == "gigaam-v3"
+            && (1..=cfg.timeout_s).contains(&task.deadline_s) && cfg.stt_nodes.is_empty(), "invalid STT task route");
+        ensure!(!task.local_nodes.is_empty() && task.local_nodes.len() <= 128
+            && task.local_nodes.iter().all(|id|id.parse::<iroh::EndpointId>().is_ok())
+            && task.local_nodes.iter().collect::<BTreeSet<_>>().len()==task.local_nodes.len(), "invalid STT local node policy");
+        ensure!(cfg.chat_task.as_ref().is_none_or(|other|other.class!=task.class)
+            && cfg.embedding_task.as_ref().is_none_or(|other|other.class!=task.class), "STT task class conflict");
+    }
     let token=std::env::var("MESH_GATEWAY_TOKEN")?;
     ensure!(!token.is_empty() && token.bytes().all(|b|b.is_ascii_graphic()),"invalid gateway token");
     let policy=Policy { trusted_images:cfg.trusted_images };
@@ -110,9 +124,13 @@ pub fn run(path:&Path)->Result<()> {
         routes.push(Adapter{bindings,endpoint:route.endpoint});
     }
     if let Some(task) = &cfg.chat_task { models.insert(task.model.clone()); }
+    if let Some(task) = &cfg.stt_task {
+        ensure!(!routes.iter().any(|a|a.bindings.iter().any(|b|b.method=="POST" && binding_matches(&b.path,"/v1/audio/transcriptions"))), "ambiguous STT task route");
+        models.insert(task.model.clone());
+    }
     let data:Vec<_>=models.into_iter().map(|id|serde_json::json!({"id":id,"object":"model","created":0,"owned_by":"mesh-core"})).collect();
     let catalog=serde_json::to_vec(&serde_json::json!({"object":"list","data":data}))?.into();
-    let gateway=Arc::new(Gateway { max_request_bytes:cfg.max_request_bytes,budget,auth:format!("Bearer {token}"),routes,catalog,jobs:cfg.job_socket,embedding_task:cfg.embedding_task,chat_task:cfg.chat_task,stt_nodes:cfg.stt_nodes,stt_state:Arc::new(tokio::sync::Mutex::new(stt_placement::State::default())) });
+    let gateway=Arc::new(Gateway { max_request_bytes:cfg.max_request_bytes,budget,auth:format!("Bearer {token}"),routes,catalog,jobs:cfg.job_socket,embedding_task:cfg.embedding_task,chat_task:cfg.chat_task,stt_task:cfg.stt_task,stt_nodes:cfg.stt_nodes,stt_state:Arc::new(tokio::sync::Mutex::new(stt_placement::State::default())) });
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
         let listener=TcpListener::bind(cfg.listen).await?;
         println!("{}",listener.local_addr()?);
@@ -182,6 +200,27 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>,deadline:tokio::time::Insta
             }
             else { reply(403,Bytes::from_static(b"{\"error\":\"preferences_not_enabled\"}")) });
     }
+    if method == "POST" && path == "/v1/audio/transcriptions" {
+        if let Some(task) = &g.stt_task {
+            if parts.headers.get_all(header::CONTENT_TYPE).iter().count()!=1
+                || parts.headers.contains_key("x-mesh-stt-group") || parts.headers.contains_key("x-mesh-stt-stage") {
+                return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_stt_request\"}")));
+            }
+            let Some(ct)=parts.headers.get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()) else {
+                return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_stt_request\"}")));
+            };
+            let Ok(collected)=Limited::new(body,g.max_request_bytes.min(stt_task::MAX_FORM)).collect().await else {
+                return Ok(reply(413,Bytes::from_static(b"{\"error\":\"request_too_large\"}")));
+            };
+            let data=match stt_task::parse(ct,&collected.to_bytes()) {
+                Ok(data)=>data,
+                Err(stt_task::Invalid::Bad)=>return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_stt_request\"}"))),
+                Err(stt_task::Invalid::Unsupported)=>return Ok(reply(422,Bytes::from_static(b"{\"error\":\"unsupported_stt_request\"}"))),
+                Err(stt_task::Invalid::TooLarge)=>return Ok(reply(413,Bytes::from_static(b"{\"error\":\"request_too_large\"}"))),
+            };
+            return dispatch_json_task(&g,&data,&task.class,task.deadline_s,false,Some(&task.local_nodes)).await;
+        }
+    }
     if method == "POST" && path == "/v1/chat/completions" {
         if let Some(task) = &g.chat_task {
             if g.routes.iter().any(|a| a.bindings.iter().any(|b| b.method == method && binding_matches(&b.path, path))) {
@@ -212,6 +251,9 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>,deadline:tokio::time::Insta
             let Some(object)=data.as_object_mut() else {return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_job\"}")));};
             if g.chat_task.as_ref().is_some_and(|task| object.get("task").and_then(|v|v.get("class")).and_then(|v|v.as_str()) == Some(task.class.as_str())) {
                 return Ok(reply(403, Bytes::from_static(b"{\"error\":\"chat_task_requires_chat_route\"}")));
+            }
+            if g.stt_task.as_ref().is_some_and(|task| object.get("task").and_then(|v|v.get("class")).and_then(|v|v.as_str())==Some(task.class.as_str())) {
+                return Ok(reply(403,Bytes::from_static(b"{\"error\":\"stt_task_requires_transcriptions_route\"}")));
             }
             if ["warm_only","allowed_nodes","latency_budget_ms"].iter().any(|k|object.contains_key(*k)) {return Ok(reply(400,Bytes::from_static(b"{\"error\":\"invalid_job\"}")));}
             let target=g.embedding_task.as_ref().filter(|task|object.get("task").and_then(|v|v.get("class")).and_then(|v|v.as_str())==Some(task.class.as_str()));

@@ -16,6 +16,17 @@ class ControllerPolicy(unittest.TestCase):
     def test_explicit_local_fleet_is_accepted(self):
         validate_config(self.mesh, self.executor, self.gateway)
 
+    def test_gigaam_local_task_policy(self):
+        config = copy.deepcopy(self.gateway)
+        config['stt_task'] = {'class': 'stt:gigaam-v3', 'model': 'gigaam-v3',
+                              'deadline_s': 90, 'local_nodes': self.nodes}
+        validate_config(self.mesh, self.executor, config)
+        for patch in ({'local_nodes': ['unknown']}, {'model': 'other'}, {'deadline_s': 301}, {'class': 'embeddings'}):
+            bad = copy.deepcopy(config)
+            bad['stt_task'].update(patch)
+            with self.assertRaises(ValueError):
+                validate_config(self.mesh, self.executor, bad)
+
     def test_missing_or_cloud_embedding_assignment_refused(self):
         for policy in ({'allow_cloud': True, 'local_nodes': self.nodes}, {'allow_cloud': False, 'local_nodes': []}, {'local_nodes': self.nodes}):
             config = copy.deepcopy(self.gateway)

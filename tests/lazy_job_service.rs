@@ -774,3 +774,67 @@ async fn chat_gateway_reselects_when_a_mesh_worker_loses_capacity() -> anyhow::R
     for worker in workers {Arc::try_unwrap(worker).ok().unwrap().close().await;}
     Ok(())
 }
+
+#[test]
+fn gigaam_gateway_dispatches_one_local_cold_eligible_task() -> anyhow::Result<()> {
+    use std::os::unix::net::UnixListener;
+    let dir=tempfile::tempdir()?;
+    let socket=dir.path().join("scheduler.sock");
+    let listener=UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let nodes=vec![iroh::SecretKey::generate().public().to_string(),iroh::SecretKey::generate().public().to_string()];
+    let config=dir.path().join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({
+        "listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,
+        "stt_task":{"class":"stt:gigaam-v3","model":"gigaam-v3","deadline_s":10,"local_nodes":nodes}
+    }))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config)
+        .env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    assert!(http(port,"GET","/v1/models",b"").contains("gigaam-v3"));
+    let audio=b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80>\0\0\0}\0\0\x02\0\x10\0data\0\0\0\0";
+    fn form(model:&str,stream:&str,audio:&[u8])->Vec<u8>{
+        let mut out=format!("--fixture\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--fixture\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\n{stream}\r\n--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk.wav\"\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
+        out.extend(audio);out.extend(b"\r\n--fixture--\r\n");out
+    }
+    fn post(port:u16,body:&[u8],auth:bool)->String{
+        let mut stream=TcpStream::connect(("127.0.0.1",port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(stream,"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: multipart/form-data; boundary=fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",if auth{"Authorization: Bearer fixture\r\n"}else{""},body.len()).unwrap();
+        stream.write_all(body).unwrap();let mut response=String::new();stream.read_to_string(&mut response).unwrap();response
+    }
+    let good=form("gigaam-v3","false",audio);
+    assert!(post(port,&good,false).starts_with("HTTP/1.1 401"));
+    assert!(post(port,&form("other","false",audio),true).starts_with("HTTP/1.1 422"));
+    assert!(post(port,&form("gigaam-v3","true",audio),true).starts_with("HTTP/1.1 422"));
+    assert!(post(port,b"invalid multipart",true).starts_with("HTTP/1.1 400"));
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    let direct=br#"{"task":{"task_id":"x","class":"stt:gigaam-v3","deadline_s":10,"max_attempts":1},"input_base64":"e30=","mode":"mesh"}"#;
+    assert!(http(port,"POST","/v1/jobs",direct).starts_with("HTTP/1.1 403"));
+    listener.set_nonblocking(false)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        for available in [true,false] {
+            let (mut stream,_)=listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader=BufReader::new(stream.try_clone()?);let mut first=String::new();reader.read_line(&mut first)?;
+            assert_eq!(first,"POST /v1/task/run HTTP/1.1\r\n");
+            let mut length=0;loop{let mut l=String::new();reader.read_line(&mut l)?;if l=="\r\n"{break}if let Some(v)=l.to_ascii_lowercase().strip_prefix("content-length: "){length=v.trim().parse()?;}}
+            let mut bytes=vec![0;length];reader.read_exact(&mut bytes)?;
+            let q:serde_json::Value=serde_json::from_slice(&bytes)?;
+            assert_eq!(q["task"]["class"],"stt:gigaam-v3");assert_eq!(q["mode"],"mesh");assert_eq!(q["task"]["max_attempts"],1);
+            assert_eq!(q["allowed_nodes"],serde_json::json!(nodes));assert_ne!(q.get("warm_only"),Some(&serde_json::Value::Bool(true)));
+            let decoded=data_encoding::BASE64.decode(q["input_base64"].as_str().unwrap().as_bytes())?;
+            let work:serde_json::Value=serde_json::from_slice(&decoded)?;
+            assert_eq!(work["model"],"gigaam-v3");assert_eq!(data_encoding::BASE64.decode(work["audio_base64"].as_str().unwrap().as_bytes())?,audio);
+            let r=if available{serde_json::json!({"status":"completed","served_by":"worker","result_base64":data_encoding::BASE64.encode(br#"{"text":"test"}"#)})}else{serde_json::json!({"status":"failed","error":"no capable node"})};
+            let r=serde_json::to_vec(&r)?;
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",r.len())?;stream.write_all(&r)?;
+        }
+        Ok(())
+    });
+    let ok=post(port,&good,true);assert!(ok.starts_with("HTTP/1.1 200")&&ok.contains("\"text\":\"test\""),"{ok}");
+    let no=post(port,&good,true);assert!(no.starts_with("HTTP/1.1 503")&&no.contains("no_available_executor"),"{no}");
+    worker.join().unwrap()?;
+    Ok(())
+}

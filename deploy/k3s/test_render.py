@@ -43,7 +43,7 @@ class K3sControllerManifest(unittest.TestCase):
         self.assertEqual(service['spec']['type'], 'ClusterIP')
         self.assertFalse(any('nodePort' in p for p in service['spec']['ports']))
         cfg = next(x['data']['nginx.conf'] for x in items if x['kind'] == 'ConfigMap')
-        for route in ('/v1/models', '/v1/embeddings', '/v1/chat/completions'):
+        for route in ('/v1/models', '/v1/embeddings', '/v1/chat/completions', '/v1/audio/transcriptions'):
             self.assertIn('location = ' + route, cfg)
         self.assertIn('location / { return 404; }', cfg)
         self.assertIn('Authorization $http_authorization', cfg)

@@ -39,10 +39,15 @@ def validate_config(mesh, executor, gateway):
     require(chat.get('class') == 'gemma4:text' and chat.get('model') == 'gemma4:latest', 'exact Gemma text route required')
     require(embedding.get('class') == 'embeddings' and policy.get('allow_cloud') is False
             and policy.get('allow_cold_start') is True, 'local-only on-demand embedding route required')
-    for nodes in (chat.get('local_nodes'), policy.get('local_nodes')):
+    stt = gateway.get('stt_task')
+    require(not gateway.get('stt_nodes'), 'static STT providers are not allowed')
+    if stt is not None:
+        require(isinstance(stt, dict) and stt.get('class') == 'stt:gigaam-v3'
+                and stt.get('model') == 'gigaam-v3', 'exact GigaAM route required')
+    for nodes in (chat.get('local_nodes'), policy.get('local_nodes'), *([stt.get('local_nodes')] if stt is not None else [])):
         require(isinstance(nodes, list) and 1 <= len(nodes) <= 128 and len(set(nodes)) == len(nodes)
                 and set(nodes) <= peers, 'route must use only enrolled direct local peers')
-    for task in (chat, embedding):
+    for task in (chat, embedding, *([stt] if stt is not None else [])):
         deadline = task.get('deadline_s')
         require(type(deadline) is int and 1 <= deadline <= timeout
                 and deadline <= executor.get('task_max_deadline_s', 300), 'task deadline outside scheduler budget')

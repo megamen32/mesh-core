@@ -26,6 +26,7 @@ http {
     location = /v1/models { proxy_pass http://127.0.0.1:19000; }
     location = /v1/embeddings { proxy_pass http://127.0.0.1:19000; }
     location = /v1/chat/completions { proxy_pass http://127.0.0.1:19000; }
+    location = /v1/audio/transcriptions { proxy_pass http://127.0.0.1:19000; }
     location / { return 404; }
   }
 }
