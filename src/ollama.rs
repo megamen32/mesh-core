@@ -59,6 +59,15 @@ pub fn choose_peer(slots: &[Slot], need: u64) -> Option<usize> {
     rank_workers(&ratings, 0, 0).first().copied()
 }
 
+/// Operator-defined host I/O pressure boundary. Missing or invalid samples fail closed.
+pub fn io_pressure_allows(sample: Option<&str>, max_full_avg60: f64) -> bool {
+    if !max_full_avg60.is_finite() || !(0.0..=100.0).contains(&max_full_avg60) { return false; }
+    let Some(line) = sample.and_then(|text| text.lines().find(|line| line.starts_with("full "))) else { return false; };
+    let mut values = line.split_whitespace().filter_map(|field| field.strip_prefix("avg60="));
+    let Some(value) = values.next().and_then(|v| v.parse::<f64>().ok()) else { return false; };
+    values.next().is_none() && value.is_finite() && (0.0..=max_full_avg60).contains(&value)
+}
+
 pub fn inference(path: &str) -> bool {
     matches!(
         path,
@@ -89,6 +98,8 @@ struct Settings {
     max_request_bytes: usize,
     probe_s: u64,
     keep_alive_s: u64,
+    #[serde(default)]
+    max_io_full_avg60: Option<f64>,
 }
 pub struct Runtime {
     cfg: Settings,
@@ -127,6 +138,12 @@ fn class(name: &str, m: &Model) -> String {
 }
 
 impl Runtime {
+    fn pressure_allows(&self) -> bool {
+        self.cfg.max_io_full_avg60.is_none_or(|limit| {
+            let sample = std::fs::read_to_string("/proc/pressure/io").ok();
+            io_pressure_allows(sample.as_deref(), limit)
+        })
+    }
     async fn get(&self, addr: SocketAddr, path: &str) -> Result<Value> {
         Ok(self
             .client
@@ -151,7 +168,7 @@ impl Runtime {
     async fn observe(&self, mesh: &MeshTransport) {
         let mut supported = vec![];
         let mut warm = vec![];
-        let ready = if let Some(b) = self.cfg.broker {
+        let ready = self.pressure_allows() && if let Some(b) = self.cfg.broker {
             self.lane.available_permits() > 0
                 && self
                     .get(b, "/v1/status")
@@ -235,6 +252,7 @@ impl Runtime {
         admission: ollama_guard::Ticket,
     ) -> Result<oneshot::Sender<()>> {
         let lane = self.lane.clone().try_acquire_owned()?;
+        ensure!(self.pressure_allows(), "host I/O pressure admission denied");
         let broker = self.cfg.broker.context("missing GPU broker")?;
         let reply=self.post(broker,"/v1/acquire",json!({"model_id":format!("ollama:{name}"),"client_id":"mesh-ollama","vram_mb":need,"wait_seconds":0})).await?;
         let lease = reply["lease_id"]
@@ -498,6 +516,7 @@ pub fn run(path: &Path) -> Result<()> {
             && cfg.timeout_s > 0
             && cfg.probe_s > 0
             && cfg.max_request_bytes > 0
+            && cfg.max_io_full_avg60.is_none_or(|value| value.is_finite() && (0.0..=100.0).contains(&value))
             && cfg
                 .models
                 .values()

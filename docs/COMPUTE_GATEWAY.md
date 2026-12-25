@@ -59,6 +59,35 @@ This bridge does not itself check physical capacity or authorize model starts;
 do not use it for a cold production model until the scheduler admission and
 reservation boundary is established.
 
+### Local-only chat task route
+
+A gateway can opt in to a synchronous, non-streaming OpenAI chat adapter
+backed by the existing mesh scheduler. For example, with a private job socket:
+
+```json
+{"chat_task":{"class":"gemma4:text","model":"gemma4:latest","deadline_s":180,"local_nodes":["<enrolled-local-peer-1>","<enrolled-local-peer-2>"]}}
+```
+
+This is a fragment of the gateway configuration, not a standalone config.
+Replace IDs with all enrolled operator-attested local worker identities; do
+not pin a single host. The scheduler selects from fresh capable nodes and the
+worker must admit and reserve capacity. The gateway advertises the exact
+model ID, accepts only the configured model and non-streaming requests, and
+submits one mesh task without an embedded or cloud fallback. An empty or
+invalid node list is rejected during startup. Unknown models and streaming
+requests fail before dispatch. Direct durable job submission for this class
+is refused by this gateway until equivalent durable policy is implemented;
+other existing job classes retain their behavior. A simultaneous static chat
+route creates a conflict and returns 409. No available worker returns 503;
+an ambiguous execution result returns an error and must not be blindly retried.
+
+This route does not authenticate worker enrollment, prove physical capacity,
+or make chat streaming available. For production enable only workers with
+verified model revision, explicit local capacity and idle release. The pinned
+provider manifest is `src/providers/manifests/gemma-text.json`. Run two-node
+synthetic admission and real local inference separately before switching a
+consumer. A green local route test is not a K3s deployment or real model proof.
+
 ### Explicit preference negotiation (version 1)
 
 Only a gateway with `embedding_task` enabled exposes authenticated

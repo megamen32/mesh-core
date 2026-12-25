@@ -650,3 +650,191 @@ fn detached_job_survives_client_disconnect_and_exposes_durable_result() -> anyho
     assert!(prior["samples"].as_u64().unwrap_or(0) >= 1,"{prior}");
     Ok(())
 }
+
+#[test]
+fn chat_gateway_dispatches_one_local_mesh_task_without_fallback() -> anyhow::Result<()> {
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("scheduler.sock");
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let nodes = vec![iroh::SecretKey::generate().public().to_string(), iroh::SecretKey::generate().public().to_string()];
+    let config = dir.path().join("gateway.json");
+    std::fs::write(&config, serde_json::to_vec(&serde_json::json!({
+        "listen":"127.0.0.1:0", "trusted_images":[], "routes":[], "job_socket":socket,
+        "chat_task":{"class":"gemma4:text","model":"gemma4:latest","deadline_s":10,"local_nodes":nodes}
+    }))?)?;
+    let mut gateway = Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line = String::new();
+    BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port = line.trim().parse::<std::net::SocketAddr>()?.port();
+    assert!(http(port,"GET","/v1/models",b"").contains("gemma4:latest"));
+    let body = br#"{"model":"gemma4:latest","messages":[{"role":"user","content":"synthetic"}]}"#;
+    let unauth = request(port,"POST","/v1/chat/completions",body, "");
+    assert!(unauth.starts_with("HTTP/1.1 401"),"{unauth}");
+    for (bad,status) in [(br#"{"model":"cloud","messages":[]}"#.as_slice(),422), (br#"{"model":"gemma4:latest","stream":true,"messages":[]}"#.as_slice(),422), (b"not json".as_slice(),400)] {
+        let response=http(port,"POST","/v1/chat/completions",bad);
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}")),"{response}");
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+    let job=br#"{"task":{"task_id":"test","class":"gemma4:text","deadline_s":10,"max_attempts":1},"input_base64":"e30=","mode":"mesh"}"#;
+    assert!(http(port,"POST","/v1/jobs",job).starts_with("HTTP/1.1 403"));
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        for available in [true,false] {
+            let (mut stream,_)=listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader=BufReader::new(stream.try_clone()?);
+            let mut first=String::new();reader.read_line(&mut first)?;
+            assert_eq!(first,"POST /v1/task/run HTTP/1.1\r\n");
+            let mut length=0;
+            loop {let mut l=String::new();reader.read_line(&mut l)?;if l=="\r\n" {break} if let Some(v)=l.to_ascii_lowercase().strip_prefix("content-length: ") {length=v.trim().parse()?;}}
+            let mut bytes=vec![0;length];reader.read_exact(&mut bytes)?;
+            let v:serde_json::Value=serde_json::from_slice(&bytes)?;
+            assert_eq!(v["mode"],"mesh");assert_eq!(v["task"]["class"],"gemma4:text");assert_eq!(v["task"]["max_attempts"],1);
+            assert_eq!(v["allowed_nodes"],serde_json::json!(nodes));
+            assert_eq!(data_encoding::BASE64.decode(v["input_base64"].as_str().unwrap().as_bytes())?,body);
+            let response=if available {serde_json::json!({"status":"completed","served_by":"node","result_base64":data_encoding::BASE64.encode(br#"{"choices":[{"message":{"content":"ok"}}]}"#)})} else {serde_json::json!({"status":"failed","error":"no capable node"})};
+            let result=serde_json::to_vec(&response)?;
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",result.len())?;stream.write_all(&result)?;
+        }
+        listener.set_nonblocking(true)?;
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        Ok(())
+    });
+    let response=http(port,"POST","/v1/chat/completions",body);
+    assert!(response.starts_with("HTTP/1.1 200") && response.contains("\"content\":\"ok\""),"{response}");
+    let unavailable=http(port,"POST","/v1/chat/completions",body);
+    assert!(unavailable.starts_with("HTTP/1.1 503") && unavailable.contains("no_available_executor"),"{unavailable}");
+    worker.join().unwrap()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_gateway_reselects_when_a_mesh_worker_loses_capacity() -> anyhow::Result<()> {
+    use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
+    use std::{sync::Arc, num::NonZeroU64};
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let root = dir.path().canonicalize()?;
+    let key = iroh::SecretKey::generate();
+    let address = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    std::fs::write(root.join("scheduler.key"),key.to_bytes())?;
+    let mut workers = Vec::new();
+    for (index,marker) in ["worker-a","worker-b"].iter().enumerate() {
+        let output = serde_json::json!({"choices":[{"message":{"content":marker}}]}).to_string();
+        let command = format!("cat >/dev/null; printf '%s' '{output}'");
+        let worker=Arc::new(MeshTransport::start(Config{
+            key_path:Some(root.join(format!("worker-{index}.key"))), bind_addr:Some("127.0.0.1:0".parse()?),
+            use_n0_public_relays:false, load_interval_secs:NonZeroU64::new(1).unwrap(),
+            peers:vec![Peer{node_id:key.public(),addresses:vec![address],relay_url:None}],
+            executors:[("gemma4:text".into(),vec!["/bin/sh".into(),"-c".into(),command])].into(),
+            ..Config::default()
+        }).await?);
+        workers.push(worker);
+    }
+    let nodes=workers.iter().map(|w|w.node_id().to_string()).collect::<Vec<_>>();
+    workers[1].load_gossip.set_classes_supported(vec![]);
+    let peers=workers.iter().map(|w|serde_json::json!({"node_id":w.node_id().to_string(),"addresses":w.bound_sockets()})).collect::<Vec<_>>();
+    let mesh=root.join("mesh.json");
+    std::fs::write(&mesh,serde_json::to_vec(&serde_json::json!({"key_path":root.join("scheduler.key"),"bind_addr":address,"load_interval_secs":1,"use_n0_public_relays":false,"peers":peers}))?)?;
+    let socket=root.join("scheduler.sock");let executor=root.join("executor.json");std::fs::write(&executor,b"{}")?;
+    let mut daemon=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).args(["--socket",socket.to_str().unwrap(),"--config",executor.to_str().unwrap(),"--mesh-config",mesh.to_str().unwrap()]).spawn()?);
+    let until=tokio::time::Instant::now()+Duration::from_secs(10);
+    while !socket.exists() { anyhow::ensure!(daemon.0.try_wait()?.is_none() && tokio::time::Instant::now()<until,"scheduler socket unavailable");tokio::time::sleep(Duration::from_millis(25)).await; }
+    let publishers=workers.iter().map(|worker|{let worker=worker.clone();tokio::spawn(async move{worker.load_gossip.publish(&worker).await})}).collect::<Vec<_>>();
+    let path=root.join("gateway.json");
+    std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,"chat_task":{"class":"gemma4:text","model":"gemma4:latest","deadline_s":10,"local_nodes":nodes}}))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(path).env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    for (expected,marker) in [(Some(0usize),"worker-a"),(Some(1),"worker-b"),(None,"")] {
+        if expected==Some(1) {workers[0].load_gossip.set_classes_supported(vec![]);workers[1].load_gossip.set_classes_supported(vec!["gemma4:text".into()]);}
+        if expected.is_none() {workers[1].load_gossip.set_classes_supported(vec![]);}
+        tokio::time::timeout(Duration::from_secs(15),async {
+            loop {
+                let socket=socket.clone();
+                let loads=tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+                    let mut stream=std::os::unix::net::UnixStream::connect(socket)?;stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    stream.write_all(b"GET /v1/loads HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+                    let mut out=String::new();stream.read_to_string(&mut out)?;
+                    Ok(serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1)?)
+                }).await??;
+                let rows=loads["loads"].as_array().unwrap();
+                let capability=|index:usize|rows.iter().find(|r|r["load"]["node_id"]==nodes[index]).map(|r|r["load"]["classes_supported"].as_array().unwrap().iter().any(|c|c=="gemma4:text"));
+                if (0..2).all(|i|capability(i)==Some(expected==Some(i))) {break Ok::<(),anyhow::Error>(());}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await??;
+        let result=tokio::task::spawn_blocking(move ||http(port,"POST","/v1/chat/completions",br#"{"model":"gemma4:latest","messages":[{"role":"user","content":"synthetic"}]}"#)).await?;
+        if expected.is_some() {assert!(result.starts_with("HTTP/1.1 200") && result.contains(marker),"{result}");}
+        else {assert!(result.starts_with("HTTP/1.1 503") && result.contains("no_available_executor"),"{result}");}
+    }
+    for publisher in publishers {publisher.abort();let _=publisher.await;}
+    for worker in workers {Arc::try_unwrap(worker).ok().unwrap().close().await;}
+    Ok(())
+}
+
+#[test]
+fn gigaam_gateway_dispatches_one_local_cold_eligible_task() -> anyhow::Result<()> {
+    use std::os::unix::net::UnixListener;
+    let dir=tempfile::tempdir()?;
+    let socket=dir.path().join("scheduler.sock");
+    let listener=UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let nodes=vec![iroh::SecretKey::generate().public().to_string(),iroh::SecretKey::generate().public().to_string()];
+    let config=dir.path().join("gateway.json");
+    std::fs::write(&config,serde_json::to_vec(&serde_json::json!({
+        "listen":"127.0.0.1:0","trusted_images":[],"routes":[],"job_socket":socket,
+        "stt_task":{"class":"stt:gigaam-v3","model":"gigaam-v3","deadline_s":10,"local_nodes":nodes}
+    }))?)?;
+    let mut gateway=Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).arg("--gateway").arg(config)
+        .env("MESH_GATEWAY_TOKEN","fixture").stdout(Stdio::piped()).spawn()?);
+    let mut line=String::new();BufReader::new(gateway.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let port=line.trim().parse::<std::net::SocketAddr>()?.port();
+    assert!(http(port,"GET","/v1/models",b"").contains("gigaam-v3"));
+    let audio=b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80>\0\0\0}\0\0\x02\0\x10\0data\0\0\0\0";
+    fn form(model:&str,stream:&str,audio:&[u8])->Vec<u8>{
+        let mut out=format!("--fixture\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--fixture\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\n{stream}\r\n--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk.wav\"\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
+        out.extend(audio);out.extend(b"\r\n--fixture--\r\n");out
+    }
+    fn post(port:u16,body:&[u8],auth:bool)->String{
+        let mut stream=TcpStream::connect(("127.0.0.1",port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(stream,"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: multipart/form-data; boundary=fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",if auth{"Authorization: Bearer fixture\r\n"}else{""},body.len()).unwrap();
+        stream.write_all(body).unwrap();let mut response=String::new();stream.read_to_string(&mut response).unwrap();response
+    }
+    let good=form("gigaam-v3","false",audio);
+    assert!(post(port,&good,false).starts_with("HTTP/1.1 401"));
+    assert!(post(port,&form("other","false",audio),true).starts_with("HTTP/1.1 422"));
+    assert!(post(port,&form("gigaam-v3","true",audio),true).starts_with("HTTP/1.1 422"));
+    assert!(post(port,b"invalid multipart",true).starts_with("HTTP/1.1 400"));
+    assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    let direct=br#"{"task":{"task_id":"x","class":"stt:gigaam-v3","deadline_s":10,"max_attempts":1},"input_base64":"e30=","mode":"mesh"}"#;
+    assert!(http(port,"POST","/v1/jobs",direct).starts_with("HTTP/1.1 403"));
+    listener.set_nonblocking(false)?;
+    let worker=std::thread::spawn(move || -> anyhow::Result<()> {
+        for available in [true,false] {
+            let (mut stream,_)=listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader=BufReader::new(stream.try_clone()?);let mut first=String::new();reader.read_line(&mut first)?;
+            assert_eq!(first,"POST /v1/task/run HTTP/1.1\r\n");
+            let mut length=0;loop{let mut l=String::new();reader.read_line(&mut l)?;if l=="\r\n"{break}if let Some(v)=l.to_ascii_lowercase().strip_prefix("content-length: "){length=v.trim().parse()?;}}
+            let mut bytes=vec![0;length];reader.read_exact(&mut bytes)?;
+            let q:serde_json::Value=serde_json::from_slice(&bytes)?;
+            assert_eq!(q["task"]["class"],"stt:gigaam-v3");assert_eq!(q["mode"],"mesh");assert_eq!(q["task"]["max_attempts"],1);
+            assert_eq!(q["allowed_nodes"],serde_json::json!(nodes));assert_ne!(q.get("warm_only"),Some(&serde_json::Value::Bool(true)));
+            let decoded=data_encoding::BASE64.decode(q["input_base64"].as_str().unwrap().as_bytes())?;
+            let work:serde_json::Value=serde_json::from_slice(&decoded)?;
+            assert_eq!(work["model"],"gigaam-v3");assert_eq!(data_encoding::BASE64.decode(work["audio_base64"].as_str().unwrap().as_bytes())?,audio);
+            let r=if available{serde_json::json!({"status":"completed","served_by":"worker","result_base64":data_encoding::BASE64.encode(br#"{"text":"test"}"#)})}else{serde_json::json!({"status":"failed","error":"no capable node"})};
+            let r=serde_json::to_vec(&r)?;
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",r.len())?;stream.write_all(&r)?;
+        }
+        Ok(())
+    });
+    let ok=post(port,&good,true);assert!(ok.starts_with("HTTP/1.1 200")&&ok.contains("\"text\":\"test\""),"{ok}");
+    let no=post(port,&good,true);assert!(no.starts_with("HTTP/1.1 503")&&no.contains("no_available_executor"),"{no}");
+    worker.join().unwrap()?;
+    Ok(())
+}
