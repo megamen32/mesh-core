@@ -72,3 +72,36 @@ async fn new_connection_goes_direct_while_an_old_one_is_on_the_relay() -> Result
     server.close().await;
     Ok(())
 }
+
+/// The gateway pod restarted: same identity, another address. Its new connection is
+/// already open when the old one ends, so the peer never had a moment without one.
+#[tokio::test]
+async fn new_connection_does_not_follow_a_closed_one_to_the_old_address() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let start = |name: &str| {
+        MeshTransport::start(Config {
+            key_path: Some(dir.path().join(name)),
+            use_n0_public_relays: false,
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..Config::default()
+        })
+    };
+    let peer = start("peer").await?;
+    let before = start("gateway").await?;
+    let old = peer.connect(before.node_id(), &before.bound_sockets()).await?;
+
+    let after = start("gateway").await?;
+    assert_eq!(after.node_id(), before.node_id());
+    let _open = after.connect(peer.node_id(), &peer.bound_sockets()).await?;
+    before.close().await;
+    timeout(DEADLINE, old.closed()).await.context("old connection stayed open")?;
+
+    let address = after.bound_sockets();
+    let (_, path) = timeout(DEADLINE, peer.ping(after.node_id(), &address))
+        .await
+        .context("new connection went to the old address")??;
+    assert_eq!(path, Some(TransportAddr::Ip(address[0])));
+    after.close().await;
+    peer.close().await;
+    Ok(())
+}
