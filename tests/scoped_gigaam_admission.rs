@@ -158,3 +158,24 @@ fn dedicated_broker_registration_must_match_fixed_worker_policy(){
     registered.as_object_mut().unwrap().remove("models");
     assert!(admit(&host(),&serde_json::to_vec(&registered).unwrap(),pool(),&p).is_err());
 }
+
+
+#[test]
+fn warm_scope_only_reuses_its_exact_owned_idle_lease(){
+    let profile="01234567-89ab-4def-8123-456789abcdef";
+    let compact=profile.replace('-', "");
+    let client=format!("mesh-gigaam:{compact}");let worker=format!("mesh-job:{compact}");
+    let status=serde_json::json!({"gpu":{"total_mb":12288,"free_mb":1000,"ts":99.9},
+        "queue":[],"active_leases":[{"lease_id":"own","model_id":"mesh-job-gigaam-v3","client_id":client,
+            "worker_id":worker,"state":"loaded_idle","status":"active","footprint_mb":2000}],
+        "models":{"mesh-job-gigaam-v3":{"model_id":"mesh-job-gigaam-v3","client_id":client,
+            "declared_vram_mb":2000,"gpu_priority":10,"cpu_capable":false,"ttl_seconds":120}}});
+    let c=class();let p=proof(&c);
+    let bytes=serde_json::to_vec(&status).unwrap();
+    assert!(admit(&host(),&bytes,pool(),&p).is_err());
+    assert!(gpu::evaluate_warm(&config(),&scope_config(),scope::CLASS,&c,NOW,&host(),&bytes,NOW-5,pool(),&p,profile).is_ok());
+    let mut foreign=status.clone();foreign["active_leases"][0]["worker_id"]=serde_json::json!("foreign-worker");
+    assert!(gpu::evaluate_warm(&config(),&scope_config(),scope::CLASS,&c,NOW,&host(),&serde_json::to_vec(&foreign).unwrap(),NOW-5,pool(),&p,profile).is_err());
+    let mut loading=status;loading["active_leases"][0]["state"]=serde_json::json!("loading");
+    assert!(gpu::evaluate_warm(&config(),&scope_config(),scope::CLASS,&c,NOW,&host(),&serde_json::to_vec(&loading).unwrap(),NOW-5,pool(),&p,profile).is_err());
+}

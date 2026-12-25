@@ -183,6 +183,7 @@ struct Lease {
     lease_id:String,
     model_id:String,
     client_id:String,
+    worker_id:Option<String>,
     state:String,
     status:String,
     footprint_mb:Option<f64>,
@@ -207,6 +208,22 @@ fn footprint(value:Option<f64>)->Result<u64>{
 pub fn evaluate(config:&Config,scope_config:&scope::Config,class_name:&str,class:&JobClass,
     now_ms:u64,host:&HostSample,broker_status:&[u8],broker_received_at_ms:u64,pool:PoolReservations,
     proof:&Proof)->Result<Admission>{
+    evaluate_inner(config,scope_config,class_name,class,now_ms,host,broker_status,broker_received_at_ms,pool,proof,None)
+}
+
+/// Revalidate an already reserved idle scope. Pool inputs exclude this exact
+/// slot (its existing 2000MiB claim is not a second reservation).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_warm(config:&Config,scope_config:&scope::Config,class_name:&str,class:&JobClass,
+    now_ms:u64,host:&HostSample,broker_status:&[u8],broker_received_at_ms:u64,pool:PoolReservations,
+    proof:&Proof,profile:&str)->Result<Admission>{
+    evaluate_inner(config,scope_config,class_name,class,now_ms,host,broker_status,broker_received_at_ms,pool,proof,Some(profile))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_inner(config:&Config,scope_config:&scope::Config,class_name:&str,class:&JobClass,
+    now_ms:u64,host:&HostSample,broker_status:&[u8],broker_received_at_ms:u64,pool:PoolReservations,
+    proof:&Proof,warm_profile:Option<&str>)->Result<Admission>{
     ensure!(config.valid(),"invalid scoped GPU admission configuration");
     scope_config.validate()?;
     scope::validate_class(class_name,class)?;
@@ -241,6 +258,9 @@ pub fn evaluate(config:&Config,scope_config:&scope::Config,class_name:&str,class
     let broker_until=fresh(now_ms,broker_sample,MAX_SAMPLE_AGE_MS)?;
     let mut seen=BTreeSet::new();
     let mut reserved=0u64;
+    let warm_client=warm_profile.map(|p|format!("mesh-gigaam:{}",p.replace('-', "")));
+    let warm_worker=warm_profile.map(|p|format!("mesh-job:{}",p.replace('-', "")));
+    let mut resident=false;
     for lease in broker.active_leases {
         ensure!(!lease.lease_id.is_empty() && seen.insert(lease.lease_id)
             && !lease.model_id.is_empty() && !lease.client_id.is_empty()
@@ -252,6 +272,14 @@ pub fn evaluate(config:&Config,scope_config:&scope::Config,class_name:&str,class
             ensure!(scoped_registered && scoped_client(&lease.client_id) && need<=VRAM_MB,
                 "scoped broker reservation exceeds or conflicts with exact model policy");
         }
+        if warm_profile.is_some() && (warm_client.as_deref()==Some(lease.client_id.as_str())
+            ||warm_worker.as_deref()==lease.worker_id.as_deref() && lease.worker_id.is_some()) {
+            ensure!(!resident && warm_client.as_deref()==Some(lease.client_id.as_str())
+                && warm_worker.as_deref()==lease.worker_id.as_deref()
+                && lease.model_id==BROKER_MODEL && lease.status=="active" && lease.state=="loaded_idle",
+                "warm scope broker lease not verified idle");
+            resident=true;
+        }
         reserved=reserved.checked_add(need).context("broker reservation overflow")?;
     }
     let broker_unreserved=total.min(host.gpu.total_mb).checked_sub(reserved)
@@ -260,7 +288,7 @@ pub fn evaluate(config:&Config,scope_config:&scope::Config,class_name:&str,class
     let mesh_free=pool.budget.vram_mb.checked_sub(pool.reserved_vram_mb).context("Mesh GPU budget exhausted")?;
     let actual_free=host.gpu.free_mb.min(broker_free).min(broker_unreserved)
         .checked_sub(pool.unleased_vram_mb).context("pending GPU reservations exceed headroom")?;
-    let required=VRAM_MB.checked_add(config.gpu_headroom_mb).context("GPU headroom overflow")?;
+    let required=(if resident{0}else{VRAM_MB}).checked_add(config.gpu_headroom_mb).context("GPU headroom overflow")?;
     ensure!(mesh_free>=VRAM_MB && actual_free>=required,"insufficient scoped GigaAM VRAM");
     let mesh_ram=pool.budget.ram_mb.checked_sub(pool.reserved_ram_mb).context("Mesh RAM budget exhausted")?;
     let physical_ram=pool.reserved_ram_mb.checked_add(class.ram_mb)

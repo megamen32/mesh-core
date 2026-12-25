@@ -56,6 +56,10 @@ impl Adapter {
         Ok(adapter)
     }
 
+    pub(super) fn from_atomic_reservation(pool:Arc<Pool>,runtime:Handle,name:String,plan:&Plan)->Self{
+        Self{pool:Arc::downgrade(&pool),runtime,name,profile:plan.profile().to_owned()}
+    }
+
     fn pool(&self)->Result<Arc<Pool>>{self.pool.upgrade().context("scoped Pool unavailable")}
     fn verify(&self, plan:&Plan)->Result<()> {
         ensure!(plan.profile()==self.profile,"profile mismatch");
@@ -80,6 +84,7 @@ impl Adapter {
         ensure!(record.profile==self.profile && record.docker_gone && record.broker_clear
             && !state.live.contains(&self.name) && (slot.busy==0 || (slot.removing && !pool.pressure_ok())),
             "Docker, broker or busy-state reconciliation missing");
+        crate::scoped_gigaam_supervisor::record_retired_generation(supervisor.private_dir(),&self.profile)?;
         state.scoped.remove(&self.name);
         state.scoped_runtimes.remove(&self.name);
         state.slots.retain(|s|s.name!=self.name);
@@ -189,6 +194,40 @@ pub(super) async fn startup_inventory(pool:&Pool, root:&std::path::Path)->Result
         ensure!(state.scoped.is_empty() && state.live.is_empty(),"scoped generation started during inventory");
     }
     Ok(OrphanInventory{generations:after.1,containers:ids.len(),root_identity:after.0})
+}
+
+/// Exact currently-owned warm profile; every other label or unresolved
+/// directory is still an orphan blocker. No process or container is removed.
+pub(super) async fn warm_inventory(pool:&Pool,root:&std::path::Path,name:&str,profile:&str)->Result<OrphanInventory>{
+    use crate::scoped_gigaam_supervisor::unresolved_generation_count_except;
+    {
+        let state=pool.state.lock().unwrap();
+        let scope=state.scoped.get(name).context("warm scope missing")?;
+        let slot=state.slots.iter().find(|s|s.name==name).context("warm slot missing")?;
+        ensure!(scope.profile==profile && !scope.docker_gone && slot.class==CLASS && slot.busy==0
+            && slot.port.is_some() && !slot.removing && !state.live.contains(name)
+            && state.scoped.len()==1 && state.scoped_runtimes.contains_key(name),"warm scope not owned idle");
+    }
+    let before=unresolved_generation_count_except(root,Some(profile))?;
+    let listed=tokio::time::timeout(Duration::from_secs(5),tokio::process::Command::new(&pool.docker)
+        .args(["ps","-aq","--filter","label=mesh-core.gigaam-profile"]).kill_on_drop(true).output()).await??;
+    ensure!(listed.status.success() && listed.stdout.len()<=1024*1024,"warm Docker inventory unavailable");
+    let mut ids=std::collections::BTreeSet::new();
+    for id in std::str::from_utf8(&listed.stdout)?.split_whitespace(){
+        ensure!((12..=64).contains(&id.len()) && id.bytes().all(|b|b.is_ascii_hexdigit()),"invalid warm Docker inventory");
+        ids.insert(id);
+    }
+    let inspect=tokio::time::timeout(Duration::from_secs(5),tokio::process::Command::new(&pool.docker)
+        .args(["inspect","--format","{{.Id}} {{index .Config.Labels \"mesh-core.gigaam-profile\"}}",name])
+        .kill_on_drop(true).output()).await??;
+    ensure!(inspect.status.success() && inspect.stdout.len()<=256,"warm Docker identity unavailable");
+    let fields:Vec<_>=std::str::from_utf8(&inspect.stdout)?.split_whitespace().collect();
+    ensure!(fields.len()==2 && fields[1]==profile && fields[0].len()==64
+        && fields[0].bytes().all(|b|b.is_ascii_hexdigit()),"warm Docker identity mismatch");
+    ensure!(ids.len()==1 && ids.iter().any(|id|fields[0].starts_with(*id)),"unreconciled other Docker scope");
+    let after=unresolved_generation_count_except(root,Some(profile))?;
+    ensure!(before==after,"warm scope inventory changed");
+    Ok(OrphanInventory{generations:after.1,containers:0,root_identity:after.0})
 }
 
 #[derive(Deserialize)]

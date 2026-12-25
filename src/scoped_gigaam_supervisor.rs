@@ -41,6 +41,7 @@ impl<E: Effects> Supervisor<E> {
     pub fn phase(&self) -> Phase { self.generation.phase() }
     pub fn profile(&self) -> &str { self.plan.profile() }
     pub fn slot_name(&self) -> &str { &self.name }
+    pub(crate) fn private_dir(&self)->&std::path::Path{self.plan.private_dir()}
     pub fn holds_scope(&self) -> bool { self.child.is_some() }
     pub fn holds_reservation(&self) -> bool { self.generation.holds_reservation() }
 
@@ -72,10 +73,10 @@ impl<E: Effects> Supervisor<E> {
         }
     }
 
-    pub fn begin_task(&mut self, effects: &mut E) -> Result<()> {
+    pub fn verify_idle(&mut self, effects: &mut E) -> Result<()> {
         ensure!(self.phase() == Phase::Idle, "scoped job is not idle");
         match effects.scope_alive(&self.plan, self.child.as_mut().context("scope handle lost")?) {
-            Ok(true) => self.generation.begin_task(),
+            Ok(true) => Ok(()),
             Ok(false) => {
                 self.generation.scope_lost()?;
                 bail!("scoped broker unavailable")
@@ -85,6 +86,11 @@ impl<E: Effects> Supervisor<E> {
                 Err(err.context("scoped broker liveness unresolved"))
             }
         }
+    }
+
+    pub fn begin_task(&mut self, effects: &mut E) -> Result<()> {
+        self.verify_idle(effects)?;
+        self.generation.begin_task()
     }
 
     /// Only a complete result confirms the end of a task.
@@ -150,14 +156,88 @@ fn private_dir(path: &Path) -> Result<Metadata> {
 /// infer safety from a missing socket or automatically unlink old artifacts.
 #[cfg(feature = "transport-iroh")]
 pub(crate) fn unresolved_generation_count(root: &Path) -> Result<((u64,u64),usize)> {
+    unresolved_generation_count_except(root,None)
+}
+#[cfg(feature = "transport-iroh")]
+pub(crate) fn unresolved_generation_count_except(root:&Path,current:Option<&str>)->Result<((u64,u64),usize)> {
+    use std::os::unix::fs::FileTypeExt;
     let expected=identity(&private_dir(root)?);
     let mut count=0usize;
+    let mut observed_current=false;
     for entry in fs::read_dir(root)? {
-        entry?;
-        count=count.checked_add(1).context("scope generation inventory overflow")?;
+        let entry=entry?;
+        if current.is_some_and(|p|entry.file_name().to_str()==Some(p)){
+            let dir=entry.path();private_dir(&dir)?;
+            let p=current.unwrap();
+            ensure!(private_text(&dir.join("generation"),&format!("{p}\n"))?
+                && matches!(fs::symlink_metadata(dir.join("retired")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                "current scope marker changed or already retired");
+            let socket=fs::symlink_metadata(dir.join("gigaam.sock"))?;
+            ensure!(socket.file_type().is_socket() && socket.uid()==uid() && mode(&socket)==0o600,
+                "current scope socket unverified");
+            observed_current=true;
+            continue;
+        }
+        if !retired_generation(&entry.path()).unwrap_or(false) {
+            count=count.checked_add(1).context("scope generation inventory overflow")?;
+        }
     }
+    ensure!(current.is_none()||observed_current,"current scope generation missing");
     ensure!(identity(&private_dir(root)?)==expected,"scope root changed during inventory");
     Ok((expected,count))
+}
+
+fn profile_name(value:&str)->bool {
+    value.len()==36 && value.bytes().enumerate().all(|(i,b)|
+        if matches!(i,8|13|18|23){b==b'-'}else{b.is_ascii_digit()||(b'a'..=b'f').contains(&b)})
+}
+fn private_text(path:&Path,expected:&str)->Result<bool>{
+    let before=match fs::symlink_metadata(path){
+        Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),Err(e)=>return Err(e.into()),
+    };
+    ensure!(before.is_file() && before.uid()==uid() && mode(&before)==0o600 && before.len()==expected.len() as u64,
+        "invalid scope receipt file");
+    let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    ensure!(identity(&f.metadata()?)==identity(&before),"scope receipt file replaced");
+    let mut value=String::new();
+    (&mut f).take(expected.len() as u64+1).read_to_string(&mut value)?;
+    Ok(value==expected)
+}
+fn retired_generation(directory:&Path)->Result<bool>{
+    private_dir(directory)?;
+    let profile=directory.file_name().and_then(|n|n.to_str()).context("invalid scope generation name")?;
+    ensure!(profile_name(profile),"invalid scope generation name");
+    if fs::symlink_metadata(directory.join("gigaam.sock")).is_ok(){return Ok(false)}
+    ensure!(matches!(fs::symlink_metadata(directory.join("gigaam.sock")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "unverified retired socket");
+    Ok(private_text(&directory.join("generation"),&format!("{profile}\n"))?
+        && private_text(&directory.join("retired"),&format!("retired-v1:{profile}\n"))?)
+}
+
+/// Only the actual receipt adapter calls this after confirmed Docker absence,
+/// broker absence and an owned stopped facade. A durable marker distinguishes
+/// a reconciled prior generation from an unresolved startup orphan. Never
+/// remove a previous generation or reuse its UUID/socket.
+pub(crate) fn record_retired_generation(directory:&Path,profile:&str)->Result<()>{
+    use std::io::Write;
+    private_dir(directory)?;
+    ensure!(directory.file_name().and_then(|n|n.to_str())==Some(profile) && profile_name(profile)
+        && private_text(&directory.join("generation"),&format!("{profile}\n"))?,
+        "scope generation mismatch before retirement");
+    ensure!(matches!(fs::symlink_metadata(directory.join("gigaam.sock")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "scope socket still exists");
+    let marker=directory.join("retired");
+    let text=format!("retired-v1:{profile}\n");
+    match OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(&marker){
+        Ok(mut f)=>{f.write_all(text.as_bytes())?;f.sync_all()?;}
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{
+            ensure!(private_text(&marker,&text)?,"conflicting scoped retirement receipt");
+        }
+        Err(e)=>return Err(e.into()),
+    }
+    std::fs::File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 /// Verify the exact installed launcher immediately before execution. Parent

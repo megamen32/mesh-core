@@ -72,6 +72,10 @@ pub struct Pool {
     pressure_guard: Option<PressureGuard>,
     pressure_tripped: std::sync::atomic::AtomicBool,
     pressure_armed: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pressure_fixture_override:Option<bool>,
+    #[cfg(unix)]
+    scoped_controller:Option<Arc<scoped_admission::Controller>>,
     docker: String,
     state: Mutex<State>,
     changed: Notify,
@@ -139,6 +143,10 @@ impl Pool {
             pressure_guard: None,
             pressure_tripped: std::sync::atomic::AtomicBool::new(false),
             pressure_armed: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(test)]
+            pressure_fixture_override:None,
+            #[cfg(unix)]
+            scoped_controller:None,
             docker,
             state: Mutex::default(),
             changed: Notify::new(),
@@ -155,6 +163,11 @@ impl Pool {
     }
 
     fn pressure_ok(&self)->bool {
+        #[cfg(test)]
+        if let Some(allowed)=self.pressure_fixture_override{
+            return allowed && self.pressure_armed.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.pressure_tripped.load(std::sync::atomic::Ordering::SeqCst);
+        }
         self.pressure_armed.load(std::sync::atomic::Ordering::SeqCst) && !self.pressure_tripped.load(std::sync::atomic::Ordering::SeqCst)
             && self.pressure_guard.is_none_or(|g|g.allows(pressure_sample()))
     }
@@ -216,14 +229,21 @@ impl Pool {
     }
 
     pub fn classes(&self) -> Vec<String> {
-        self.classes.keys().filter(|name| !unverified_scoped_class(name)).cloned().collect()
+        let mut classes:Vec<_>=self.classes.keys().filter(|name| !unverified_scoped_class(name)).cloned().collect();
+        #[cfg(unix)]
+        if self.scoped_controller.as_ref().is_some_and(|c|c.eligible_now(self,false)) {
+            classes.push(crate::scoped_gigaam::CLASS.into());
+        }
+        classes
     }
 
     pub fn provisionable_classes(&self) -> Vec<String> {
         if self.physical_admission_min_free_mb.is_none() { return self.classes(); }
         if !self.pressure_ok() { return vec![]; }
+        #[cfg(unix)]
+        let scoped=self.scoped_controller.as_ref().is_some_and(|c|c.eligible_now(self,false));
         let state=self.state.lock().unwrap();
-        self.classes.iter().filter_map(|(name,class)| {
+        let mut classes:Vec<String>=self.classes.iter().filter_map(|(name,class)| {
             if unverified_scoped_class(name) { return None; }
             if !self.verified_images.lock().unwrap().contains(&class.image) { return None; }
             let eligible=match plan_admit(name,class,&state.slots,self.budget) {
@@ -232,14 +252,21 @@ impl Pool {
                 _ => false,
             };
             eligible.then(||name.clone())
-        }).collect()
+        }).collect();
+        #[cfg(unix)]
+        if scoped{classes.push(crate::scoped_gigaam::CLASS.into());}
+        classes
     }
 
     /// Classes with a running container on this host, advertised for stickiness.
     pub fn warm_classes(&self) -> Vec<String> {
+        #[cfg(unix)]
+        let scoped=self.scoped_controller.as_ref().is_some_and(|c|c.eligible_now(self,true));
         let state = self.state.lock().unwrap();
         let mut warm: Vec<String> = state.slots.iter()
             .filter(|s| s.port.is_some() && !s.removing && !unverified_scoped_class(&s.class)).map(|s| s.class.clone()).collect();
+        #[cfg(unix)]
+        if scoped{warm.push(crate::scoped_gigaam::CLASS.into());}
         warm.sort();
         warm.dedup();
         warm
@@ -399,7 +426,15 @@ impl Pool {
     }
 
     pub async fn run_with_warm_only(self: &Arc<Self>, class_name: &str, input: &[u8], warm_only:bool) -> Result<Vec<u8>> {
-        anyhow::ensure!(!unverified_scoped_class(class_name),"GigaAM scoped GPU admission not verified");
+        if unverified_scoped_class(class_name) {
+            #[cfg(unix)]
+            {
+                let controller=self.scoped_controller.as_ref().ok_or(scoped_admission::Unavailable)?;
+                return controller.dispatch(self,input,warm_only).await;
+            }
+            #[cfg(not(unix))]
+            bail!("GigaAM scoped GPU admission unavailable");
+        }
         anyhow::ensure!(self.pressure_ok(),"pressure guard unavailable");
         let mut class = self.classes.get(class_name).context("unsupported task class")?.clone();
         if self.physical_admission_min_free_mb.is_some() {
@@ -581,6 +616,17 @@ impl Executors {
             None=>Pool::new(jobs,budget),
         });
         if let Some(guard)=guard { Pool::set_pressure_guard(pool.as_mut().context("pressure guard requires job pool")?,guard)?; }
+        #[cfg(unix)]
+        if let Some(pool)=pool.as_mut(){
+            match scoped_admission::Controller::from_operator_env(pool){
+                Ok(Some(controller))=>{
+                    Arc::get_mut(pool).context("Pool already shared before scoped startup")?.scoped_controller=Some(controller.clone());
+                    scoped_admission::Controller::start_refresh_loop(pool,&controller);
+                }
+                Ok(None)=>{},
+                Err(_)=>eprintln!("mesh-core: scoped GigaAM operator profile not verified; class disabled"),
+            }
+        }
         Ok(Self { argv, pool })
     }
 
@@ -603,7 +649,15 @@ impl Executors {
     }
 
     pub async fn run_with_warm_only(&self, class: &str, input: &[u8], warm_only:bool) -> Result<Vec<u8>> {
-        anyhow::ensure!(!unverified_scoped_class(class),"GigaAM scoped GPU admission not verified");
+        if unverified_scoped_class(class) {
+            #[cfg(unix)]
+            {
+                let pool=self.pool.as_ref().filter(|p|p.classes.contains_key(class)).ok_or(scoped_admission::Unavailable)?;
+                return pool.run_with_warm_only(class,input,warm_only).await;
+            }
+            #[cfg(not(unix))]
+            bail!("GigaAM scoped GPU admission unavailable");
+        }
         if let Some(pool) = self.pool.as_ref().filter(|p| p.classes.contains_key(class)) {
             return pool.run_with_warm_only(class, input, warm_only).await;
         }

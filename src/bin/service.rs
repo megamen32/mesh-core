@@ -608,6 +608,7 @@ async fn run_task(
                         Some(mesh) => mesh.executors.run_with_warm_only(&task.class, &input,request.warm_only).await,
                         None => {
                             anyhow::ensure!(!request.warm_only,"no ready warm slot");
+                            anyhow::ensure!(task.class!=mesh_core::scoped_gigaam::CLASS,"scoped GigaAM requires verified Pool runtime");
                             let argv = config.executors.get(&task.class).context("no local executor")?;
                             run_executor(argv, &input).await
                         }

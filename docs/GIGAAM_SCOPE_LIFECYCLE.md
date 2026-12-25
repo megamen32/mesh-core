@@ -1,15 +1,14 @@
-# GigaAM scoped broker: pure lifecycle planner (not enabled)
+# GigaAM scoped broker: opt-in lifecycle (not deployed)
 
 `src/scoped_gigaam.rs` plans an exact `stt:gigaam-v3` worker and its
 per-generation CudaBroker facade. `src/scoped_gigaam_supervisor.rs` now
 implements an isolated ordered effect supervisor and actual host-local
 facade launcher. `src/container/scoped_receipts.rs` now connects its receipt
-adapter to the existing Pool Docker run/removal edge. The real trusted collector and atomic reservation boundary now exist in
+adapter to the existing Pool Docker run/removal edge. The real trusted collector, atomic reservation boundary and opt-in scheduler now exist in
 `src/container/scoped_admission.rs`, exercised only by isolated tests.
-There is deliberately no live class activation, production host-profile
-construction or deployed configuration. The exact
-GigaAM class is filtered from job advertisement and execution (including
-direct-argv executors) until that independent admission path is reviewed. Current physical
+There is deliberately no deployed configuration. Without a verified operator
+profile, the exact GigaAM class is filtered from advertisement and execution,
+including direct-argv and embedded executors. Current physical
 admission explicitly allows only bounded CPU workers, so a GPU class needs a
 separate verified admission policy; do not bypass that gate.
 
@@ -116,7 +115,8 @@ fake Docker receipts, without any Docker command or live broker.
 
 The staged read-only startup inventory checks the canonical private scope
 root before and after listing Docker containers with the exact GigaAM profile
-label. All prior generation artifacts and all matching Docker IDs are
+label. Prior generation artifacts are unresolved unless a matching durable retirement
+receipt proves the scope was closed in order. Matching Docker IDs remain
 unresolved until trusted reconciliation; failed/malformed list output, root
 identity changes, or current live scope activity cannot be treated as clear.
 It never deletes, restarts or releases an orphan.
@@ -124,9 +124,8 @@ It never deletes, restarts or releases an orphan.
 The scoped admitted task runtime now attaches the reservation and supervisor
 to actual Pool slot ownership, reuses the existing local HTTP port/health
 and completion path, and routes idle/pressure reaper callbacks through the
-retained scope receipts. The remaining activation boundary is the trusted
-verified runtime binding on boot and reviewed connection from the exact
-public class eligibility/admission path. Require the startup inventory proof,
+retained scope receipts. The opt-in activation boundary is the trusted verified runtime binding on
+boot, consumed by the exact public class eligibility/admission path. Require the startup inventory proof,
 keep the isolated CPU admission unchanged, and verify Linux physical/GPU
 effects before activation. A dedicated GPU admission policy, verified local launcher/cache,
 and actual eligible host status are prerequisites of any attach call; a
@@ -191,15 +190,15 @@ production sample path is fixed to bounded `/proc/meminfo`,
 recorded before reads; no remote task can choose paths, commands or evidence.
 
 Since the current broker status does not expose its physical UUID or
-configured headroom, a private non-deserializable runtime binding must be
+configured headroom, a private operator-supplied runtime binding must be
 supplied by an independently verified host provisioner. It binds port,
 single GPU UUID, actual broker headroom, reviewed model-cache artifact and
 pinned GigaAM revision. The collector checks only the canonical snapshot
 config entry metadata inside that cache, not arbitrary contents, credentials
 or host files. It cannot itself prove a full sealed model artifact or
 offline cold-load compatibility; those are the trusted provisioner's
-prerequisites. No production constructor for this binding has been added
-before that review.
+prerequisites. The operator profile loader provides this binding; no production profile is
+created automatically.
 
 The reservation consumes the observation and rechecks the existing pressure
 guard, private scope-root identity/absence of newly appeared artifacts, and
@@ -244,14 +243,48 @@ reuse, actual idle reaper, unknown timeout retention, and caller loss. Weak
 Pool references avoid a supervisor/Pool reference cycle. A pressure trip
 before an admitted scope starts, or an ambiguous launcher startup without a
 complete supervisor handle, remains conservatively reserved pending trusted
-reconciliation; do not recycle or force-release to speed recovery. Future
-public activation must pass the actual remaining admitted deadline (including
-startup) through this staged path.
+reconciliation; do not recycle or force-release to speed recovery. The scheduler bounds the local admitted deadline, including startup.
+Remote timeout or loss of the caller still cannot serve as evidence of
+completion.
 
-This is still not live Pool activation: the exact class remains excluded
-from advertisement, warm classes and public/argv execution entry points.
-A trusted provisioner must establish real host broker/cache binding and
-connect the exact verified class to these staged collector/reservation/
-execution boundaries. Validate complete cold load/idle removal and Linux
-pressure guards on an eligible single-CUDA host before enabling the class.
-No production config or deployment is supplied.
+## Operator-provisioned scheduler opt-in
+
+No default enablement, new permissions, public listener, host networking or
+production deployment is supplied. The worker service can read two trusted
+environment variables, set only by the host operator:
+`MESH_GIGAAM_PROFILE` (absolute canonical owner-private mode 0600 JSON file)
+and `MESH_GIGAAM_PROFILE_SHA256` (exact lowercase SHA-256). Both are required;
+absent, malformed, changed, untrusted or incomplete input means the class is
+not advertised or accepted. The schema is version 1 with exact keys
+`schema,class,model,broker_model,image,scope,gpu,binding`. The fixed
+class/model/broker model are `stt:gigaam-v3`, `gigaam-v3` and
+`mesh-job-gigaam-v3`. The image must match the exact local pinned class.
+`scope` and `gpu` use the module Config structures; `binding` supplies the
+loopback broker port, GPU UUID, verified configured headroom, read-only cache
+root, reviewed model revision, and cache manifest SHA-256.
+
+The trusted provisioner reviews offline cold-load model/code artifacts and
+provides the cache-root `mesh-gigaam-reviewed.json`: exact model_id
+`ai-sage/GigaAM-v3`, revision `7655ad717f8122257385bb4b2f373db3697e8680`,
+config_sha256 (pinned config.json digest), verified_offline true. This is
+an operator attestation, not a substitute for reviewing full model code and
+weights, nor an instruction to create or grant access to a cache. Its digest
+is bound by the owner-private profile.
+
+Fresh host/physical/broker proof and exact current Pool state govern class
+advertisement. Dispatch recollects that evidence and atomically reserves
+one exact slot or claims the known idle warm generation. Warm reuse requires
+current child/socket identity and exact labelled container, and permits
+only the idle lease belonging to that generation. Completed retirement
+records an exclusive, fsynced marker tied to its generation; incomplete
+artifacts remain a startup blocker. A pre-admission failure is distinct
+internally from an unknown admitted outcome, which still retains ownership.
+Existing cross-node transport conservatively reports uncertain accepted
+tasks as unknown; no transport/wire change is made here. Review protocol
+compatibility independently after current transport work lands.
+
+The source path must still be reviewed against the exact current coordinator
+branches and validated in the actual Linux environment before enabling:
+sealed launcher/runtime artifacts, actual broker and GPU correspondence,
+offline cold load, warm reuse, idle and pressure teardown, and caller loss.
+No operator profile or live service change is supplied.

@@ -1,5 +1,5 @@
-//! Staged exact admitted-task lifecycle. This module is not reachable from
-//! remote task handling until an operator-provisioned host binding is wired.
+//! Exact opt-in admitted-task lifecycle, reachable only after verified
+//! operator binding and scheduler reservation.
 //! It consumes a reserved profile and keeps its supervisor attached to Pool
 //! until Docker absence, broker reconciliation and facade shutdown are proven.
 use super::{now_ms,HttpCompletion,JobClass,Pool,scoped_receipts};
@@ -43,6 +43,20 @@ impl Runtime {
     }
     fn pool(&self)->Result<Arc<Pool>>{self.pool.upgrade().context("scoped Pool unavailable")}
     fn phase(&self)->Phase{self.bundle.lock().unwrap().supervisor.phase()}
+    pub(super) fn idle_profile(&self)->Option<(String,String)>{
+        let b=self.bundle.try_lock().ok()?;
+        (b.supervisor.phase()==Phase::Idle).then(||(self.name.clone(),b.supervisor.profile().to_owned()))
+    }
+
+    pub(super) async fn verify_idle(self:&Arc<Self>)->Result<()>{
+        let _op=self.operation.try_lock().map_err(|_|anyhow!("scope is not idle"))?;
+        let runtime=self.clone();
+        tokio::task::spawn_blocking(move||{
+            let mut bundle=runtime.bundle.try_lock().map_err(|_|anyhow!("scope outcome unresolved"))?;
+            let Bundle{supervisor,effects}=&mut *bundle;
+            supervisor.verify_idle(effects)
+        }).await?
+    }
 
     async fn start_scope(self:&Arc<Self>)->Result<()>{
         let runtime=self.clone();
@@ -82,10 +96,19 @@ impl Runtime {
     pub(super) async fn run(self:&Arc<Self>,input:Vec<u8>,deadline:Duration)->Result<Vec<u8>>{
         ensure!(!deadline.is_zero() && deadline<=Duration::from_secs(3600),"invalid scoped task deadline");
         let runtime=self.clone();
-        tokio::spawn(async move{runtime.run_owned(input,deadline).await}).await?
+        tokio::spawn(async move{runtime.run_owned(input,deadline,false).await}).await?
     }
 
-    async fn run_owned(self:&Arc<Self>,input:Vec<u8>,deadline:Duration)->Result<Vec<u8>>{
+    /// The exact scheduler atomically claimed this already-owned warm slot
+    /// using fresh host evidence, or reserved the cold slot. Start the owned
+    /// task immediately, with no await between claim and detached execution.
+    pub(super) async fn run_claimed(self:&Arc<Self>,input:Vec<u8>,deadline:Duration,warm:bool)->Result<Vec<u8>>{
+        ensure!(!deadline.is_zero() && deadline<=Duration::from_secs(3600),"invalid scoped task deadline");
+        let runtime=self.clone();
+        tokio::spawn(async move{runtime.run_owned(input,deadline,warm).await}).await?
+    }
+
+    async fn run_owned(self:&Arc<Self>,input:Vec<u8>,deadline:Duration,warm_claimed:bool)->Result<Vec<u8>>{
         let _op=self.operation.lock().await;
         let pool=self.pool()?;
         ensure!(pool.pressure_ok(),"pressure guard unavailable");
@@ -96,7 +119,9 @@ impl Runtime {
         // A timed-out detached startup may still hold the blocking
         // supervisor. Never wait on its std mutex from the async reactor.
         let phase=self.bundle.try_lock().map_err(|_|anyhow!("scoped supervisor outcome unresolved"))?.supervisor.phase();
+        let started=tokio::time::Instant::now();
         let host_port=if phase==Phase::Planned{
+            ensure!(!warm_claimed,"claimed warm slot is not warm");
             {
                 let state=pool.state.lock().unwrap();
                 let slot=state.slots.iter().find(|s|s.name==self.name).context("scope slot lost")?;
@@ -104,7 +129,7 @@ impl Runtime {
             }
             // Socket verification and existing Docker live-run receipt precede
             // port/health readiness. A failed/unknown launch retains the slot.
-            match tokio::time::timeout(Duration::from_secs(self.class.startup_s),self.start_scope()).await {
+            match tokio::time::timeout(Duration::from_secs(self.class.startup_s).min(deadline),self.start_scope()).await {
                 Ok(Ok(()))=>{},
                 Ok(Err(err))=>{
                     if self.phase()==Phase::ContainerGone {
@@ -119,14 +144,17 @@ impl Runtime {
                     return Err(anyhow!("scoped startup outcome unknown after deadline"))
                 }
             }
-            let host_port=match pool.wait_http_port(&self.class,&self.name,port,health,true).await{
-                Ok(p) if p!=0=>p,
+            let readiness=tokio::time::timeout(deadline.saturating_sub(started.elapsed()),
+                pool.wait_http_port(&self.class,&self.name,port,health,true)).await;
+            let host_port=match readiness{
+                Ok(Ok(p)) if p!=0=>p,
                 result=>{
                     // No task was sent; ordinary retirement is safe only via
                     // confirmed Docker removal and broker reconciliation.
                     self.complete_slot(true)?;
                     let _=self.retire_owned(false).await;
-                    return Err(result.err().unwrap_or_else(||anyhow!("scoped worker port invalid")));
+                    let _=result;
+                    return Err(anyhow!("scoped worker readiness unavailable"));
                 }
             };
             let ready={
@@ -144,15 +172,16 @@ impl Runtime {
         }else if phase==Phase::Idle{
             let mut state=pool.state.lock().unwrap();
             let slot=state.slots.iter_mut().find(|s|s.name==self.name).context("scope slot lost")?;
-            ensure!(!slot.removing && slot.busy==0 && pool.pressure_ok(),"warm scope busy or revoked");
+            ensure!(!slot.removing && pool.pressure_ok()
+                && slot.busy==if warm_claimed{1}else{0},"warm scope busy or revoked");
             let port=slot.port.context("warm scoped worker port missing")?;
-            slot.busy=1;
+            if !warm_claimed{slot.busy=1;}
             port
         }else{return Err(anyhow!("scoped execution unresolved or unavailable"))};
         // If scope liveness is uncertain, keep the reservation busy and
         // quarantined; never start work by an unscoped alternative.
         self.begin_task().await?;
-        let completion=match tokio::time::timeout(deadline,pool.invoke_http(host_port,path,content_type,input)).await{
+        let completion=match tokio::time::timeout(deadline.saturating_sub(started.elapsed()),pool.invoke_http(host_port,path,content_type,input)).await{
             Ok(result)=>result,
             Err(_)=>HttpCompletion::Unknown(anyhow!("scoped task outcome unknown after deadline")),
         };
@@ -334,7 +363,7 @@ case "$1" in run) echo fixture-container;; port) echo 127.0.0.1:{};; rm) exit 0;
         let _serial=crate::scoped_gigaam_supervisor::TEST_SCOPE_LOCK.lock().await;
         let f=fixture().await;
         assert!(!f.pool.provisionable_classes().contains(&scope::CLASS.into()));
-        let result=f.runtime.run(input(),Duration::from_secs(1)).await.unwrap();
+        let result=f.runtime.run(input(),Duration::from_secs(10)).await.unwrap();
         assert_eq!(result,b"{\"text\":\"fixture\"}");
         assert!(f.socket.exists());
         assert_eq!(f.pool.state.lock().unwrap().slots[0].busy,0);
@@ -348,15 +377,20 @@ case "$1" in run) echo fixture-container;; port) echo 127.0.0.1:{};; rm) exit 0;
         assert!(f.pool.state.lock().unwrap().slots.is_empty());
         assert!(f.pool.state.lock().unwrap().scoped_runtimes.is_empty());
         assert!(!f.socket.exists());
+        assert_eq!(crate::scoped_gigaam_supervisor::unresolved_generation_count(
+            f.socket.parent().unwrap().parent().unwrap()).unwrap().1,0);
     }
 
     #[tokio::test]
     async fn timed_out_task_keeps_reservation_and_scope_until_real_pressure_cleanup(){
         let _serial=crate::scoped_gigaam_supervisor::TEST_SCOPE_LOCK.lock().await;
         let f=fixture().await;
+        // Start and health-check the isolated worker before measuring the
+        // deliberately hung task; process startup scheduling is not the test.
+        f.runtime.run(input(),Duration::from_secs(10)).await.unwrap();
         f.hang.store(true,Ordering::SeqCst);
-        assert!(f.runtime.run(input(),Duration::from_millis(150)).await.is_err());
-        assert_eq!(f.requests.load(Ordering::SeqCst),1);
+        assert!(f.runtime.run(input(),Duration::from_millis(500)).await.is_err());
+        assert_eq!(f.requests.load(Ordering::SeqCst),2);
         assert_eq!(f.runtime.phase(),Phase::Quarantined);
         assert!(f.socket.exists());
         assert_eq!(f.pool.state.lock().unwrap().slots[0].busy,1);
@@ -364,8 +398,8 @@ case "$1" in run) echo fixture-container;; port) echo 127.0.0.1:{};; rm) exit 0;
         f.pool.reap_once().await;
         assert!(f.socket.exists());
         assert_eq!(fs::read_to_string(&f.docker_log).unwrap().lines().filter(|line|*line=="rm").count(),0);
-        assert!(f.runtime.run(input(),Duration::from_millis(150)).await.is_err());
-        assert_eq!(f.requests.load(Ordering::SeqCst),1);
+        assert!(f.runtime.run(input(),Duration::from_millis(500)).await.is_err());
+        assert_eq!(f.requests.load(Ordering::SeqCst),2);
         // Test fixture only: simulate worker gone, then genuine host pressure
         // guard transition and existing Docker/broker receipt cleanup.
         f.worker.abort();
@@ -379,10 +413,11 @@ case "$1" in run) echo fixture-container;; port) echo 127.0.0.1:{};; rm) exit 0;
     }
     #[tokio::test]
     async fn dropping_caller_does_not_drop_admitted_work_or_scope() {
+        let _serial=crate::scoped_gigaam_supervisor::TEST_SCOPE_LOCK.lock().await;
         let f=fixture().await;
         f.delay_ms.store(200,Ordering::SeqCst);
         let runtime=f.runtime.clone();
-        let caller=tokio::spawn(async move{runtime.run(input(),Duration::from_secs(2)).await});
+        let caller=tokio::spawn(async move{runtime.run(input(),Duration::from_secs(10)).await});
         tokio::time::timeout(Duration::from_secs(10),async{
             while f.requests.load(Ordering::SeqCst)==0{tokio::time::sleep(Duration::from_millis(10)).await;}
         }).await.unwrap();
