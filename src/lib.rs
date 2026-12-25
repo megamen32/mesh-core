@@ -7,6 +7,7 @@ pub mod placement;
 pub mod task;
 pub mod jobs;
 pub mod scoped_gigaam;
+pub mod scoped_gpu_admission;
 #[cfg(unix)]
 pub mod scoped_gigaam_supervisor;
 pub mod progress_priors;

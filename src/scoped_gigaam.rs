@@ -63,7 +63,7 @@ fn safe_absolute(path: &Path) -> Result<&str> {
     Ok(text)
 }
 
-fn validate_class(name: &str, class: &JobClass) -> Result<()> {
+pub(crate) fn validate_class(name: &str, class: &JobClass) -> Result<()> {
     ensure!(name == CLASS, "only the exact GigaAM class can use a scoped broker");
     ensure!(class.image.strip_prefix("sha256:").is_some_and(hex_digest), "GigaAM image must be pinned by local digest");
     ensure!(matches!(&class.invoke, Invoke::Http { port:9000, path, content_type, health_path:Some(health), args }

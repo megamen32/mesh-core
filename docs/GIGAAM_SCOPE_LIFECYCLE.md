@@ -130,3 +130,54 @@ executor may bypass this scope. Test actual
 GPU headroom and broker admission on eligible hosts through the normal
 authorized worker deployment, after separate review. No live changes or
 permission changes are part of this planner.
+
+
+## Exact GPU-admission policy (pure, not activation)
+
+`src/scoped_gpu_admission.rs` evaluates only the exact scoped class using
+trusted host-local inputs. It parses the pinned broker's actual loopback
+`/v1/status` schema (GPU total/free/sample timestamp, active and evicting
+lease footprints, queue) and requires that no broker queue is already waiting.
+Unknown or duplicate footprints are not reclaimable. The broker's model
+registration ledger must be present: if the dedicated `mesh-job-gigaam-v3`
+registration already exists, its scoped client identity, declared 2000 MiB,
+priority 10, no CPU fallback and 120-second TTL must match exactly. A stale
+or conflicting registration or oversized reservation blocks this class;
+the first legitimate acquire may register it if absent. It compares those
+values to a fresh, bounded single-device NVIDIA query
+`uuid,memory.total,memory.free,utilization.gpu` and the Linux
+MemAvailable/SwapTotal/SwapFree and full memory/I/O PSI avg10 samples. A
+multi-device aggregate broker status is not evidence of the exact CUDA
+device: require the configured UUID and matching single-device total,
+verified broker configuration and headroom. The broker's status and the
+physical sample must be under five seconds old; timestamp the oldest observed
+host sample before collecting its bounded read sequence. Reject future,
+missing, malformed, stale or incompatible observations.
+
+Independent host proof must match the exact local image digest and launcher
+checksum, preverified offline model cache, owner-private scope root, existing
+pressure guard, known broker configuration/headroom (at least 512 MiB), and
+completed, reconciled startup inventory observed within thirty seconds. The
+policy checks the minimum of physical free VRAM, broker free VRAM and total
+minus every reserving broker footprint, conservatively subtracts pending
+Pool GPU reservations whose official broker lease is not yet proven, and
+requires 2000 MiB plus configured headroom. Pool VRAM/RAM budget, actual RAM
+floor, swap, GPU utilization, memory PSI and I/O PSI are separate gates.
+Missing data fails closed; do not reclaim evicting or unmeasured allocations.
+
+The result is an exact 2000 MiB **Pool** reservation amount and a bounded
+freshness deadline, not a lease or an authorization grant. Re-check this
+proof atomically with current Pool state at reservation and before starting
+the scoped generation; the worker still obtains its official cancellable
+CudaBroker lease through the scoped Unix socket before loading model weights.
+Never create a competing host GPU lease for this preliminary admission or
+use its result to override the existing CPU-only physical admission or host
+pressure-trip safeguards.
+
+The current implementation includes pure fixture-tested policy and the
+previously isolated receipt supervisor, not actual admission collection or
+Pool activation. The exact class is still excluded from job advertisement,
+warm classes and all execution paths. The trusted host effects collector,
+startup reconciliation and atomic checked reservation/lifecycle connection
+must be reviewed and tested together on an eligible single-CUDA host before
+enabling the class. No production config or deployment is supplied.
