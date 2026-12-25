@@ -255,6 +255,7 @@ pub struct MeshTransport {
     #[cfg(unix)]
     pub(crate) service_connections: crate::service_stream::Connections,
     status: watch::Sender<Status>,
+    withdrawn_until: std::sync::Mutex<Option<Instant>>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     pub executors: std::sync::Arc<crate::container::Executors>,
@@ -358,6 +359,7 @@ impl MeshTransport {
             owned_domain: None,
             version: 1,
             reachable_count: None,
+            withdrawn: Some(false),
             uptime_s: 0,
             load: Load::default(),
         });
@@ -423,6 +425,7 @@ impl MeshTransport {
             #[cfg(unix)]
             service_connections: Default::default(),
             status,
+            withdrawn_until: Default::default(),
             started,
             policy,
             active_relay,
@@ -545,6 +548,7 @@ impl MeshTransport {
                 version: 1,
                 uptime_s: self.started.elapsed().as_secs(),
                 reachable_count: None,
+                withdrawn: Some(self.withdrawn()),
                 load: sampler.sample(),
             };
             let mut owners = BTreeMap::new();
@@ -630,6 +634,18 @@ impl MeshTransport {
 
     pub fn limited(&self) -> bool {
         self.live.current().is_some_and(|m| m.limited())
+    }
+
+    /// Ask the domain not to give this node a role for `period`, because the
+    /// service behind it cannot do the work. Peers learn it from their next
+    /// probe. A later call replaces the period; zero ends it.
+    pub fn withdraw(&self, period: Duration) {
+        *self.withdrawn_until.lock().unwrap() = Instant::now().checked_add(period);
+        self.status.send_modify(|s| s.withdrawn = Some(!period.is_zero()));
+    }
+
+    fn withdrawn(&self) -> bool {
+        self.withdrawn_until.lock().unwrap().is_some_and(|until| Instant::now() < until)
     }
 
     pub fn writer_allowed(&self, peer: EndpointId) -> bool {

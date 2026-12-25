@@ -126,6 +126,22 @@ try {
   for (let i=0;i<50 && after?.status!==101;i++) { await sleep(100); after = await open('raw').catch(() => null); }
   assert.equal(after?.status, 101);
   after.socket.destroy();
+  // A node whose service cannot work gives up the role, and every member learns it.
+  const owners = async () => (await Promise.all(clients.map(c => c.owner('control plane')))).map(r => r.owner.owner_node_id);
+  const until = async (id, seconds) => {
+    for (let i=0;i<seconds*10;i++) { if ((await owners()).every(o => o===id)) return i/10; await sleep(100); }
+    assert.fail(`owners ${await owners()}, expected ${id}`);
+  };
+  await assert.rejects(clients[0].withdraw(600001));
+  await assert.rejects(clients[0].withdraw(-1));
+  assert.deepEqual(await owners(), [nodes[0].node_id, nodes[0].node_id]);
+  await clients[0].withdraw(3000);
+  await until(nodes[1].node_id, 5);
+  assert.equal((await clients[1].status()).alive_table[nodes[0].node_id].withdrawn, true);
+  // It ends without a second call; the role returns after the return delay.
+  const waited = await until(nodes[0].node_id, 20);
+  assert(waited > 8, `the role came back after ${waited} s`);
+  console.log('PASS withdrawn owner hands over and returns by itself');
   console.log('PASS signed roster, owner, peers, fresh loads, normalize, named RPC replay and absent daemon');
 } finally {
   await Promise.all(children.map(async child => {
