@@ -288,3 +288,51 @@ branches and validated in the actual Linux environment before enabling:
 sealed launcher/runtime artifacts, actual broker and GPU correspondence,
 offline cold load, warm reuse, idle and pressure teardown, and caller loss.
 No operator profile or live service change is supplied.
+
+## Preparing the sealed deployment receipt (source-only)
+
+The existing WhisperServer build pipeline is maintained in
+ServersAdministartion under `ops/k3s-edge/whisper/build.sh <integrated-main-sha>`.
+It builds a sealed candidate using the reviewed GPU base and the pinned
+Compute Client revision. Before staging a new image, integrate and validate
+the exact scoped CudaBroker package and heartbeat-while-loading changes;
+the worker image's dependency pin and the host launcher package must point
+to that **same** reviewed commit. Do not use an unpinned branch or allow the
+original CudaBroker dependency to silently replace the scoped package. The
+host launcher is a reviewed sealed executable named `gigaam-scope`; its only
+operation is invoking the reviewed scoped facade module with the fixed
+planner argv. Its host installation remains an operator-owned action.
+
+After the approved build and independent verification, the operator provides
+a JSON receipt with these exact fields to the pure formatter
+`scripts/gigaam-release-plan.py` on stdin:
+
+- `whisper_commit`, `cudabroker_commit`: exact integrated source SHAs.
+- `image`: exact local Docker image ID (`sha256:...`);
+  `image_whisper_commit`, `image_cudabroker_commit`: independent image build
+  receipt commits, matching reviewed source.
+- `launcher_cudabroker_commit`, `launcher_sha256`: sealed launcher package
+  commit matching the same CudaBroker source, and executable digest.
+- `launcher`, `state_root`, `model_cache`: reviewed normalized absolute
+  paths. Launcher name and disjoint cache/root match planner contract.
+- `config_sha256`: verified config.json SHA-256 of the pinned model revision.
+- `broker_port`, `gpu_uuid`, `broker_headroom_mb`: operator-verified existing
+  local single-GPU broker binding.
+- `offline_cold_load_verified`, `single_gpu_broker_verified`: independently
+  established, explicit true assertions. Never fill these based solely on a
+  dry run, file existence or this formatter.
+
+The formatter emits exact serialized manifest/profile bytes, the profile
+digest and the matching immutable JobClass object. It performs no
+installation, file writes, host commands, runtime verification or
+deployment. Output is a formatting plan, not proof of any receipt claim.
+The existing scoped collector still verifies actual host state before
+eligibility; its operator file ownership, cache, launcher and exact image
+checks remain mandatory. The plan's modest fixed pressure/resource
+thresholds supplement rather than replace the existing physical guard.
+Preview and review on the approved host before separately installing a
+profile, manifest or job configuration; never use a synthetic test receipt
+for production. The script deliberately does not produce service env edits,
+Docker commands, permissions changes or an activation script. Its isolated
+tests check exact serialization, consistent source/artifact pins, rejected
+missing review/bad paths and refusal of arbitrary runtime overrides.
