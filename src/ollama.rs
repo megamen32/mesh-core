@@ -138,6 +138,8 @@ enum Pick {
     Local,
     /// Has the model, but no room for it right now.
     Busy(iroh::EndpointId),
+    /// Only this node has the model, and it is full.
+    Full,
     Unsupported,
 }
 pub struct Runtime {
@@ -285,6 +287,7 @@ impl Runtime {
             Some(_) => Pick::Local,
             None => match choose_busy_peer(&slots, &mesh.node_id().to_string()).and_then(parsed) {
                 Some(id) => Pick::Busy(id),
+                None if slots.iter().any(|s| s.matching) => Pick::Full,
                 None => Pick::Unsupported,
             },
         };
@@ -516,8 +519,9 @@ impl Runtime {
                         Pick::Busy(id) if !wait.is_zero() => Some(id),
                         _ => None,
                     };
+                    let late = !wait.is_zero() && started.elapsed() >= wait;
                     if let Some(id) =
-                        peer.filter(|_| !unload && mesh.writer_allowed(mesh.node_id()))
+                        peer.filter(|_| !unload && !late && mesh.writer_allowed(mesh.node_id()))
                     {
                         if let Some(response) =
                             self.ask_peer(&mesh, id, &parts, &bytes, &name).await?
@@ -525,9 +529,7 @@ impl Runtime {
                             return Ok(response);
                         }
                         refused.push(id);
-                        if wait.is_zero() || started.elapsed() < wait {
-                            continue;
-                        }
+                        continue;
                     }
                     if local || unload {
                         break;

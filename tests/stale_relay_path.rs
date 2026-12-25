@@ -93,6 +93,10 @@ async fn new_connection_does_not_follow_a_closed_one_to_the_old_address() -> Res
     let after = start("gateway").await?;
     assert_eq!(after.node_id(), before.node_id());
     let _open = after.connect(peer.node_id(), &peer.bound_sockets()).await?;
+    // The peer has accepted the new gateway and still prefers the old address.
+    after.ping(peer.node_id(), &peer.bound_sockets()).await?;
+    let selected = old.paths().iter().find(|p| p.is_selected()).map(|p| p.remote_addr().clone());
+    assert_eq!(selected, Some(TransportAddr::Ip(before.bound_sockets()[0])));
     before.close().await;
     timeout(DEADLINE, old.closed()).await.context("old connection stayed open")?;
 
