@@ -8,6 +8,15 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::Notify};
+#[cfg(unix)]
+#[allow(dead_code)] // staged trusted adapter; activation intentionally disabled
+mod scoped_receipts;
+
+fn unverified_scoped_class(name: &str) -> bool {
+    // Exact GigaAM remains disabled until the separately verified GPU
+    // admission and per-slot scope creation are wired into the Pool.
+    name == crate::scoped_gigaam::CLASS
+}
 
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +52,8 @@ struct State {
     /// Names with a `docker run` still in flight: the daemon may yet create
     /// them, so "No such container" is not final for these.
     live: std::collections::BTreeSet<String>,
+    #[cfg(unix)]
+    scoped: BTreeMap<String, scoped_receipts::Record>,
 }
 
 pub struct Pool {
@@ -187,13 +198,16 @@ impl Pool {
         *self.verified_images.lock().unwrap()=verified;
     }
 
-    pub fn classes(&self) -> Vec<String> { self.classes.keys().cloned().collect() }
+    pub fn classes(&self) -> Vec<String> {
+        self.classes.keys().filter(|name| !unverified_scoped_class(name)).cloned().collect()
+    }
 
     pub fn provisionable_classes(&self) -> Vec<String> {
         if self.physical_admission_min_free_mb.is_none() { return self.classes(); }
         if !self.pressure_ok() { return vec![]; }
         let state=self.state.lock().unwrap();
         self.classes.iter().filter_map(|(name,class)| {
+            if unverified_scoped_class(name) { return None; }
             if !self.verified_images.lock().unwrap().contains(&class.image) { return None; }
             let eligible=match plan_admit(name,class,&state.slots,self.budget) {
                 Admit::Use { .. } => true,
@@ -208,7 +222,7 @@ impl Pool {
     pub fn warm_classes(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
         let mut warm: Vec<String> = state.slots.iter()
-            .filter(|s| s.port.is_some() && !s.removing).map(|s| s.class.clone()).collect();
+            .filter(|s| s.port.is_some() && !s.removing && !unverified_scoped_class(&s.class)).map(|s| s.class.clone()).collect();
         warm.sort();
         warm.dedup();
         warm
@@ -267,6 +281,14 @@ impl Pool {
     async fn remove_confirmed(&self, names: &[String]) -> bool {
         let mut all = true;
         for name in names {
+            #[cfg(unix)]
+            if self.state.lock().unwrap().scoped.get(name).is_some_and(|scope|scope.docker_gone) {
+                // The ordinary reaper cannot free a scoped reservation or
+                // stop its facade. Broker reconciliation and scope shutdown
+                // are still pending, and the confirmed absence is retained.
+                all=false;
+                continue;
+            }
             // Only a removal that starts after `docker run` exited is final;
             // the run's own exit path removes a retired slot again.
             let started_live = self.state.lock().unwrap().live.contains(name);
@@ -274,6 +296,12 @@ impl Pool {
             let gone = out.is_ok_and(|o| o.status.success() || String::from_utf8_lossy(&o.stderr).contains("No such container"));
             let mut state = self.state.lock().unwrap();
             if gone && !started_live && !state.live.contains(name) {
+                #[cfg(unix)]
+                if let Some(scope)=state.scoped.get_mut(name) {
+                    scope.docker_gone=true;
+                    all=false;
+                    continue;
+                }
                 state.slots.retain(|s| &s.name != name);
             } else {
                 all = false;
@@ -331,6 +359,7 @@ impl Pool {
     }
 
     pub async fn run_with_warm_only(self: &Arc<Self>, class_name: &str, input: &[u8], warm_only:bool) -> Result<Vec<u8>> {
+        anyhow::ensure!(!unverified_scoped_class(class_name),"GigaAM scoped GPU admission not verified");
         anyhow::ensure!(self.pressure_ok(),"pressure guard unavailable");
         let mut class = self.classes.get(class_name).context("unsupported task class")?.clone();
         if self.physical_admission_min_free_mb.is_some() {
@@ -487,7 +516,7 @@ impl Executors {
     }
 
     pub fn classes(&self) -> Vec<String> {
-        let mut classes: Vec<String> = self.argv.keys().cloned()
+        let mut classes: Vec<String> = self.argv.keys().filter(|name| !unverified_scoped_class(name)).cloned()
             .chain(self.pool.iter().flat_map(|p| p.classes()))
             .collect();
         classes.sort();
@@ -496,7 +525,7 @@ impl Executors {
     }
 
     pub fn provisionable_classes(&self) -> Vec<String> {
-        let mut classes:Vec<_>=self.argv.keys().cloned().chain(self.pool.iter().flat_map(|p|p.provisionable_classes())).collect();
+        let mut classes:Vec<_>=self.argv.keys().filter(|name| !unverified_scoped_class(name)).cloned().chain(self.pool.iter().flat_map(|p|p.provisionable_classes())).collect();
         classes.sort(); classes.dedup(); classes
     }
 
@@ -505,6 +534,7 @@ impl Executors {
     }
 
     pub async fn run_with_warm_only(&self, class: &str, input: &[u8], warm_only:bool) -> Result<Vec<u8>> {
+        anyhow::ensure!(!unverified_scoped_class(class),"GigaAM scoped GPU admission not verified");
         if let Some(pool) = self.pool.as_ref().filter(|p| p.classes.contains_key(class)) {
             return pool.run_with_warm_only(class, input, warm_only).await;
         }
@@ -543,6 +573,31 @@ async fn drain(mut reply: reqwest::Response) -> bool {
 mod pressure_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[tokio::test]
+    async fn unverified_gigaam_class_is_not_advertised_or_executed() {
+        let dir=tempfile::tempdir().unwrap();
+        let docker=dir.path().join("docker");
+        let hit=dir.path().join("docker-called");
+        std::fs::write(&docker,format!("#!/bin/sh\ntouch '{}'\nexit 1\n",hit.display())).unwrap();
+        std::fs::set_permissions(&docker,std::fs::Permissions::from_mode(0o755)).unwrap();
+        let class=JobClass {image:format!("sha256:{}","a".repeat(64)),invoke:Invoke::Http {port:9000,path:"/mesh/gigaam".into(),content_type:"application/json".into(),health_path:Some("/health".into()),args:vec!["mesh-provider".into(),"--port".into(),"9000".into()]},vram_mb:2000,ram_mb:4096,idle_unload_s:120,concurrency:1,max_queue:1,startup_s:1,docker_args:vec![],env:BTreeMap::new()};
+        let pool=Pool::with_docker(BTreeMap::from([(crate::scoped_gigaam::CLASS.into(),class)]),Budget{vram_mb:4000,ram_mb:8192},docker.to_str().unwrap().into());
+        assert!(!pool.provisionable_classes().contains(&crate::scoped_gigaam::CLASS.to_owned()));
+        assert!(pool.run(crate::scoped_gigaam::CLASS,b"x").await.is_err());
+        assert!(!hit.exists());
+    }
+    #[tokio::test]
+    async fn direct_executor_cannot_advertise_or_bypass_gigaam_scope() {
+        let dir=tempfile::tempdir().unwrap();
+        let hit=dir.path().join("executor-called");
+        let executor=Executors::new(BTreeMap::from([(crate::scoped_gigaam::CLASS.into(),
+            vec!["/bin/sh".into(),"-c".into(),format!("touch '{}'",hit.display())])]),
+            BTreeMap::new(),Budget::default(),None,None).unwrap();
+        assert!(!executor.classes().contains(&crate::scoped_gigaam::CLASS.into()));
+        assert!(!executor.provisionable_classes().contains(&crate::scoped_gigaam::CLASS.into()));
+        assert!(executor.run(crate::scoped_gigaam::CLASS,b"x").await.is_err());
+        assert!(!hit.exists());
+    }
     #[tokio::test]
     async fn pressure_trip_keeps_reservation_until_removal_is_confirmed() {
         let dir=tempfile::tempdir().unwrap();

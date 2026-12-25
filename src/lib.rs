@@ -6,6 +6,9 @@ pub mod request;
 pub mod placement;
 pub mod task;
 pub mod jobs;
+pub mod scoped_gigaam;
+#[cfg(unix)]
+pub mod scoped_gigaam_supervisor;
 pub mod progress_priors;
 #[cfg(unix)]
 pub mod lazy_jobs;
