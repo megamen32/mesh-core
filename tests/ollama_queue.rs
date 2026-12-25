@@ -31,6 +31,8 @@ struct Gpu {
     /// (id, active) of the only lease the card has room for.
     lease: Option<(String, bool)>,
     leases: usize,
+    /// Ollama lists no models.
+    hidden: bool,
     /// Another program owns the card.
     taken: bool,
     /// The broker wants an idle lease back.
@@ -61,6 +63,7 @@ async fn read_http(io: &mut BufReader<TcpStream>) -> Result<(String, Value)> {
 async fn ollama(gpu: Shared, path: &str, body: Value) -> Value {
     let row = |name: &str| json!({"name":name,"digest":DIGEST,"size_vram":1});
     match path {
+        "/api/tags" if gpu.lock().unwrap().hidden => json!({"models":[]}),
         "/api/tags" => json!({"models":[row("one:latest"), row("two:latest")]}),
         "/api/ps" => {
             json!({"models":gpu.lock().unwrap().loaded.iter().map(|n| row(n)).collect::<Vec<_>>()})
@@ -285,6 +288,22 @@ async fn a_full_card_is_waited_for_and_an_unknown_model_is_not() -> Result<()> {
     let start = Instant::now();
     assert_eq!(mesh.ask("nobody").await?, 503);
     assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_wait_survives_a_short_absence_of_the_model() -> Result<()> {
+    let mesh = mesh(30, 0).await?;
+    mesh.until(|g| g.lease.is_none()).await;
+    mesh.gpu(|g| g.taken = true);
+    let (status, _) = tokio::join!(mesh.ask("one"), async {
+        // Longer than the whole grace for a model that nobody has.
+        sleep(Duration::from_secs(7)).await;
+        mesh.gpu(|g| g.hidden = true);
+        sleep(Duration::from_secs(3)).await;
+        mesh.gpu(|g| (g.hidden, g.taken) = (false, false));
+    });
+    assert_eq!(status?, 200);
     Ok(())
 }
 

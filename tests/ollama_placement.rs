@@ -1,5 +1,5 @@
 #![cfg(all(unix, feature = "service"))]
-use mesh_core::ollama::{choose_peer, inference, Slot};
+use mesh_core::ollama::{choose_busy_peer, choose_peer, inference, Slot};
 
 // Fast unit checks: never send management calls or a mismatched model to a peer.
 #[test]
@@ -43,6 +43,14 @@ fn pick_matching_gpu_before_dispatch() {
         Some(0)
     );
     assert_eq!(choose_peer(&[Slot { free: 1, ..remote }], 5500), None);
+}
+
+#[test]
+fn a_full_node_asks_a_busy_peer_and_not_itself() {
+    let peer = Slot { id: "peer".into(), free: 0, busy: 1, warm: false, matching: true };
+    let own = Slot { id: "own".into(), busy: 0, ..peer.clone() };
+    assert_eq!(choose_busy_peer(&[own.clone(), peer], "own"), Some(1));
+    assert_eq!(choose_busy_peer(&[own], "own"), None);
 }
 
 #[test]

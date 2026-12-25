@@ -69,12 +69,13 @@ pub fn io_pressure_allows(sample: Option<&str>, max_full_avg60: f64) -> bool {
 }
 
 /// The peer to ask while every matching GPU looks full. Its own broker decides:
-/// it can evict an idle model, which free VRAM alone does not show.
-pub fn choose_busy_peer(slots: &[Slot]) -> Option<usize> {
+/// it can evict an idle model, which free VRAM alone does not show. `own` is the
+/// asking node, which has no peer to ask on itself.
+pub fn choose_busy_peer(slots: &[Slot], own: &str) -> Option<usize> {
     slots
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.matching)
+        .filter(|(_, s)| s.matching && s.id != own)
         .min_by(|(_, a), (_, b)| a.busy.cmp(&b.busy).then(b.free.cmp(&a.free)))
         .map(|(i, _)| i)
 }
@@ -282,9 +283,9 @@ impl Runtime {
         let pick = match choose_peer(&slots, m.vram_mb).and_then(parsed) {
             Some(id) if id != mesh.node_id() => Pick::Remote(id),
             Some(_) => Pick::Local,
-            None => match choose_busy_peer(&slots).and_then(parsed) {
-                Some(id) if id != mesh.node_id() => Pick::Busy(id),
-                _ => Pick::Unsupported,
+            None => match choose_busy_peer(&slots, &mesh.node_id().to_string()).and_then(parsed) {
+                Some(id) => Pick::Busy(id),
+                None => Pick::Unsupported,
             },
         };
         (pick, local)
@@ -501,8 +502,15 @@ impl Runtime {
                 let wait = Duration::from_secs(if unload { 0 } else { self.cfg.queue_wait_s });
                 // Peers that turned this request down in the current round.
                 let mut refused = vec![];
+                // Since when no live peer has the model.
+                let mut absent: Option<Instant> = None;
                 loop {
                     let (pick, local) = self.select(&mesh, &name, model, &refused);
+                    if matches!(pick, Pick::Unsupported) && refused.is_empty() {
+                        absent.get_or_insert_with(Instant::now);
+                    } else {
+                        absent = None;
+                    }
                     let peer = match pick {
                         Pick::Remote(id) => Some(id),
                         Pick::Busy(id) if !wait.is_zero() => Some(id),
@@ -517,16 +525,16 @@ impl Runtime {
                             return Ok(response);
                         }
                         refused.push(id);
-                        continue;
+                        if wait.is_zero() || started.elapsed() < wait {
+                            continue;
+                        }
                     }
                     if local || unload {
                         break;
                     }
-                    let limit = match pick {
-                        Pick::Unsupported if refused.is_empty() => wait.min(UNSUPPORTED_GRACE),
-                        _ => wait,
-                    };
-                    if started.elapsed() + QUEUE_POLL > limit {
+                    if started.elapsed() + QUEUE_POLL > wait
+                        || absent.is_some_and(|t| t.elapsed() + QUEUE_POLL > UNSUPPORTED_GRACE)
+                    {
                         if !wait.is_zero() {
                             eprintln!("ollama model={name} gave up after {:?}", started.elapsed());
                         }
