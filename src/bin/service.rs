@@ -170,6 +170,18 @@ fn stream_request(query: &str) -> Option<(iroh::EndpointId, String, Duration)> {
     fields.is_empty().then_some((peer, service, budget))
 }
 
+/// A withdrawal always ends by itself, so a caller that dies cannot leave the
+/// node out of the succession forever.
+const MAX_WITHDRAWAL_MS: u64 = 600_000;
+
+fn withdrawal(body: &[u8]) -> Option<Duration> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Withdraw { for_ms: u64 }
+    let Withdraw { for_ms } = serde_json::from_slice(body).ok()?;
+    (for_ms <= MAX_WITHDRAWAL_MS).then_some(Duration::from_millis(for_ms))
+}
+
 async fn run_stream(mut up: Upgrade, transport: Arc<Option<Arc<MeshTransport>>>, streams: Arc<Semaphore>) -> Result<()> {
     let Ok(_permit) = streams.try_acquire_owned() else {
         return response(&mut up.local, "503 Service Unavailable", json!({"error":"streams_busy"})).await;
@@ -339,6 +351,13 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
         return match result {
             Ok(()) => response(&mut stream,"200 OK",json!({"ok":true})).await,
             Err(_) => response(&mut stream,"400 Bad Request",json!({"error":"pair_rejected"})).await,
+        };
+    }
+    if path == "/v1/withdraw" {
+        return match (transport.as_ref(), withdrawal(&body)) {
+            (None, _) => response(&mut stream,"503 Service Unavailable",json!({"error":"mesh_unavailable"})).await,
+            (_, None) => response(&mut stream,"400 Bad Request",json!({"error":"invalid_withdrawal"})).await,
+            (Some(mesh), Some(period)) => { mesh.withdraw(period); response(&mut stream,"200 OK",json!({"ok":true})).await }
         };
     }
     if path == "/v1/send" {

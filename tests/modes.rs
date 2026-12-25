@@ -49,6 +49,7 @@ fn round(l: &mut Leader, ms: u64, down: &str, names: &[&str]) {
             version: 1,
             uptime_s: 0,
             reachable_count: None,
+            withdrawn: Some(false),
             load: Default::default(),
             owned_domain: None,
         },
