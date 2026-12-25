@@ -86,7 +86,7 @@ impl LoadTable {
 }
 
 // A file keeps the child from blocking on a full stdout pipe before it exits.
-fn output(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn output(program: &str, args: &[&str]) -> Option<String> {
     let mut file = tempfile::tempfile().ok()?;
     let mut child = Command::new(program)
         .args(args)

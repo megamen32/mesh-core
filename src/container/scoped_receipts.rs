@@ -14,10 +14,13 @@ use tokio::runtime::Handle;
 
 #[derive(Debug)]
 pub(super) struct Record {
-    profile: String,
+    pub(super) profile: String,
     started: bool,
     pub(super) docker_gone: bool,
     broker_clear: bool,
+}
+impl Record {
+    pub(super) fn new(profile:&str)->Self { Self{profile:profile.to_owned(),started:false,docker_gone:false,broker_clear:false} }
 }
 
 /// Calls existing asynchronous Pool receipt edges from a dedicated blocking
@@ -40,10 +43,17 @@ impl Adapter {
                 && slot.busy==1 && slot.port.is_none() && !slot.removing && !state.live.contains(&name)
                 && !state.scoped.contains_key(&name),"wrong or already assigned scoped reservation");
             ensure!(!state.scoped.values().any(|r|r.profile==plan.profile()),"scope profile already assigned");
-            state.scoped.insert(name.clone(),Record{profile:plan.profile().to_owned(),started:false,
-                docker_gone:false,broker_clear:false});
+            state.scoped.insert(name.clone(),Record::new(plan.profile()));
         }
         Ok(Self{pool,runtime,name,profile:plan.profile().to_owned()})
+    }
+
+    /// Construct the receipt handle after the atomic admission already
+    /// reserved and bound the generation under the Pool lock.
+    pub(super) fn for_reserved(pool:Arc<Pool>,runtime:Handle,name:String,plan:&Plan)->Result<Self>{
+        let adapter=Self{pool,runtime,name,profile:plan.profile().to_owned()};
+        adapter.verify(plan)?;
+        Ok(adapter)
     }
 
     fn verify(&self, plan:&Plan)->Result<()> {
@@ -141,7 +151,11 @@ impl ContainerReceipts for Adapter {
 /// ownership or idleness; any remnant blocks until reconciled. The real GPU
 /// admission integration must require this fresh proof, not a config flag.
 #[derive(Debug,PartialEq,Eq)]
-pub(super) struct OrphanInventory { pub generations:usize, pub containers:usize }
+pub(super) struct OrphanInventory {
+    pub generations:usize,
+    pub containers:usize,
+    pub root_identity:(u64,u64),
+}
 impl OrphanInventory { pub fn clear(&self)->bool {self.generations==0 && self.containers==0} }
 
 pub(super) async fn startup_inventory(pool:&Pool, root:&std::path::Path)->Result<OrphanInventory> {
@@ -167,7 +181,7 @@ pub(super) async fn startup_inventory(pool:&Pool, root:&std::path::Path)->Result
         let state=pool.state.lock().unwrap();
         ensure!(state.scoped.is_empty() && state.live.is_empty(),"scoped generation started during inventory");
     }
-    Ok(OrphanInventory{generations:after.1,containers:ids.len()})
+    Ok(OrphanInventory{generations:after.1,containers:ids.len(),root_identity:after.0})
 }
 
 #[derive(Deserialize)]
@@ -248,7 +262,7 @@ echo 012345abcdef
         fs::set_permissions(&docker,fs::Permissions::from_mode(0o700)).unwrap();
         let pool=Pool::with_docker(BTreeMap::new(),Budget::default(),docker.to_str().unwrap().into());
         let found=startup_inventory(&pool,&scopes).await.unwrap();
-        assert_eq!(found,OrphanInventory{generations:1,containers:1});
+        assert_eq!((found.generations,found.containers),(1,1));
         assert!(!found.clear() && stale.join("generation").exists());
         // No deletion in the scanner; only this isolated test fixture is cleaned.
         fs::remove_dir_all(&stale).unwrap();

@@ -4,9 +4,10 @@
 per-generation CudaBroker facade. `src/scoped_gigaam_supervisor.rs` now
 implements an isolated ordered effect supervisor and actual host-local
 facade launcher. `src/container/scoped_receipts.rs` now connects its receipt
-adapter to the existing Pool Docker run/removal edge. The only current
-attachment call is an isolated test: there is deliberately no live class
-activation, GPU-admission call site, or deployed configuration. The exact
+adapter to the existing Pool Docker run/removal edge. The real trusted collector and atomic reservation boundary now exist in
+`src/container/scoped_admission.rs`, exercised only by isolated tests.
+There is deliberately no live class activation, production host-profile
+construction or deployed configuration. The exact
 GigaAM class is filtered from job advertisement and execution (including
 direct-argv executors) until that independent admission path is reviewed. Current physical
 admission explicitly allows only bounded CPU workers, so a GPU class needs a
@@ -120,10 +121,12 @@ unresolved until trusted reconciliation; failed/malformed list output, root
 identity changes, or current live scope activity cannot be treated as clear.
 It never deletes, restarts or releases an orphan.
 
-Next: wire the tested scoped receipt adapter into the existing admitted task
-lifecycle (`Pool::start_http` and completion/pressure callbacks) and require
-that startup inventory proof on boot, keeping the existing isolated CPU
-admission unchanged. A dedicated GPU admission policy, verified local launcher/cache,
+Next: connect the tested collector/reservation and scoped receipt supervisor
+to the existing admitted task lifecycle (`Pool::start_http` and
+completion/idle/pressure callbacks), and supply a trusted verified runtime
+binding on boot. Require the startup inventory proof, keep the existing
+isolated CPU admission unchanged, and verify Linux physical/GPU effects before
+activation. A dedicated GPU admission policy, verified local launcher/cache,
 and actual eligible host status are prerequisites of any attach call; a
 raw class or config entry cannot advertise or run. No alternative argv
 executor may bypass this scope. Test actual
@@ -174,10 +177,48 @@ Never create a competing host GPU lease for this preliminary admission or
 use its result to override the existing CPU-only physical admission or host
 pressure-trip safeguards.
 
-The current implementation includes pure fixture-tested policy and the
-previously isolated receipt supervisor, not actual admission collection or
-Pool activation. The exact class is still excluded from job advertisement,
-warm classes and all execution paths. The trusted host effects collector,
-startup reconciliation and atomic checked reservation/lifecycle connection
-must be reviewed and tested together on an eligible single-CUDA host before
-enabling the class. No production config or deployment is supplied.
+## Trusted collection and atomic reservation boundary
+
+The new trusted collector verifies the exact local pinned Docker image by
+read-only inspect, the canonical owner-protected launcher checksum, the
+private scope root's startup inventory, existing physical/pressure guard,
+single-device Linux readings and the existing loopback broker status. The
+production sample path is fixed to bounded `/proc/meminfo`,
+`/proc/pressure/memory`, `/proc/pressure/io` and absolute
+`/usr/bin/nvidia-smi` with exact query fields. The oldest observation time is
+recorded before reads; no remote task can choose paths, commands or evidence.
+
+Since the current broker status does not expose its physical UUID or
+configured headroom, a private non-deserializable runtime binding must be
+supplied by an independently verified host provisioner. It binds port,
+single GPU UUID, actual broker headroom, reviewed model-cache artifact and
+pinned GigaAM revision. The collector checks only the canonical snapshot
+config entry metadata inside that cache, not arbitrary contents, credentials
+or host files. It cannot itself prove a full sealed model artifact or
+offline cold-load compatibility; those are the trusted provisioner's
+prerequisites. No production constructor for this binding has been added
+before that review.
+
+The reservation consumes the observation and rechecks the existing pressure
+guard, private scope-root identity/absence of newly appeared artifacts, and
+fresh GPU/RAM limits using the latest actual Pool slot reservations under
+its mutex. Exactly one unresolved GigaAM scope per host is permitted at
+this stage; concurrent observations cannot reserve another slot. Existing
+GPU slots conservatively count as unleased until ownership proof exists.
+The scope Plan, busy 2000 MiB/RAM Slot and profile-bound receipt record are
+created under that same lock. The reservation transfers to the existing
+`Supervisor<HostEffects<Adapter>>`; uncertain ownership is retained, never
+freed optimistically. Tests exercise actual fake Docker inspection/inventory,
+loopback fake broker status, a fake physical runner and competing observations
+against the actual Pool state, including stale artifacts, changed pressure or
+capacity, and wrong image digest. No real GPU, Docker daemon or broker calls
+were made.
+
+This is still not Pool activation: the exact class remains excluded from
+advertisement, warm classes and all execution paths. A trusted provisioner
+must establish real host broker/cache binding, and the existing admitted
+task/idle/pressure lifecycle must call this reservation/supervisor boundary
+and retain its ownership through confirmed retirement. Validate complete
+cold load/idle removal and Linux pressure guards on an eligible single-CUDA
+host before enabling the class. No production config or deployment is
+supplied.

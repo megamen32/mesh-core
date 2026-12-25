@@ -11,6 +11,9 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::Notify};
 #[cfg(unix)]
 #[allow(dead_code)] // staged trusted adapter; activation intentionally disabled
 mod scoped_receipts;
+#[cfg(unix)]
+#[allow(dead_code)] // staged trusted collector; live admission remains disabled
+mod scoped_admission;
 
 fn unverified_scoped_class(name: &str) -> bool {
     // Exact GigaAM remains disabled until the separately verified GPU

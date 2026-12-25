@@ -167,7 +167,11 @@ pub(crate) fn unresolved_generation_count(root: &Path) -> Result<((u64,u64),usiz
 /// protected child. The sealed wrapper/interpreter installation itself is
 /// still a prerequisite of the independently verified Plan.
 fn verify_launcher(plan: &Plan) -> Result<()> {
-    let path=plan.launcher();
+    verify_launcher_artifact(plan.launcher(),plan.launcher_sha256())
+}
+
+#[cfg_attr(not(feature = "transport-iroh"), allow(dead_code))]
+pub(crate) fn verify_launcher_artifact(path: &Path,sha256:&str) -> Result<()> {
     ensure!(path.is_absolute() && path.canonicalize()?==path,
         "launcher path is not canonical");
     for parent in path.ancestors().skip(1) {
@@ -186,7 +190,7 @@ fn verify_launcher(plan: &Plan) -> Result<()> {
     let mut bytes=Vec::new();
     (&mut file).take(1024*1024+1).read_to_end(&mut bytes)?;
     ensure!(bytes.len()<=1024*1024 &&
-        data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes))==plan.launcher_sha256(),
+        data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes))==sha256,
         "launcher checksum mismatch");
     let after=fs::symlink_metadata(path)?;
     ensure!(identity(&after)==identity(&opened) && after.mode()==opened.mode() && after.len()==opened.len(),
