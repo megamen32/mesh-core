@@ -18,8 +18,25 @@ import time
 
 BIN, RELAY = Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True)
 ROUNDS, OBSERVE = 3, 20
-# Connections start on the relay and move to the direct path.
-SETTLED = 12
+# The relay is reached through this proxy. A slow one tells the two paths apart by
+# the round trip; a relay next to the nodes is the harder case for the handover.
+RELAY_DELAYS = (0, .04)
+RELAY_PROXY = '''
+import asyncio
+import sys
+delay = float(sys.argv[1])
+async def pump(reader, writer):
+    loop = asyncio.get_running_loop()
+    while data := await reader.read(65536):
+        loop.call_later(delay, writer.write, data)
+    loop.call_later(delay, writer.close)
+async def serve(reader, writer):
+    relay_reader, relay_writer = await asyncio.open_connection('127.0.0.1', 3341)
+    await asyncio.gather(pump(reader, relay_writer), pump(relay_reader, writer), return_exceptions=True)
+async def main():
+    await (await asyncio.start_server(serve, '0.0.0.0', 3340)).serve_forever()
+asyncio.run(main())
+'''
 TAG = f'mh{os.getpid() % 100000}'
 
 
@@ -42,7 +59,7 @@ def status(directory):
     return json.loads(data.split(b'\r\n\r\n', 1)[1])
 
 
-def main(root, processes, hub, names):
+def main(root, processes, hub, names, delay):
     sh('ip', 'netns', 'add', hub)
     for step in ('link add br0 type bridge', 'addr add 10.77.0.254/24 dev br0', 'link set br0 up', 'link set lo up'):
         sh(*inside(hub, 'ip', *step.split()))
@@ -53,8 +70,9 @@ def main(root, processes, hub, names):
         for step in ('link set lo up', f'addr add 10.77.0.{i + 1}/24 dev eth0', 'link set eth0 up', 'route add default via 10.77.0.254'):
             sh(*inside(name, 'ip', *step.split()))
     config = root / 'relay.toml'
-    config.write_text('enable_relay = true\nhttp_bind_addr = "0.0.0.0:3340"\nenable_quic_addr_discovery = false\nenable_metrics = false\n')
+    config.write_text('enable_relay = true\nhttp_bind_addr = "127.0.0.1:3341"\nenable_quic_addr_discovery = false\nenable_metrics = false\n')
     processes.append(sp.Popen(inside(hub, RELAY, '--config-path', config), stdout=sp.DEVNULL, stderr=sp.DEVNULL))
+    processes.append(sp.Popen(inside(hub, sys.executable, '-c', RELAY_PROXY, delay)))
     homes = [root / name for name in names]
     ids = []
     for home in homes:
@@ -94,14 +112,26 @@ def main(root, processes, hub, names):
             time.sleep(.3)
         raise AssertionError('the members did not settle')
 
+    def on_relay():
+        return [seen(observer)['last_rtt_ms'] > 40 for observer in (1, 2)]
+
+    def settle_on_direct_path():
+        if not delay:
+            return time.sleep(12)
+        deadline = time.monotonic() + 90
+        while any(on_relay()):
+            assert time.monotonic() < deadline, 'the connection never returned to the direct path'
+            time.sleep(.5)
+
     epoch = settle()
-    time.sleep(SETTLED)
+
     def direct_paths(action):
         for direction in ('INPUT', 'OUTPUT'):
             sh(*inside(names[0], 'iptables', action, direction, '-p', 'udp', '-j', 'DROP'))
 
     misses = 0
     for _ in range(ROUNDS):
+        settle_on_direct_path()
         direct_paths('-I')
         started = time.monotonic()
         while time.monotonic() - started < OBSERVE:
@@ -111,8 +141,8 @@ def main(root, processes, hub, names):
                 assert view['status'] == 'alive' and view['epoch'] == epoch, f'lost path changed the coordinator: {view}'
             time.sleep(.2)
         assert view['misses'] == 0, view
+        assert not delay or all(on_relay()), 'the connection is not on the relay'
         direct_paths('-D')
-        time.sleep(SETTLED)
     print(f'direct path lost {ROUNDS} times: at most {misses} missed probe(s) in a row, same coordinator', flush=True)
 
     sp.run(['pkill', '-9', '-f', f'meshd --config {homes[0]}/'], check=False)
@@ -128,14 +158,16 @@ def main(root, processes, hub, names):
 
 
 if __name__ == '__main__':
-    started, hub, spaces = [], f'{TAG}h', [f'{TAG}n{i}' for i in range(3)]
-    with TemporaryDirectory(prefix='mesh-handover-') as tmp:
-        try:
-            main(Path(tmp), started, hub, spaces)
-        finally:
-            for process in started:
-                process.kill()
-            for process in started:
-                process.wait()
-            for name in (hub, *spaces):
-                sp.run(['ip', 'netns', 'del', name], check=False, stderr=sp.DEVNULL)
+    for number, delay in enumerate(RELAY_DELAYS):
+        started, hub, spaces = [], f'{TAG}{number}h', [f'{TAG}{number}n{i}' for i in range(3)]
+        print(f'relay delay {delay * 1000:.0f} ms', flush=True)
+        with TemporaryDirectory(prefix='mesh-handover-') as tmp:
+            try:
+                main(Path(tmp), started, hub, spaces, delay)
+            finally:
+                for process in started:
+                    process.kill()
+                for process in started:
+                    process.wait()
+                for name in (hub, *spaces):
+                    sp.run(['ip', 'netns', 'del', name], check=False, stderr=sp.DEVNULL)

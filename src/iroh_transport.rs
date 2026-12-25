@@ -585,15 +585,22 @@ impl MeshTransport {
     /// answers a new one.
     async fn probe(&self, id: EndpointId, cached: &mut Option<Connection>, patience: Duration) -> Result<Reply> {
         let current = cached.clone();
+        let failed = tokio::sync::Notify::new();
         let known = async {
-            match &current {
+            let reply = match &current {
                 Some(conn) => echo(conn).await,
-                None => anyhow::bail!("no connection yet"),
+                None => Err(anyhow::anyhow!("no connection yet")),
+            };
+            if reply.is_err() {
+                failed.notify_one();
             }
+            reply
         };
         let fresh = async {
-            if current.is_some() {
-                sleep(patience).await;
+            // A connection that fails outright leaves nothing to wait for.
+            tokio::select! {
+                _ = sleep(patience) => {}
+                _ = failed.notified() => {}
             }
             let conn = self.connect(id, &[]).await?;
             let reply = echo(&conn).await?;
