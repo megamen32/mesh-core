@@ -192,6 +192,7 @@ def main(root, processes, hub, names, delay):
         assert time.monotonic() - restarted < RESTARTED, 'the service did not come back after a planned restart'
         time.sleep(.05)
     back = time.monotonic() - restarted
+    assert back < RESTARTED, f'the service took {back:.1f}s to come back after a planned restart'
     while time.monotonic() - restarted < OBSERVE:
         for observer in (1, 2):
             view = seen(observer)
