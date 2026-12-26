@@ -165,6 +165,9 @@ const MAX_STREAM_BUDGET_MS: u64 = 15_000;
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 /// Calls to peers under way at once. A silent peer holds each for the RPC deadline.
 const MAX_SENDS: usize = 32;
+/// The share of one peer: a silent one leaves room for calls to the others, and
+/// one caller cannot fill the 32 pending receipts that a receiver keeps.
+const MAX_PEER_SENDS: usize = MAX_SENDS / 2;
 const CALLER_CHECK: Duration = Duration::from_millis(50);
 /// How long a stopping daemon spends on closing its connections.
 const FAREWELL: Duration = Duration::from_millis(500);
@@ -195,8 +198,30 @@ async fn run_stream(mut up: Upgrade, transport: Arc<Option<Arc<MeshTransport>>>,
     mesh_core::service_stream::relay(up.local, remote).await
 }
 
-async fn run_send(mut forward: Forward, transport: Arc<Option<Arc<MeshTransport>>>, sends: Arc<Semaphore>) -> Result<()> {
-    let Ok(_permit) = sends.try_acquire_owned() else {
+/// Calls under way for each peer.
+type Sends = Arc<Mutex<std::collections::HashMap<iroh::EndpointId, usize>>>;
+
+struct SendSlot { sends: Sends, peer: iroh::EndpointId }
+
+impl SendSlot {
+    fn take(sends: &Sends, peer: iroh::EndpointId) -> Option<Self> {
+        let mut busy = sends.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.values().sum::<usize>() >= MAX_SENDS || busy.get(&peer).is_some_and(|n| *n >= MAX_PEER_SENDS) { return None; }
+        *busy.entry(peer).or_default() += 1;
+        Some(Self { sends: sends.clone(), peer })
+    }
+}
+
+impl Drop for SendSlot {
+    fn drop(&mut self) {
+        let mut busy = self.sends.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = busy.get_mut(&self.peer) { *n -= 1; }
+        busy.retain(|_, n| *n > 0);
+    }
+}
+
+async fn run_send(mut forward: Forward, transport: Arc<Option<Arc<MeshTransport>>>, sends: Sends) -> Result<()> {
+    let Some(_slot) = SendSlot::take(&sends, forward.send.peer) else {
         return response(&mut forward.local, "503 Service Unavailable", json!({"error":"sends_busy"})).await;
     };
     let Send { peer, request } = forward.send;
@@ -802,7 +827,7 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
         let slots = Arc::new(Semaphore::new(8));
         let streams = Arc::new(Semaphore::new(mesh_core::service_stream::MAX_STREAMS));
-        let sends = Arc::new(Semaphore::new(MAX_SENDS));
+        let sends = Sends::default();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let serving = async {
@@ -827,7 +852,8 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
                     drop(permit);
                     let _ = match handled {
                         Ok(Ok(Some(Remote::Stream(up)))) => run_stream(up, transport, streams).await,
-                        Ok(Ok(Some(Remote::Send(forward)))) => run_send(forward, transport, sends).await,
+                        // A caller that stays but does not read its answer must not keep the slot.
+                        Ok(Ok(Some(Remote::Send(forward)))) => timeout(request_budget, run_send(forward, transport, sends)).await.unwrap_or(Ok(())),
                         _ => Ok(()),
                     };
                 });

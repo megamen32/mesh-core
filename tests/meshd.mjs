@@ -106,7 +106,7 @@ try {
     return socket;
   };
   for (let i=0;i<100;i++) { const socket = call(silent); await sleep(10); socket.destroy(); }
-  const waiting = Array.from({length:12}, () => call(silent));
+  const waiting = Array.from({length:40}, () => call(silent));
   await sleep(100);
   const asked = performance.now();
   await clients[0].status();
