@@ -24,6 +24,14 @@ pub struct Request {
     pub body: Value,
 }
 
+impl Request {
+    /// Whether the call may stop when nobody waits for its answer. A pairing
+    /// ticket is spent once claimed, so that exchange runs to its end.
+    pub fn abandonable(&self) -> bool {
+        self.service != HANDSHAKE
+    }
+}
+
 pub struct Services {
     paths: BTreeMap<String, PathBuf>,
     live: BTreeSet<String>,
