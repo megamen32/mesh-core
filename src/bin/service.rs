@@ -155,6 +155,8 @@ struct Upgrade { local: UnixStream, peer: iroh::EndpointId, service: String, bud
 const STREAM_BUDGET: Duration = Duration::from_secs(3);
 const MAX_STREAM_BUDGET_MS: u64 = 15_000;
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+/// How long a stopping daemon spends on closing its connections.
+const FAREWELL: Duration = Duration::from_millis(500);
 
 fn stream_request(query: &str) -> Option<(iroh::EndpointId, String, Duration)> {
     let mut fields = std::collections::BTreeMap::new();
@@ -760,7 +762,7 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         });
         let listener = UnixListener::bind(&socket).context("bind private core socket")?;
         let owned = std::fs::symlink_metadata(&socket)?;
-        let _generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
+        let generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
         let slots = Arc::new(Semaphore::new(8));
@@ -792,11 +794,18 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = serving => result,
             _ = terminate.recv() => Ok(()),
             _ = interrupt.recv() => Ok(()),
+        };
+        // The next daemon may start at once: free its socket before the farewell.
+        drop(listener);
+        drop(generation);
+        if let Some(transport) = &*transport {
+            let _ = timeout(FAREWELL, transport.shutdown()).await;
         }
+        result
     })
 }
 
