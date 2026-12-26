@@ -806,6 +806,13 @@ impl MeshTransport {
     }
 
     pub async fn close(self) {
+        self.shutdown().await;
+    }
+
+    /// Tell every peer that this endpoint is leaving. Without it they keep
+    /// asking over the old path until it times out, although the restarted
+    /// daemon is already there under another port.
+    pub async fn shutdown(&self) {
         self.endpoint.close().await;
     }
 }

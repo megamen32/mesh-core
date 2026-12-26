@@ -43,6 +43,8 @@ process over a private Unix socket, not a process or stdio MCP for each client.
 `mesh-core-service --socket /absolute/private/directory/core.sock` requires an
 existing canonical directory with mode0700. It creates mode0600 socket, checks
 peer UID, refuses an existing path and removes only its own inode on SIGTERM/SIGINT.
+It then spends at most 0.5 seconds closing its Iroh connections, so peers reach
+the restarted daemon at once instead of waiting for the old connection to expire.
 The owner UID and an existing privileged local root product process may use the
 private socket; other UIDs are rejected. Root already has filesystem authority
 over this directory. This adds no public endpoint, token, profile or tool grant.
