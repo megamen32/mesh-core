@@ -145,3 +145,45 @@ Acceptance:
 
 This is future work. It does not change the current routing or deploy any
 container.
+
+## Planned: optional native HTTPS ingress over the mesh
+
+**Development plan; not implemented or deployed.** Complement the
+[internet-overlay ADR](ADR-internet-overlay.md) with a small first-party ingress
+for explicitly published HTTPS services, including a standard remote MCP
+endpoint (Streamable HTTP). Ordinary HTTPS clients must not need mesh software.
+Keep this optional and separate from system VPN, generic TCP forwarding and
+private named-service RPC; it should remove the need for a separate external
+forwarder once acceptance is proven.
+
+- Require explicit operator opt-in and a bounded allowlist of public hostnames
+  and their exact service destinations. No catch-all, arbitrary target selection,
+  automatic publication or expanded product permissions. Unknown hostnames,
+  unauthorized peers, invalid identities and revoked routes fail closed.
+- Prefer end-to-end TLS pass-through to the authorized service, preserving the
+  normal HTTPS certificate and hostname checks. Specify and review how the
+  public listener selects an allowlisted service without terminating TLS;
+  if a supported termination design is necessary, document its trust boundary,
+  certificate verification and separate authentication before implementation.
+  Mesh peer authentication must not replace the existing service authentication,
+  authorization or revocation. The mesh path uses authenticated peer identity;
+  trusted relay and explicitly allowed fallback follow the overlay policy and
+  cannot grant access.
+- Define bounded streams, backpressure, timeouts, connection lifecycle and
+  endpoint/route-generation fencing. Preserve ordinary HTTP streaming, client
+  disconnect and service error semantics, including MCP request and session
+  identity. A connection loss or unknown result does not prove that a request
+  was not executed; never automatically replay accepted or ambiguous work.
+  Routing recovery for a new connection is separate from retrying a request.
+- Before rollout, use isolated synthetic services and a standard external
+  HTTPS/MCP client to prove certificate and hostname validation, direct and
+  relay paths (record the actual path), failure of each path and recovery,
+  bounded interruption, in-flight disconnect/cancellation, no duplicate
+  mutations after ambiguous delivery, denied/unknown hostnames, unauthorized
+  service and peer identities, and revocation with stale route removal.
+  Verify unrelated services and existing authorization remain unchanged.
+- Acceptance is real end-to-end evidence on the supported paths, including
+  rollback and recovery: the ordinary external client works without a
+  separate forwarder, the optional component can be disabled safely, and the
+  prior workaround can be removed only after equivalent service and security
+  behavior has been demonstrated.
