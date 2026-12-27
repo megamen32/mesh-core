@@ -62,4 +62,5 @@ func TestOptionalMeshAbsent(t *testing.T) {
     state, err := client.Status(ctx)
     if state != nil || err != nil { t.Fatalf("unavailable status: %v, %v", state, err) }
     if _, err := client.Send(ctx, SendRequest{TaskID:"id"}); err == nil { t.Fatal("missing daemon acknowledged send") }
+    if err := client.Withdraw(ctx, time.Second); err == nil { t.Fatal("missing daemon acknowledged withdrawal") }
 }

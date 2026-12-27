@@ -1,5 +1,5 @@
 //! Quality terms and per-role selection, independent of transport and wall clock.
-use crate::leader::{Candidate, Liveness};
+use crate::leader::{electable, Candidate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -19,6 +19,10 @@ pub struct Status {
     pub uptime_s: u64,
     pub reachable_count: Option<usize>,
     pub load: Load,
+    /// The node answers, but its service asked not to hold a role for now.
+    /// `None` comes from a version that cannot tell and ignores such a request.
+    #[serde(default)]
+    pub withdrawn: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -168,7 +172,8 @@ impl RoleOwner {
         policy: &Policy,
         now: u64,
     ) {
-        let alive = || table.iter().filter(|(_, p)| p.status != Liveness::Dead);
+        let electable = electable(table);
+        let alive = || table.iter().filter(|(_, p)| electable(p));
         let best = alive().max_by(|(a, x), (b, y)| {
             x.score
                 .unwrap()
@@ -191,7 +196,7 @@ impl RoleOwner {
             .owner_node_id
             .as_ref()
             .and_then(|id| table.get(id))
-            .filter(|p| p.status != Liveness::Dead);
+            .filter(|p| electable(p));
         if self.owner_node_id.as_ref() == id {
             self.pending = None;
             return;
@@ -229,7 +234,7 @@ fn rendezvous(role: &str, id: &str) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::leader::{Leader, Settings};
+    use crate::leader::{Leader, Liveness, Settings};
     fn reach(n: usize) -> Status {
         Status {
             owned_domain: None,
@@ -237,6 +242,7 @@ mod tests {
             reachable_count: Some(n),
             load: Load::default(),
             uptime_s: 1,
+            withdrawn: Some(false),
         }
     }
     fn reply(n: usize) -> Option<Reply> {

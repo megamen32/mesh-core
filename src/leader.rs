@@ -44,6 +44,18 @@ pub struct Candidate {
     pub status: Liveness,
     pub misses: u32,
     pub recovered_at_ms: Option<u64>,
+    pub withdrawn: Option<bool>,
+}
+
+/// Who may hold a role: a live node that did not withdraw. When every live node
+/// withdrew, all of them stay eligible, so a role never moves without a gain.
+/// A live node of an older version keeps naming the withdrawn owner, and two
+/// names would leave the domain without any; until it is updated nobody moves.
+pub(crate) fn electable(table: &BTreeMap<String, Candidate>) -> impl Fn(&Candidate) -> bool {
+    let live = |p: &Candidate| p.status != Liveness::Dead;
+    let understood = table.values().all(|p| !live(p) || p.withdrawn.is_some());
+    let relieved = table.values().any(|p| live(p) && p.withdrawn == Some(false));
+    move |p| live(p) && !(understood && relieved && p.withdrawn == Some(true))
 }
 
 #[derive(Debug, Serialize)]
@@ -88,6 +100,7 @@ impl Leader {
                 status,
                 misses: 0,
                 recovered_at_ms: None,
+                withdrawn: None,
             });
             entry.priority = entry.priority.min(priority);
         }
@@ -148,6 +161,11 @@ impl Leader {
         let s = &mut self.snapshot;
         let old = previous.map(Self::snapshot);
         if !limited && old.is_none() { return; }
+        if let Some(o) = old {
+            for (id, peer) in &mut s.alive_table {
+                peer.withdrawn = o.alive_table.get(id).and_then(|p| p.withdrawn);
+            }
+        }
         // On a cold stale start there is no evidence of an earlier grant.
         // A refresh must not reset epochs or promote a replacement while stale.
         let retain = |id: &String| s.alive_table.contains_key(id);
@@ -196,6 +214,19 @@ impl Leader {
                         .get()
                         .saturating_add(rounds.min(5));
                 }
+            }
+        }
+        let answers = replies
+            .iter()
+            .filter_map(|(id, reply)| Some((id.as_str(), reply.as_ref()?.status)))
+            .chain([(self.local.as_str(), Some(local))]);
+        for (id, status) in answers {
+            if let Some(peer) = self.snapshot.alive_table.get_mut(id) {
+                let withdrawn = status.and_then(|s| s.withdrawn);
+                if peer.withdrawn == Some(true) && withdrawn != Some(true) {
+                    peer.recovered_at_ms = Some(now);
+                }
+                peer.withdrawn = withdrawn;
             }
         }
         self.update_liveness(
@@ -303,15 +334,16 @@ impl Leader {
 
     fn select(&mut self, now_ms: u64) {
         let state = &mut self.snapshot;
+        let electable = electable(&state.alive_table);
         let incumbent = state
             .owner_node_id
             .as_ref()
-            .filter(|id| state.alive_table[*id].status != Liveness::Dead);
+            .filter(|id| electable(&state.alive_table[*id]));
         let best = state
             .alive_table
             .iter()
             .filter(|(id, peer)| {
-                peer.status != Liveness::Dead
+                electable(peer)
                     && (incumbent.is_none()
                         || incumbent == Some(*id)
                         || peer.recovered_at_ms.is_none_or(|since| {
@@ -377,6 +409,94 @@ mod tests {
             s.observe(t, [("B", false)]);
         }
         assert_eq!(owner(&s), (Some("A"), 3, 20003));
+    }
+    fn load(withdrawn: Option<bool>) -> Status {
+        Status {
+            owned_domain: None,
+            version: 1,
+            uptime_s: 1,
+            reachable_count: None,
+            load: Default::default(),
+            withdrawn,
+        }
+    }
+    /// One round as `local` sees it: every other node answers and says whether it withdrew.
+    fn round(s: &mut Leader, now: u64, withdrawn: &[&str]) {
+        let local = s.local.clone();
+        let replies: Vec<_> = ["A", "B", "C"]
+            .into_iter()
+            .filter(|id| *id != local)
+            .map(|id| {
+                let status = Some(load(Some(withdrawn.contains(&id))));
+                (id.to_string(), Some(Reply { rtt_ms: 1., status }))
+            })
+            .collect();
+        s.observe_round(now, &replies, load(Some(withdrawn.contains(&local.as_str()))));
+    }
+    #[test]
+    fn withdrawn_owner_hands_over_on_every_node_and_returns_after_the_delay() {
+        for local in ["A", "B", "C"] {
+            let mut s = nodes(local);
+            round(&mut s, 2000, &[]);
+            assert_eq!(owner(&s), (Some("A"), 1, 0), "{local}");
+            for t in [4000, 60000] {
+                round(&mut s, t, &["A"]);
+                assert_eq!(owner(&s), (Some("B"), 2, 4000), "{local}");
+                assert_eq!(s.snapshot().alive_table["A"].status, Liveness::Alive);
+            }
+            for t in [62000, 71999] {
+                round(&mut s, t, &[]);
+                assert_eq!(owner(&s), (Some("B"), 2, 4000), "{local}");
+            }
+            round(&mut s, 72000, &[]);
+            assert_eq!(owner(&s), (Some("A"), 3, 72000), "{local}");
+        }
+    }
+    #[test]
+    fn withdrawn_owner_is_replaced_under_an_owner_policy() {
+        for local in ["A", "B", "C"] {
+            let mut s = nodes(local).with_policy(Some(Policy::default()));
+            round(&mut s, 2000, &[]);
+            assert_eq!(owner(&s), (Some("A"), 1, 0), "{local}");
+            round(&mut s, 4000, &["A"]);
+            assert_ne!(owner(&s).0, Some("A"), "{local}");
+            assert_eq!(owner(&s).1, 2, "{local}");
+        }
+    }
+    #[test]
+    fn withdrawal_waits_until_every_live_node_understands_it() {
+        let mut s = nodes("A");
+        let answer = |id: &str, withdrawn| {
+            let status = Some(load(withdrawn));
+            (id.to_string(), Some(Reply { rtt_ms: 1., status }))
+        };
+        // B runs an older version and would keep naming A.
+        let older = [answer("B", None), answer("C", Some(false))];
+        for t in [2000, 4000] {
+            s.observe_round(t, &older, load(Some(true)));
+            assert_eq!(owner(&s), (Some("A"), 1, 0));
+        }
+        // Once it is gone or updated the role moves.
+        let gone = [("B".to_string(), None), answer("C", Some(false))];
+        for t in [6000, 8000, 10000] {
+            s.observe_round(t, &gone, load(Some(true)));
+        }
+        assert_eq!(owner(&s), (Some("C"), 2, 10000));
+    }
+    #[test]
+    fn withdrawal_of_every_live_node_changes_nothing() {
+        let mut s = nodes("B");
+        round(&mut s, 2000, &["A", "B", "C"]);
+        assert_eq!(owner(&s), (Some("A"), 1, 0));
+        // A node that can serve takes over, a dead one does not count as one.
+        round(&mut s, 4000, &["A", "B"]);
+        assert_eq!(owner(&s), (Some("C"), 2, 4000));
+        for t in [6000, 8000, 10000] {
+            let status = Some(load(Some(true)));
+            let a = ("A".to_string(), Some(Reply { rtt_ms: 1., status }));
+            s.observe_round(t, &[a, ("C".into(), None)], load(Some(true)));
+        }
+        assert_eq!(owner(&s), (Some("A"), 3, 10000));
     }
     #[test]
     fn self_stays_alive_and_ties_use_node_id() {
