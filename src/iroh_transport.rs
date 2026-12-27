@@ -42,6 +42,11 @@ const ATTEMPT: Duration = Duration::from_secs(10);
 /// path must be replaced well before that, not at the same moment.
 const PATH_IDLE: Duration = Duration::from_secs(5);
 const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
+/// A connection whose last path is silent is given up after this long. Until
+/// then new connections to that peer use its path alone, so a member that
+/// crashed and came back on another port stays unreachable. It must end before
+/// three missed probes declare the peer dead.
+const CONNECTION_IDLE: Duration = Duration::from_secs(10);
 
 #[cfg(target_os = "android")]
 pub use iroh::dns::install_android_jni_context;
@@ -320,6 +325,7 @@ impl MeshTransport {
         let transport = QuicTransportConfig::builder()
             .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
             .default_path_max_idle_timeout(PATH_IDLE)
+            .max_idle_timeout(Some(CONNECTION_IDLE.try_into()?))
             .build();
         let endpoint = builder
             .hooks(relay_usage.clone())
@@ -822,6 +828,13 @@ impl MeshTransport {
     }
 
     pub async fn close(self) {
+        self.shutdown().await;
+    }
+
+    /// Tell every peer that this endpoint is leaving. Without it they keep
+    /// asking over the old path until it times out, although the restarted
+    /// daemon is already there under another port.
+    pub async fn shutdown(&self) {
         self.endpoint.close().await;
     }
 }

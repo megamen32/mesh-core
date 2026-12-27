@@ -40,6 +40,14 @@ try {
     nodes.push({node_id:id, name:String(i), priority:i, roles:['candidate'],addrs_hint:['127.0.0.1:'+udp.address().port]});
     udp.close();
   }
+  // A signed member that never runs: packets to it are lost, not refused.
+  const absent = {node_id:roster('keygen','--key',join(base,'absent')), name:'absent', priority:9, roles:['candidate']};
+  const silentPort = (await import('node:dgram')).createSocket('udp4');
+  silentPort.bind(0,'127.0.0.1');
+  await once(silentPort,'listening');
+  silentPort.unref();
+  absent.addrs_hint = ['127.0.0.1:'+silentPort.address().port];
+  nodes.push(absent);
   await writeFile(join(base,'draft'),JSON.stringify({domain_id:'local-test',version:1,issued_at_hlc:{physical_ms:1,logical:0},ordered_roles:['control plane'],nodes}));
   const signed = join(base,'signed');
   await writeFile(signed,roster('sign',join(base,'draft'),'--key',domainKey));
@@ -67,7 +75,7 @@ try {
   const status = await clients[0].status();
   assert.equal(status.roster.domain_id,'local-test');
   assert.equal((await clients[0].owner('control plane')).owner.owner_node_id,nodes[0].node_id);
-  assert.deepEqual((await clients[0].peers()).peers,[nodes[1].node_id]);
+  assert.deepEqual((await clients[0].peers()).peers.toSorted(),[nodes[1].node_id,absent.node_id].toSorted());
   assert.deepEqual((await clients[0].normalize({local_host_id:'a',known_hosts:[],hosts:'local'})).hosts,['a']);
   const request = {task_id:'same', peer:nodes[1].node_id,service:'echo',body:'hello'};
   const replies = await Promise.all([clients[0].send(request),clients[0].send(request)]);
@@ -77,6 +85,35 @@ try {
   const automatic = {peer:nodes[1].node_id,service:'echo',body:'automatic'};
   assert.deepEqual(await clients[0].send(automatic), await clients[0].send(automatic));
   assert.equal(calls,2);
+  // A caller that only finished writing still gets its answer.
+  const halfClosed = await new Promise((resolve, reject) => {
+    const body = JSON.stringify({...automatic, body:'half'});
+    const socket = net.connect({path:join(paths[0],'core.sock'), allowHalfOpen:true});
+    let answer = '';
+    socket.on('data', chunk => { answer += chunk; });
+    socket.on('error', reject);
+    socket.on('end', () => resolve(answer));
+    socket.end(`POST /v1/send HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+  });
+  assert.match(halfClosed, /^HTTP\/1\.1 200 /);
+  // Calls to a peer that is not there must hold up neither local questions nor
+  // calls to other peers, also when their callers have long gone.
+  const silent = JSON.stringify({peer:absent.node_id, service:'echo', body:'x'});
+  const call = body => {
+    const socket = net.connect(join(paths[0],'core.sock'));
+    socket.on('error', () => {});
+    socket.write(`POST /v1/send HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+    return socket;
+  };
+  for (let i=0;i<100;i++) { const socket = call(silent); await sleep(10); socket.destroy(); }
+  const waiting = Array.from({length:40}, () => call(silent));
+  await sleep(100);
+  const asked = performance.now();
+  await clients[0].status();
+  assert.equal((await clients[0].send({...automatic, body:'after'})).body, 'after');
+  const took = performance.now() - asked;
+  assert(took < 1000, `the daemon answered after ${Math.round(took)} ms`);
+  waiting.forEach(socket => socket.destroy());
   // A byte stream to the peer's service has neither the RPC deadline nor its limit.
   const sockets = [];
   const open = (service) => new Promise((resolve, reject) => {
@@ -107,7 +144,7 @@ try {
   // Many open streams must not take the slots of ordinary requests.
   const held = await Promise.all(Array.from({length:20}, () => open('raw')));
   assert.deepEqual(held.map(h => h.status), Array(20).fill(101));
-  assert.equal((await clients[0].peers()).peers.length, 1);
+  assert.equal((await clients[0].peers()).peers.length, 2);
   held.forEach(h => h.socket.destroy());
   await sleep(3200);
   stream.socket.end('tail');

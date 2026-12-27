@@ -2,8 +2,10 @@
 
 Three meshd run in three network namespaces behind one bridge, with a relay on
 the bridge. Node 0 then loses direct UDP several times. The others must keep it
-alive over the relay. A second case kills node 0 and starts it
-again: the peers must hear it without waiting for the old connection to expire.
+alive over the relay. A second case stops node 0 and starts it at once on
+another port, as an update does: its services must answer again within seconds
+and nobody may count it as lost. A third case kills node 0 and starts it later:
+the peers must hear it without waiting for the old connection to expire.
 
 sudo python3 tests/relay_handover.py MESHD_BIN_DIR IROH_RELAY
 """
@@ -14,10 +16,13 @@ import socket
 import subprocess as sp
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 
 BIN, RELAY = Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True)
 ROUNDS, OBSERVE = 3, 20
+# A planned restart: how soon a service answers again. The old path alone takes 5 s to expire.
+RESTARTED = 3
 # The relay is reached through this proxy. A slow one tells the two paths apart by
 # the round trip; a relay next to the nodes is the harder case for the handover.
 RELAY_DELAYS = (0, .04)
@@ -48,15 +53,36 @@ def inside(name, *command):
     return ['ip', 'netns', 'exec', name, *map(str, command)]
 
 
-def status(directory):
+def ask(directory, method, path, body=b'', timeout=3):
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(3)
+        client.settimeout(timeout)
         client.connect(str(directory / 'core.sock'))
-        client.sendall(b'GET /v1/status HTTP/1.1\r\nHost: mesh\r\nConnection: close\r\n\r\n')
+        client.sendall(f'{method} {path} HTTP/1.1\r\nHost: mesh\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body)
         data = b''
         while chunk := client.recv(65536):
             data += chunk
     return json.loads(data.split(b'\r\n\r\n', 1)[1])
+
+
+def status(directory):
+    return ask(directory, 'GET', '/v1/status')
+
+
+def serve_echo(path):
+    """The application behind node 0. It outlives the daemon."""
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(path))
+    listener.listen()
+
+    def loop():
+        while True:
+            client, _ = listener.accept()
+            with client:
+                data = b''
+                while chunk := client.recv(65536):
+                    data += chunk
+                client.sendall(data)
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def main(root, processes, hub, names, delay):
@@ -82,8 +108,12 @@ def main(root, processes, hub, names, delay):
     members.write_text(json.dumps([dict(name=f'n{i}', node_id=node) for i, node in enumerate(ids)]))
     invitation = sh(BIN / 'mesh-roster', 'publish', root / 'domain', 'handover', members, capture_output=True).stdout
 
-    def start(i):
+    serve_echo(root / 'echo.sock')
+
+    def start(i, port=4100):
         home = homes[i]
+        config = home / 'meshd.toml'
+        config.write_text(config.read_text().replace('0.0.0.0:4100', f'0.0.0.0:{port}'))
         (home / 'core.sock').unlink(missing_ok=True)
         process = sp.Popen(inside(names[i], BIN / 'meshd', '--config', home / 'meshd.toml'), stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         processes.append(process)
@@ -93,7 +123,8 @@ def main(root, processes, hub, names, delay):
         values = dict(socket_path=home / 'core.sock', roster_file=home / 'roster.json', roster_cache=home / 'cache.json', key_path=home / 'node.key',
                       domain_pubkey=json.loads(invitation)['domain_pubkey'], bind_addr='0.0.0.0:4100')
         home.joinpath('meshd.toml').write_text(''.join(f'{key} = {json.dumps(str(value))}\n' for key, value in values.items()) +
-                                               'use_n0_public_relays = false\nrelay_policy = [{ url = "http://10.77.0.254:3340" }]\n')
+                                               'use_n0_public_relays = false\nrelay_policy = [{ url = "http://10.77.0.254:3340" }]\n' +
+                                               f'[services]\necho = "{root}/echo.sock"\n')
     first = [start(i) for i in range(3)][0]
 
     def seen(observer):
@@ -144,6 +175,30 @@ def main(root, processes, hub, names, delay):
         assert not delay or all(on_relay()), 'the connection is not on the relay'
         direct_paths('-D')
     print(f'direct path lost {ROUNDS} times: at most {misses} missed probe(s) in a row, same coordinator', flush=True)
+
+    def answered():
+        body = json.dumps(dict(peer=ids[0], service='echo', task_id=str(time.monotonic()), body='ping')).encode()
+        try:
+            return ask(homes[1], 'POST', '/v1/send', body, 2).get('body') == 'ping'
+        except (OSError, ValueError, IndexError):
+            return False
+
+    settle_on_direct_path()
+    assert answered(), 'the service does not answer before the restart'
+    sp.run(['pkill', '-TERM', '-f', f'meshd --config {homes[0]}/'], check=False)
+    first.wait()
+    first, restarted = start(0, 4101), time.monotonic()
+    while not answered():
+        assert time.monotonic() - restarted < RESTARTED, 'the service did not come back after a planned restart'
+        time.sleep(.05)
+    back = time.monotonic() - restarted
+    assert back < RESTARTED, f'the service took {back:.1f}s to come back after a planned restart'
+    while time.monotonic() - restarted < OBSERVE:
+        for observer in (1, 2):
+            view = seen(observer)
+            assert view['status'] == 'alive' and view['epoch'] == epoch, f'a planned restart changed the coordinator: {view}'
+        time.sleep(.2)
+    print(f'planned restart: service back after {back:.1f}s, same coordinator', flush=True)
 
     sp.run(['pkill', '-9', '-f', f'meshd --config {homes[0]}/'], check=False)
     first.wait()
