@@ -42,15 +42,22 @@ Rust applications link the library. Other applications use one same-user Rust
 process over a private Unix socket, not a process or stdio MCP for each client.
 `mesh-core-service --socket /absolute/private/directory/core.sock` requires an
 existing canonical directory with mode0700. It creates mode0600 socket, checks
-peer UID, refuses an existing path and removes only its own inode on SIGTERM/SIGINT.
+peer UID and refuses an existing path. SIGTERM/SIGINT stops new connections.
 It then spends at most 0.5 seconds closing its Iroh connections, so peers reach
-the restarted daemon at once instead of waiting for the old connection to expire.
+the restarted daemon at once instead of waiting for the old connection to expire,
+and last removes the socket, only its own inode.
+A peer that crashed cannot do that: its connections end after 10 seconds of silence.
 The owner UID and an existing privileged local root product process may use the
 private socket; other UIDs are rejected. Root already has filesystem authority
 over this directory. This adds no public endpoint, token, profile or tool grant.
 The service has eight active connections, three-second total request deadline,
 8KiB headers,128KiB input,1MiB output and one Tokio worker. Deployment must enforce
 finite RAM/CPU/tasks/storage externally; a healthy socket is not fleet acceptance.
+
+Calls to peers (`/v1/send`) have 32 slots of their own, 16 for one peer, so a silent
+peer never holds up local questions or calls to other peers. One more gets 503
+`sends_busy`. A call
+ends when its caller closes the socket, except for pairing, whose ticket is spent.
 
 `POST /v1/normalize` calls the extracted host-selection function with local_host_id,
 known_hosts, hosts, request_id, origin_host and hop_count. `POST /v1/topology` validates
