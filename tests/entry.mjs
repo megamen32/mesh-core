@@ -3,6 +3,7 @@ import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync} from 'node:fs';
 import net from 'node:net';
+import {createInterface} from 'node:readline';
 import {duplexPair} from 'node:stream';
 import tls from 'node:tls';
 import {createSocket} from 'node:dgram';
@@ -13,7 +14,8 @@ import {MeshCoreClient} from '../bindings/node/client.mjs';
 const base = mkdtempSync(tmpdir()+'/entry-');
 const run = (bin,...args)=>execFileSync(bin,args,{encoding:'utf8'}).trim();
 const roster = (...args)=>run(process.env.MESH_ROSTER,...args);
-const children=[], servers=[], nodes=[], host='127.0.0.1', name='entry.test';
+const children=[], apps=[], nodes=[], host='127.0.0.1', name='entry.test';
+let endpoint;
 async function until(check) {
   for(let i=0;i<200;i++) { if(await check()) return; await sleep(100); }
   assert.fail(String(check));
@@ -33,7 +35,8 @@ try {
   if(!process.argv.includes('--roster-only')) await exercise(configs);
 } finally {
   for(const child of children) child.kill();
-  for(const s of servers) s.close();
+  endpoint?.close();
+  for(const s of apps) s.close();
   rmSync(base,{recursive:true,force:true});
 }
 
@@ -44,8 +47,8 @@ async function exercise(configs) {
   run('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-nodes','-keyout',key,'-out',cert,'-subj',`/CN=${name}`,'-addext',`subjectAltName=DNS:${name}`);
   const ca=readFileSync(cert), marker='PRIVATE-APPLICATION-BODY';
   const records=[], seen=[];
-  const endpoint=tls.createServer({key:readFileSync(key),cert:ca,SNICallback(site,cb){seen.push(site);cb(null,null);}}).listen(0,host);
-  servers.push(endpoint); await once(endpoint,'listening');
+  endpoint=tls.createServer({key:readFileSync(key),cert:ca,SNICallback(site,cb){seen.push(site);cb(null,null);}}).listen(0,host);
+  await once(endpoint,'listening');
   for(const [i,n] of nodes.entries()) {
     const app=tls.createServer({key:readFileSync(key),cert:ca},s=>{
       s.on('error',()=>{}); s.once('data',data=>{assert.equal(data.toString(),marker);s.write(String(i));});
@@ -62,10 +65,14 @@ async function exercise(configs) {
         // TLS must consume the buffered ClientHello before the raw socket resumes.
         s.pause(); s.unshift(bytes.subarray(end+1)); app.emit('connection',s);
       });
-    }).listen(`${base}/${i}/app`); servers.push(server); await once(server,'listening');
+    }).listen(`${base}/${i}/app`); apps[i]=server; await once(server,'listening');
     const entry=i===3?`\n[https_entry]\nlisten="${host}:${port}"\nservice="web"\nsites=["${name}"]\nnodes=${JSON.stringify(nodes.slice(0,3).map(x=>x.node_id))}\naddresses=["${host}:${port}","${host}:${endpoint.address().port}"]`:'';
     writeFileSync(`${base}/${i}/config`,`max_streams=400\nbind_addr="${n.addrs_hint[0]}"\n`+configs[i].replace('use_n0_public_relays = true','use_n0_public_relays = false')+`\n[stream_services]\nweb="${base}/${i}/app"`+entry);
-    children.push(spawn(process.env.MESHD,['--config',`${base}/${i}/config`],{stdio:'inherit'}));
+    const child=spawn(process.env.MESHD,['--config',`${base}/${i}/config`],{stdio:['ignore','pipe','pipe']});
+    children.push(child);
+    for(const input of [child.stdout,child.stderr])
+      createInterface({input}).on('line',line=>console.error(`[meshd ${i}] ${line}`));
+    child.on('exit',(code,signal)=>console.error(`[meshd ${i}] exit ${signal ?? code}`));
   }
   const client=new MeshCoreClient(`${base}/3/core.sock`);
   await until(async()=>{const s=await client.status();return s?.https_entry?.healthy?.length===3 && s.owner_node_id===nodes[0].node_id;});
@@ -97,8 +104,8 @@ async function exercise(configs) {
   assert(state.external.every(r=>r.ok===false && r.elapsed_ms>=0)); // untrusted test CA
   children[0].kill('SIGKILL'); await once(children[0],'exit');
   (await open(1)).destroy();
-  servers[1].close(); await until(async()=> (await client.status()).https_entry.healthy.length===1);
-  (await open(2)).destroy(); servers[2].close();
+  apps[1].close(); await until(async()=> (await client.status()).https_entry.healthy.length===1);
+  (await open(2)).destroy(); apps[2].close();
   await until(async()=> !(await client.status()).https_entry.listening);
   await assert.rejects(once(net.connect(port,host),'connect'),{code:'ECONNREFUSED'});
 }
