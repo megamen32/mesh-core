@@ -1,7 +1,6 @@
 //! A stream to a peer's local service: no size limit and no RPC deadline.
 #![cfg(all(unix, feature = "transport-iroh"))]
 use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
-use mesh_core::service_stream::MAX_STREAMS;
 use std::{path::Path, sync::Arc, time::Duration};
 use tempfile::tempdir;
 use tokio::{
@@ -151,11 +150,13 @@ async fn a_restarted_peer_is_reached_again() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn all_peers_share_the_receivers_stream_limit() -> anyhow::Result<()> {
+    const LIMIT: usize = 128;
     let dir = tempdir()?;
     let callers = [key(dir.path(), "first"), key(dir.path(), "second")];
     let socket = dir.path().join("hub.sock");
     echo(&socket);
     let server = MeshTransport::start(Config {
+        max_streams: LIMIT,
         stream_services: [("hub".into(), socket)].into(),
         peers: callers.map(|node_id| Peer { node_id, addresses: vec![], relay_url: None }).into(),
         ..local(dir.path(), "server")
@@ -168,7 +169,7 @@ async fn all_peers_share_the_receivers_stream_limit() -> anyhow::Result<()> {
         }).await?);
     }
     let mut open = vec![];
-    for n in 0..MAX_STREAMS {
+    for n in 0..LIMIT {
         open.push(clients[n % 2].open_service(server.node_id(), "hub", BUDGET).await?);
     }
     for client in &clients {

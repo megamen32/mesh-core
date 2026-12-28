@@ -18,8 +18,14 @@ fn default_request_bytes() -> usize { 100 << 20 }
 struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode, #[serde(default)] warm_only:bool, #[serde(default)] allowed_nodes:Option<Vec<String>> }
 #[derive(Serialize)]
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
+#[path = "entry/mod.rs"]
+mod entry;
+
 #[derive(Deserialize)]
 struct ExecutorConfig {
+    https_entry: Option<entry::Config>,
+    #[serde(skip)]
+    entry_status: entry::Status,
     #[serde(default = "default_request_bytes")]
     max_request_bytes: usize,
     #[serde(default)]
@@ -68,6 +74,8 @@ impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
             max_request_bytes: default_request_bytes(),
+            https_entry: None,
+            entry_status: Default::default(),
             executors: Default::default(),
             task_first_response_ms: default_first_response_ms(),
             task_cooldown_ms: default_cooldown_ms(),
@@ -384,6 +392,7 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
                 let roster = mesh.roster();
                 json!({
                     "node_id": mesh.node_id(), "roster": roster, "peers": peers(),
+                    "https_entry": config.entry_status.snapshot(),
                     "limited":mesh.limited(), "last_confirmed_at":roster.as_ref().and_then(|r| r.revision.as_ref()).map(|v| v.issued_at),
                     "owners": state["roles"], "child_owners": state["child_owners"],
                     "epoch": state["epoch"], "since_ms": state["since_ms"],
@@ -819,6 +828,9 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
         let view = Arc::new(Mutex::new(Value::Null));
+        let limit = mesh.as_ref().map_or(mesh_core::service_stream::MAX_STREAMS, |m| m.max_streams);
+        anyhow::ensure!((1..=mesh_core::service_stream::MAX_STREAMS).contains(&limit), "invalid max_streams");
+        let streams = Arc::new(Semaphore::new(limit));
         let transport = Arc::new(match mesh {
             Some(mut mesh_config) => {
                 mesh_config.max_request_bytes = config.max_request_bytes;
@@ -827,6 +839,9 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
                 eprintln!("node_id={}", transport.node_id());
                 for address in transport.bound_sockets() { eprintln!("listen={address}"); }
                 if leader {
+                    if let Some(entry) = config.https_entry.clone() {
+                        entry.start(transport.clone(), view.clone(), streams.clone(), &config.entry_status)?;
+                    }
                     let mesh = transport.clone();
                     let view = view.clone();
                     tokio::spawn(async move {
@@ -845,7 +860,6 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
         let slots = Arc::new(Semaphore::new(8));
-        let streams = Arc::new(Semaphore::new(mesh_core::service_stream::MAX_STREAMS));
         let sends = Sends::default();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;

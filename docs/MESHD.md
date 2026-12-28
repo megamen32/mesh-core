@@ -129,9 +129,49 @@ Only the account that owns the private socket can write that line.
 All streams to one peer share an iroh connection. When the direct path is lost,
 iroh moves the running streams to the relay; bytes in flight are delivered once.
 An older daemon refuses the unknown stream kind, which the caller sees as `502`.
-A daemon carries at most 128 outgoing and 128 incoming streams. A further
+Top-level `max_streams` (1–512, default 512) bounds each direction separately.
+HTTPS and local upgrades share outgoing slots. A further
 outgoing one receives `503`. A receiver at its limit refuses the stream, which
 the caller sees as `502`.
+
+## Optional HTTPS entry
+
+Omit this table to disable the listener and its checks. The application writes
+the following meshd configuration before startup (replace the peer IDs):
+
+```toml
+[https_entry]
+listen = "0.0.0.0:443"
+service = "web"
+sites = ["app.example.org"]
+nodes = ["PRIMARY_ENDPOINT_ID", "SECOND_ENDPOINT_ID"]
+addresses = ["192.0.2.1:443", "192.0.2.2:443"]
+```
+
+Use remote members of the signed roster. The current owner goes first, then
+other candidates by priority, then `standby` members. Standby and unknown roles
+exclude a node from elections. On each target configure `[stream_services]`
+with `web` pointing at the application's Unix socket. Enable this only for a
+service implementing the following preface. Kind 8 adds `site`, `client`
+(TCP source address and port) and `probe` to the existing one-line JSON.
+Trust forwarded addresses only from authorized entry peers. For `probe:true`
+(`client:null`), reply `OK\n` and close if ready. For ordinary streams, start
+TLS immediately after the newline. Only the application holds the private key.
+Kind 7 stays unchanged; older peers cannot pass the new readiness check.
+
+Every three seconds meshd checks each site/peer through the application.
+It unbinds when none pass and rebinds on recovery. It closes connections with
+missing or unlisted SNI or an incomplete ClientHello after 16 KiB or five
+seconds. Once forwarding begins no bytes are retried. Up to 64 pending hellos
+and 8 KiB per copy direction keep explicit relay buffers under 18 MiB at the
+maximum limit, excluding QUIC, TLS parser, kernel and runtime overhead.
+
+`GET /v1/status` exposes `https_entry` (null when disabled), `listening`,
+`bind_error`, `checks` as `[site, peer, ready]` rows, `healthy` pairs and
+`buffer_limit_bytes`. Every 20 seconds `external` reports `site`, `address`,
+`ok` and `elapsed_ms` for each site/address pair. Each check connects directly
+to that socket with SNI and WebPKI certificate verification. Each matrix is
+limited to 64 pairs. Only the application decides whether to move an address.
 
 ## Install on Linux
 
@@ -181,7 +221,7 @@ set a top-level `relay_policy` array of roster-style entries. The
 `use_n0_public_relays` option appends public fallback. The generated
 `[limits]` section sets 25% CPU, MemoryHigh 32 MiB, MemoryMax 64 MiB and
 16 tasks. Re-run the installer after editing limits. The unit also sets
-MemorySwapMax=0 and LimitNOFILE=512, one descriptor for each of the 256 possible
+MemorySwapMax=0 and LimitNOFILE=1536, one descriptor for each of the 1024 possible
 streams and a reserve. Raise `memory_max_mib` for many large streams. Restart the service after editing other
 runtime settings.
 

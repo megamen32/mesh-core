@@ -23,12 +23,18 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-const BUFFER: usize = 32 * 1024;
+pub const BUFFER: usize = 8 * 1024;
 const NAME_LIMIT: usize = 128;
 const ACCEPTED: u8 = 1;
 const ADMISSION: Duration = Duration::from_secs(3);
 /// Streams a daemon carries at once, counted separately for each direction.
-pub const MAX_STREAMS: usize = 128;
+pub const MAX_STREAMS: usize = 512;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Entry {
+    pub site: String,
+    pub client: Option<std::net::SocketAddr>,
+}
 /// How long an idle connection may take to prove that its peer still answers.
 const REUSE: Duration = Duration::from_millis(1200);
 
@@ -87,11 +93,17 @@ fn describe(conn: &Connection) -> Option<ServicePath> {
     Some(ServicePath { kind, remote, rtt_ms: path.rtt().as_millis() as u64 })
 }
 
-async fn offer(conn: &Connection, service: &str) -> Result<Option<ServiceStream>> {
+async fn offer(conn: &Connection, service: &str, entry: Option<&Entry>) -> Result<Option<ServiceStream>> {
     let (mut send, mut recv) = conn.open_bi().await?;
-    send.write_u8(SERVICE_STREAM).await?;
+    send.write_u8(if entry.is_some() { crate::iroh_transport::ENTRY_STREAM } else { SERVICE_STREAM }).await?;
     send.write_u8(service.len() as u8).await?;
     send.write_all(service.as_bytes()).await?;
+    if let Some(entry) = entry {
+        let data = serde_json::to_vec(entry)?;
+        ensure!(data.len() <= 512, "entry metadata too long");
+        send.write_u16(data.len() as u16).await?;
+        send.write_all(&data).await?;
+    }
     // An older daemon drops an unknown kind; a refusal is an explicit byte.
     Ok((recv.read_u8().await? == ACCEPTED).then(|| tokio::io::join(recv, send)))
 }
@@ -100,6 +112,10 @@ impl MeshTransport {
     /// Opens a stream within `budget`. An error means that no byte of the
     /// caller's data was sent, so the caller may use another route.
     pub async fn open_service(&self, peer: EndpointId, service: &str, budget: Duration) -> Result<ServiceStream> {
+        self.open_with_entry(peer, service, budget, None).await
+    }
+
+    pub async fn open_with_entry(&self, peer: EndpointId, service: &str, budget: Duration, entry: Option<&Entry>) -> Result<ServiceStream> {
         ensure!(valid_name(service), "invalid service name");
         ensure!(peer != self.node_id() && self.peer_ids().contains(&peer), "unlisted service peer");
         ensure!(self.writer_allowed(self.node_id()), "new service caller in limited mode");
@@ -107,7 +123,7 @@ impl MeshTransport {
         let cached = self.service_connections.get(peer);
         if let Some(conn) = &cached {
             // A quiet connection may belong to a peer that has restarted.
-            match timeout_at(deadline.min(Instant::now() + REUSE), offer(conn, service)).await {
+            match timeout_at(deadline.min(Instant::now() + REUSE), offer(conn, service, entry)).await {
                 Ok(Ok(Some(stream))) => return Ok(stream),
                 Ok(Ok(None)) => anyhow::bail!("peer refused the service"),
                 _ => {}
@@ -127,7 +143,7 @@ impl MeshTransport {
             }
         };
         drop(dialing);
-        timeout_at(deadline, offer(&conn, service)).await??.context("peer refused the service")
+        timeout_at(deadline, offer(&conn, service, entry)).await??.context("peer refused the service")
     }
 
     /// Reports the selected path without opening anything.
@@ -136,16 +152,32 @@ impl MeshTransport {
     }
 }
 
-async fn admit(peer: EndpointId, services: &BTreeMap<String, PathBuf>, recv: &mut RecvStream) -> Result<UnixStream> {
+async fn admit(peer: EndpointId, services: &BTreeMap<String, PathBuf>, recv: &mut RecvStream, entry: bool) -> Result<UnixStream> {
     let mut name = vec![0; recv.read_u8().await? as usize];
     recv.read_exact(&mut name).await?;
     let name = std::str::from_utf8(&name)?;
     ensure!(valid_name(name), "invalid service name");
     let path: &Path = services.get(name).context("unknown stream service")?;
+    let mut header = serde_json::json!({"peer": peer, "service": name});
+    if entry {
+        let size = recv.read_u16().await? as usize;
+        ensure!(size <= 512, "entry metadata too long");
+        let mut data = vec![0; size];
+        recv.read_exact(&mut data).await?;
+        let meta: Entry = serde_json::from_slice(&data)?;
+        header["site"] = meta.site.into();
+        header["client"] = serde_json::json!(meta.client);
+        header["probe"] = meta.client.is_none().into();
+    }
     let mut local = UnixStream::connect(path).await?;
-    let mut preface = serde_json::to_vec(&serde_json::json!({"peer": peer, "service": name}))?;
+    let mut preface = serde_json::to_vec(&header)?;
     preface.push(b'\n');
     local.write_all(&preface).await?;
+    if header["probe"] == true {
+        let mut ack = [0; 3];
+        local.read_exact(&mut ack).await?;
+        ensure!(&ack == b"OK\n", "application unavailable");
+    }
     Ok(local)
 }
 
@@ -157,16 +189,16 @@ pub(crate) struct Offered {
 }
 
 impl Offered {
-    pub(crate) fn new(services: BTreeMap<String, PathBuf>) -> Self {
-        Self { services: Arc::new(services), slots: Arc::new(Semaphore::new(MAX_STREAMS)) }
+    pub(crate) fn new(services: BTreeMap<String, PathBuf>, limit: usize) -> Self {
+        Self { services: Arc::new(services), slots: Arc::new(Semaphore::new(limit)) }
     }
 }
 
-pub(crate) async fn serve(peer: EndpointId, offered: Offered, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+pub(crate) async fn serve(peer: EndpointId, offered: Offered, mut send: SendStream, mut recv: RecvStream, entry: bool) -> Result<()> {
     // Held until the stream ends, so peers together cannot exhaust sockets.
     let slot = offered.slots.try_acquire();
     let admitted = match &slot {
-        Ok(_) => timeout_at(Instant::now() + ADMISSION, admit(peer, &offered.services, &mut recv)).await.ok().and_then(Result::ok),
+        Ok(_) => timeout_at(Instant::now() + ADMISSION, admit(peer, &offered.services, &mut recv, entry)).await.ok().and_then(Result::ok),
         Err(_) => None,
     };
     let Some(local) = admitted else {
