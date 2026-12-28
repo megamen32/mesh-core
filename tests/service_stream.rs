@@ -1,7 +1,7 @@
 //! A stream to a peer's local service: no size limit and no RPC deadline.
 #![cfg(all(unix, feature = "transport-iroh"))]
 use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::{Duration, Instant}};
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -70,15 +70,17 @@ async fn long_large_stream_carries_the_authenticated_caller() -> anyhow::Result<
 
     // Longer than the three-second RPC deadline and larger than its 128 KiB.
     sleep(Duration::from_millis(3300)).await;
-    let sent: Vec<u8> = (0..1_000_000u32).map(|n| (n % 251) as u8).collect();
+    let sent: Vec<u8> = (0..32_000_000u32).map(|n| (n % 251) as u8).collect();
     let body = sent.clone();
     let writer = tokio::spawn(async move {
         tx.write_all(&body).await?;
         tx.shutdown().await
     });
+    let started = Instant::now();
     let mut got = Vec::new();
     timeout(Duration::from_secs(10), rx.read_to_end(&mut got)).await??;
     writer.await??;
+    eprintln!("mesh stream transfer: {:.2} MiB/s", got.len() as f64 / 1_048_576.0 / started.elapsed().as_secs_f64());
     assert!(got == sent, "stream changed the bytes: {} of {}", got.len(), sent.len());
     assert_eq!(client.service_path(server.node_id()).unwrap().kind, "direct");
     client.close().await;

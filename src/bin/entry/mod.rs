@@ -2,12 +2,9 @@
 use anyhow::{ensure, Context, Result};
 use futures::{stream, StreamExt};
 use iroh::EndpointId;
-use mesh_core::{
-    iroh_transport::MeshTransport,
-    roster::Role,
-    service_stream::{Entry, BUFFER},
-};
+use mesh_core::{iroh_transport::MeshTransport, roster::Role, service_stream::Entry};
 use serde_json::{json, Value};
+use socket2::{SockRef, TcpKeepalive};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -27,6 +24,8 @@ use tokio_rustls::{
 const HELLO: usize = 16 * 1024;
 const PARSERS: usize = 64;
 const BUDGET: Duration = Duration::from_secs(2);
+const EXTERNAL_BUDGET: Duration = Duration::from_secs(6);
+const ENTRY_BUFFER: usize = 8 * 1024;
 type Shared = Arc<Mutex<Value>>;
 type Routes = Vec<(String, EndpointId)>;
 
@@ -40,7 +39,8 @@ impl Status {
     pub(super) fn snapshot(&self) -> Value {
         let mut report = self.report.lock().unwrap().clone();
         if let Some((slots, limit)) = self.slots.get() {
-            report["outgoing_buffer_bytes"] = json!((limit - slots.available_permits()) * 2 * BUFFER);
+            report["outgoing_buffer_bytes"] =
+                json!((limit - slots.available_permits()) * 2 * ENTRY_BUFFER);
         }
         report
     }
@@ -49,8 +49,9 @@ impl Status {
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
     sites: Vec<String>,
+    #[serde(default)]
     nodes: Vec<EndpointId>,
     service: String,
     #[serde(default)]
@@ -66,10 +67,10 @@ impl Config {
         state: &Status,
     ) -> Result<()> {
         ensure!(
-            !self.nodes.is_empty()
-                && !self.sites.is_empty()
-                && !self.nodes.contains(&mesh.node_id()),
-            "remote entry nodes and sites required"
+            !self.sites.is_empty()
+                && (self.listen.is_none()
+                    || (!self.nodes.is_empty() && !self.nodes.contains(&mesh.node_id()))),
+            "entry sites required; listening needs remote entry nodes"
         );
         ensure!(
             self.sites
@@ -97,11 +98,13 @@ impl Config {
         let status = state.report.clone();
         let _ = state.slots.set((slots.clone(), slots.available_permits()));
         *status.lock().unwrap() = json!({"listening":false, "healthy":[], "external":[],
-            "buffer_limit_bytes": slots.available_permits() * 4 * BUFFER + PARSERS * HELLO});
+            "buffer_limit_bytes": slots.available_permits() * 4 * ENTRY_BUFFER + PARSERS * HELLO});
         let (tx, rx) = watch::channel(Routes::new());
-        tokio::spawn(config.clone().health(mesh.clone(), tx, status.clone()));
+        if config.listen.is_some() {
+            tokio::spawn(config.clone().health(mesh.clone(), tx, status.clone()));
+            tokio::spawn(config.clone().listen(mesh, view, slots, rx, status.clone()));
+        }
         tokio::spawn(config.clone().external(status.clone()));
-        tokio::spawn(config.listen(mesh, view, slots, rx, status));
         Ok(())
     }
 
@@ -194,7 +197,7 @@ impl Config {
                 listener = None;
                 status.lock().unwrap()["listening"] = false.into();
             } else if listener.is_none() {
-                match TcpListener::bind(self.listen).await {
+                match TcpListener::bind(self.listen.expect("listener is configured")).await {
                     Ok(socket) => {
                         listener = Some(socket);
                         status.lock().unwrap()["listening"] = true.into();
@@ -219,6 +222,9 @@ impl Config {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     };
+                    if enable_keepalive(&tcp).is_err() {
+                        continue;
+                    }
                     let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
                     let (config,mesh,view,rx) = (self.clone(),mesh.clone(),view.clone(),rx.clone());
                     tokio::spawn(async move {
@@ -233,7 +239,7 @@ impl Config {
                                 if remote.write_all(&bytes).await.is_err() { return; }
                                 drop(bytes);
                                 drop(parser);
-                                let _ = copy_bidirectional_with_sizes(&mut tcp, &mut remote, BUFFER, BUFFER).await;
+                                let _ = copy_bidirectional_with_sizes(&mut tcp, &mut remote, ENTRY_BUFFER, ENTRY_BUFFER).await;
                                 return;
                             }
                         }
@@ -267,7 +273,7 @@ impl Config {
                     let name = ServerName::try_from(site.clone()).unwrap();
                     probes.push(async move {
                         let start = Instant::now();
-                        let result = timeout(BUDGET, async {
+                        let result = timeout(EXTERNAL_BUDGET, async {
                             let tcp = TcpStream::connect(address).await?;
                             tls.connect(name, tcp).await.map(|_| ())
                         }).await;
@@ -279,6 +285,14 @@ impl Config {
             status.lock().unwrap()["external"] = json!(results);
         }
     }
+}
+
+fn enable_keepalive(tcp: &TcpStream) -> std::io::Result<()> {
+    SockRef::from(tcp).set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(Duration::from_secs(60))
+            .with_retries(3),
+    )
 }
 
 async fn hello(tcp: &mut TcpStream) -> Result<(String, Vec<u8>)> {
@@ -302,5 +316,28 @@ async fn hello(tcp: &mut TcpStream) -> Result<(String, Vec<u8>)> {
                 return Ok((site, bytes));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepted_sockets_use_sixty_second_three_probe_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        enable_keepalive(&server).unwrap();
+        let socket = SockRef::from(&server);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+        drop((client, server));
     }
 }

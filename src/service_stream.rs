@@ -23,7 +23,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-pub const BUFFER: usize = 8 * 1024;
+pub const BUFFER: usize = 32 * 1024;
 const NAME_LIMIT: usize = 128;
 const ACCEPTED: u8 = 1;
 const ADMISSION: Duration = Duration::from_secs(3);
