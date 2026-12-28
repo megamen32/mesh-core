@@ -3,6 +3,7 @@ import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync} from 'node:fs';
 import net from 'node:net';
+import {duplexPair} from 'node:stream';
 import tls from 'node:tls';
 import {createSocket} from 'node:dgram';
 import {tmpdir} from 'node:os';
@@ -67,13 +68,16 @@ async function exercise(configs) {
   }
   const client=new MeshCoreClient(`${base}/3/core.sock`);
   await until(async()=>{const s=await client.status();return s?.https_entry?.healthy?.length===3 && s.owner_node_id===nodes[0].node_id;});
-  const tap=net.createServer(s=>{
-    const upstream=net.connect(port,host); upstream.on('error',()=>s.destroy()); s.on('error',()=>upstream.destroy());
-    for(const stream of [s,upstream]) stream.on('data',b=>records.push(b));
-    s.pipe(upstream).pipe(s);
-  }).listen(0,host); servers.push(tap); await once(tap,'listening');
   async function open(expected,servername=name){
-    const s=tls.connect({host,port:tap.address().port,servername,ca}); s.on('error',()=>{});
+    // A second TCP hop costs 600 extra descriptors for the 300 held clients.
+    const [socket,tap]=duplexPair();
+    const upstream=net.connect(port,host);
+    upstream.on('error',err=>socket.destroy(err));
+    socket.on('close',()=>{tap.destroy(); upstream.destroy();});
+    for(const stream of [tap,upstream]) stream.on('data',b=>records.push(b));
+    tap.pipe(upstream).pipe(tap);
+    const s=tls.connect({socket,servername,ca}); s.on('error',()=>{});
+    s.on('close',()=>socket.destroy());
     await once(s,'secureConnect'); s.write(marker); assert.equal(String((await once(s,'data'))[0]),String(expected));return s;
   }
   for(const servername of ['other.test','']) {
