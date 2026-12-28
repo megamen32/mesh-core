@@ -1,13 +1,20 @@
 use std::{
+    future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     num::NonZeroUsize,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
+    time::Duration,
 };
 
+use futures_util::task::AtomicWaker;
 use ipnet::{Ipv4Net, Ipv6Net};
+use n0_future::time::{Sleep, sleep};
 use n0_watcher::Watchable;
 use netwatch::{UdpSender, UdpSocket};
 use pin_project::pin_project;
@@ -22,7 +29,23 @@ pub(crate) struct IpTransport {
     socket: Arc<UdpSocket>,
     local_addr: Watchable<SocketAddr>,
     metrics: Arc<SocketMetrics>,
+    failed_rebind: Arc<FailedRebind>,
+    /// Runs while the socket is closed after a failed rebind.
+    retry: Option<(Pin<Box<Sleep>>, Duration)>,
 }
+
+/// Tells the receiving side that a network change left the socket closed.
+///
+/// The usual cause is a child process that was being spawned at that moment: it
+/// holds a copy of the old socket until exec, so the port is still busy.
+#[derive(Debug, Default)]
+struct FailedRebind {
+    failed: AtomicBool,
+    recv_waker: AtomicWaker,
+}
+
+const FIRST_REBIND_RETRY: Duration = Duration::from_millis(20);
+const MAX_REBIND_RETRY: Duration = Duration::from_secs(1);
 
 impl std::fmt::Display for IpTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -185,7 +208,33 @@ impl IpTransport {
             socket: Arc::new(socket),
             local_addr,
             metrics,
+            failed_rebind: Default::default(),
+            retry: None,
         })
+    }
+
+    /// Reopens the socket after a failed rebind. Ready once it is usable again.
+    fn poll_reopen(&mut self, cx: &mut Context) -> Poll<()> {
+        while self.failed_rebind.failed.load(Ordering::Acquire) {
+            let (timer, delay) = self
+                .retry
+                .get_or_insert_with(|| (Box::pin(sleep(FIRST_REBIND_RETRY)), FIRST_REBIND_RETRY));
+            std::task::ready!(timer.as_mut().poll(cx));
+            match self.socket.rebind().and_then(|_| self.socket.local_addr()) {
+                Ok(addr) => {
+                    self.local_addr.set(addr).ok();
+                    self.failed_rebind.failed.store(false, Ordering::Release);
+                    info!(%addr, "reopened the socket after a failed rebind");
+                }
+                Err(err) => {
+                    let delay = (*delay * 2).min(MAX_REBIND_RETRY);
+                    debug!("socket is still closed, next try in {delay:?}: {err:#}");
+                    self.retry = Some((Box::pin(sleep(delay)), delay));
+                }
+            }
+        }
+        self.retry = None;
+        Poll::Ready(())
     }
 
     /// NOTE: Receiving on a closed socket will return [`Poll::Pending`] indefinitely.
@@ -202,6 +251,9 @@ impl IpTransport {
             recv_infos.len(),
             "non matching bufs & recv_infos"
         );
+        // Registered first, so that a rebind failing during this call wakes us again.
+        self.failed_rebind.recv_waker.register(cx.waker());
+        std::task::ready!(self.poll_reopen(cx));
         match self.socket.poll_recv_noq(cx, bufs, metas) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(n)) => {
@@ -254,6 +306,7 @@ impl IpTransport {
         IpNetworkChangeSender {
             socket: self.socket.clone(),
             local_addr: self.local_addr.clone(),
+            failed_rebind: self.failed_rebind.clone(),
         }
     }
 
@@ -271,12 +324,19 @@ impl IpTransport {
 pub(super) struct IpNetworkChangeSender {
     socket: Arc<UdpSocket>,
     local_addr: Watchable<SocketAddr>,
+    failed_rebind: Arc<FailedRebind>,
 }
 
 impl IpNetworkChangeSender {
     pub(super) fn rebind(&self) -> io::Result<()> {
         let old_addr = self.local_addr.get();
-        self.socket.rebind()?;
+        if let Err(err) = self.socket.rebind() {
+            // The socket is closed now. The receiving side reopens it.
+            self.failed_rebind.failed.store(true, Ordering::Release);
+            self.failed_rebind.recv_waker.wake();
+            return Err(err);
+        }
+        self.failed_rebind.failed.store(false, Ordering::Release);
         let addr = self.socket.local_addr()?;
         self.local_addr.set(addr).ok();
         trace!("rebound from {} to {}", old_addr, addr);
@@ -480,6 +540,95 @@ impl IpTransports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another copy of the transport's socket, like the one a child process holds
+    /// between fork and exec. It keeps the port busy.
+    #[cfg(target_os = "linux")]
+    fn duplicate(addr: SocketAddr) -> std::net::UdpSocket {
+        use std::os::fd::BorrowedFd;
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            let Ok(fd) = entry.file_name().to_str().unwrap().parse() else {
+                continue;
+            };
+            // SAFETY: only used for the duration of the dup call; a closed fd is an error.
+            let Ok(copy) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
+                continue;
+            };
+            let copy = std::net::UdpSocket::from(copy);
+            if copy.local_addr().ok() == Some(addr) {
+                return copy;
+            }
+        }
+        panic!("no socket bound to {addr}");
+    }
+
+    /// A rebind that finds the port busy must not end receiving for good.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn receives_again_after_a_failed_rebind() {
+        use std::time::Duration;
+        let config = Config::V4 {
+            ip_net: Ipv4Net::new("127.0.0.1".parse().unwrap(), 8).unwrap(),
+            port: 0,
+            is_required: true,
+            is_default: true,
+        };
+        let mut transport = IpTransport::bind(config, Default::default()).unwrap();
+        let addr = transport.local_addr.get();
+        let change = transport.create_network_change_sender();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _task = n0_future::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            loop {
+                let mut buf = [0u8; 2048];
+                let n = std::future::poll_fn(|cx| {
+                    let mut metas = [noq_udp::RecvMeta::default()];
+                    let mut infos = [RecvInfo::default()];
+                    let res = transport.poll_recv(
+                        cx,
+                        &mut [io::IoSliceMut::new(&mut buf)],
+                        &mut metas,
+                        &mut infos,
+                    );
+                    res.map(|res| res.map(|_| metas[0].len))
+                })
+                .await;
+                if tx.send(n.map(|n| buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+        }));
+        let mut expect = async |data: &[u8]| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    peer.send_to(data, addr).await.unwrap();
+                    match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                        Ok(Some(got)) if got.as_ref().unwrap() == data => return,
+                        Ok(None) => panic!("receiver ended"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("no datagram arrived")
+        };
+        expect(b"before").await;
+
+        // The port is busy during one network change and free again soon after.
+        let child = duplicate(addr);
+        change.rebind().unwrap_err();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(child);
+        expect(b"after one failure").await;
+
+        // The next network change arrives while the socket is still closed.
+        let child = duplicate(addr);
+        change.rebind().unwrap_err();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(child);
+        change.rebind().unwrap();
+        expect(b"after a later change").await;
+    }
 
     #[tokio::test]
     async fn test_bind_sorting() -> n0_error::Result {

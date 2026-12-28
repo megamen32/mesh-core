@@ -488,6 +488,15 @@ impl RemoteStateActor {
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+        } else if !self.connections.values().any(|conn| {
+            conn.paths
+                .values()
+                .any(|path| Some(path) == self.state.selected_path.as_ref())
+        }) {
+            // The connection took the selected path with it, for example because the
+            // remote restarted on another address.  New connections must not follow it.
+            self.state.selected_path = None;
+            self.select_path();
         }
     }
 
