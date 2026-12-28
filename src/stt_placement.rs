@@ -88,6 +88,42 @@ mod tests {
         assert!(inspect(0, &node).await.is_err());
         server.await.unwrap();
     }
+    #[tokio::test]
+    async fn a_loaded_standby_answers_when_no_card_is_free() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                let _ = socket.read(&mut request).await.unwrap();
+                let body = r#"{"status":"ok","standby_ms":{"large-v3":50}}"#;
+                let _ = socket
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                    .await;
+            }
+        });
+        // Nobody listens on the broker and guard ports: no card can be placed.
+        let nodes = [Node {
+            endpoint,
+            broker: "127.0.0.1:1".parse().unwrap(),
+            guard: "127.0.0.1:1".parse().unwrap(),
+            local: true,
+        }];
+        let group = "0123456789abcdef0123456789abcdef";
+        let soon = || Instant::now() + Duration::from_secs(1);
+        let state = Arc::new(Mutex::new(State::default()));
+        let (target, hold) = acquire(&nodes, state.clone(), group, Stage::Asr, soon())
+            .await
+            .unwrap();
+        assert_eq!(target, endpoint);
+        assert!(hold.is_none());
+        // Splitting a recording by speakers has no CPU standby.
+        assert!(acquire(&nodes, state, group, Stage::Diarization, soon())
+            .await
+            .is_err());
+    }
     #[test]
     fn stage_and_group_are_strict() {
         assert!(request_stage("0123456789abcdef0123456789abcdef", "asr").is_some());
@@ -257,6 +293,9 @@ pub(super) struct Node {
     local: bool,
 }
 
+const ASR_MODEL: &str = "large-v3";
+const ASR_LEASE: &str = "mesh-whisper-large-v3";
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Stage {
     Asr,
@@ -413,7 +452,7 @@ fn candidate_for(index: usize, probe: &Probe, status: &Status) -> anyhow::Result
     let warm = status
         .active_leases
         .iter()
-        .any(|l| l.model_id == "mesh-whisper-large-v3" && l.state == "loaded_idle");
+        .any(|l| l.model_id == ASR_LEASE && l.state == "loaded_idle");
     Ok(Candidate {
         index,
         uuid: probe.uuid.clone(),
@@ -445,19 +484,7 @@ async fn line<T: serde::de::DeserializeOwned>(
 }
 
 async fn inspect(index: usize, node: &Node) -> anyhow::Result<Candidate> {
-    let health = Request::builder()
-        .method("GET")
-        .uri("/health")
-        .header("host", "localhost")
-        .header("connection", "close")
-        .body(Full::new(Bytes::new()))?;
-    let response = super::send(
-        TcpStream::connect(node.endpoint).await?,
-        health,
-        Duration::from_secs(2),
-    )
-    .await?;
-    anyhow::ensure!(response.status().is_success(), "provider unavailable");
+    health(node).await?;
     let mut guard = TcpStream::connect(node.guard).await?;
     let probe: Probe = line(&mut guard, serde_json::json!({"op":"probe"})).await?;
     anyhow::ensure!(
@@ -489,6 +516,49 @@ async fn inspect(index: usize, node: &Node) -> anyhow::Result<Candidate> {
         .to_bytes();
     let status: Status = serde_json::from_slice(&data)?;
     candidate_for(index, &probe, &status)
+}
+
+/// How long to wait for a card before the CPU standby of a provider may answer.
+/// The provider names it in /health: {"standby_ms": {"large-v3": 1000}}, only
+/// while a standby for the model is loaded.
+#[derive(Deserialize, Default)]
+struct Health {
+    #[serde(default)]
+    standby_ms: std::collections::BTreeMap<String, u64>,
+}
+
+async fn health(node: &Node) -> anyhow::Result<Health> {
+    let request = Request::builder()
+        .method("GET")
+        .uri("/health")
+        .header("host", "localhost")
+        .header("connection", "close")
+        .body(Full::new(Bytes::new()))?;
+    let response = super::send(
+        TcpStream::connect(node.endpoint).await?,
+        request,
+        Duration::from_secs(2),
+    )
+    .await?;
+    anyhow::ensure!(response.status().is_success(), "provider unavailable");
+    let data = Limited::new(response.into_body(), 64 * 1024)
+        .collect()
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .to_bytes();
+    // An older provider may answer anything: it then simply has no standby.
+    Ok(serde_json::from_slice(&data).unwrap_or_default())
+}
+
+async fn standby(nodes: &[Node]) -> Option<(SocketAddr, Duration)> {
+    for node in nodes {
+        if let Ok(Ok(health)) = timeout(Duration::from_secs(2), health(node)).await {
+            if let Some(wait) = health.standby_ms.get(ASR_MODEL) {
+                return Some((node.endpoint, Duration::from_millis(*wait)));
+            }
+        }
+    }
+    None
 }
 
 pub(super) struct Hold {
@@ -528,7 +598,41 @@ impl Drop for Pending {
     }
 }
 
+/// Picks the card for a request. When no card is free in time and a provider has
+/// a CPU standby loaded, the request goes there without a hold on the card.
 pub(super) async fn acquire(
+    nodes: &[Node],
+    state: Arc<Mutex<State>>,
+    group: &str,
+    stage: Stage,
+    deadline: Instant,
+) -> anyhow::Result<(SocketAddr, Option<Hold>)> {
+    let card = place(nodes, state, group, stage, deadline);
+    tokio::pin!(card);
+    if !matches!(stage, Stage::Asr) {
+        return card.await.map(|(endpoint, hold)| (endpoint, Some(hold)));
+    }
+    let started = Instant::now();
+    let bypass = async {
+        loop {
+            if let Some((endpoint, wait)) = standby(nodes).await {
+                tokio::time::sleep_until(started + wait).await;
+                return endpoint;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        placed = &mut card => placed.map(|(endpoint, hold)| (endpoint, Some(hold))),
+        endpoint = bypass => {
+            eprintln!("STT standby: no free card after {} ms", started.elapsed().as_millis());
+            Ok((endpoint, None))
+        }
+    }
+}
+
+async fn place(
     nodes: &[Node],
     state: Arc<Mutex<State>>,
     group: &str,

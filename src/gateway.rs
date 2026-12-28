@@ -350,7 +350,7 @@ async fn handle(g:Arc<Gateway>,req:Request<Incoming>,deadline:tokio::time::Insta
     let mut hold=None;
     let endpoint=if let Some((group,stage))=stt {
         let (endpoint,lease)=stt_placement::acquire(&g.stt_nodes,g.stt_state.clone(),group,stage,deadline).await?;
-        hold=Some(lease);
+        hold=lease;
         Some(endpoint)
     } else if job && g.jobs.is_some() { None } else {
         let Some(adapter)=routes.next() else { return Ok(reply(403,Bytes::from_static(b"{}"))); };
