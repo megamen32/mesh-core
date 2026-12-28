@@ -37,6 +37,8 @@ struct Gpu {
     taken: bool,
     /// The broker wants an idle lease back.
     evict: bool,
+    /// The last request of a CPU model.
+    cpu: Value,
 }
 type Shared = Arc<Mutex<Gpu>>;
 
@@ -123,6 +125,39 @@ async fn broker(gpu: Shared, path: &str, body: Value) -> Value {
     }
 }
 
+/// An Ollama without a card. Remembers the last request.
+async fn cpu_ollama(gpu: Shared) -> Result<SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let gpu = gpu.clone();
+            tokio::spawn(async move {
+                let mut io = BufReader::new(socket);
+                let (path, body) = read_http(&mut io).await?;
+                let rows = json!({"models":[{"name":"text:latest","digest":DIGEST}]});
+                let reply = match path.as_str() {
+                    "/api/tags" => rows,
+                    "/api/ps" => json!({"models":[]}),
+                    _ => {
+                        gpu.lock().unwrap().cpu = body;
+                        json!({"embeddings":[[1.0]]})
+                    }
+                };
+                answer(io, reply).await
+            });
+        }
+    });
+    Ok(addr)
+}
+
+async fn answer(mut io: BufReader<TcpStream>, reply: Value) -> Result<()> {
+    let reply = reply.to_string();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", reply.len());
+    io.write_all((head + &reply).as_bytes()).await?;
+    Ok(())
+}
+
 async fn fake(gpu: Shared, is_broker: bool) -> Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -136,11 +171,8 @@ async fn fake(gpu: Shared, is_broker: bool) -> Result<SocketAddr> {
                     broker(gpu, &path, body).await
                 } else {
                     ollama(gpu, &path, body).await
-                }
-                .to_string();
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", reply.len());
-                io.write_all((head + &reply).as_bytes()).await?;
-                Ok::<_, anyhow::Error>(())
+                };
+                answer(io, reply).await
             });
         }
     });
@@ -183,6 +215,7 @@ async fn start_mesh(wait: u64, hold: u64, cards: &[&str]) -> Result<Mesh> {
         "one:latest":{"digest":DIGEST,"vram_mb":1000},
         "two:latest":{"digest":DIGEST,"vram_mb":1000},
         "nobody:latest":{"digest":"0".repeat(64),"vram_mb":1000},
+        "text:latest":{"digest":DIGEST,"device":"cpu","threads":4},
     });
     let mut gpus = vec![];
     let mut extra = vec![(json!({"listen":edge,"upstream":"127.0.0.1:1","queue_wait_s":wait}), "")];
@@ -190,7 +223,8 @@ async fn start_mesh(wait: u64, hold: u64, cards: &[&str]) -> Result<Mesh> {
         let gpu = Shared::default();
         let upstream = fake(gpu.clone(), false).await?;
         let broker = fake(gpu.clone(), true).await?;
-        extra.push((json!({"upstream":upstream,"broker":broker,"idle_hold_s":hold}), *card));
+        let cpu = cpu_ollama(gpu.clone()).await?;
+        extra.push((json!({"upstream":upstream,"broker":broker,"cpu_upstream":cpu,"idle_hold_s":hold}), *card));
         gpus.push(gpu);
     }
     let ids: Vec<_> = extra
@@ -244,9 +278,12 @@ fn start(dir: &Path, i: usize, card: &str, cfg: &Value) -> Result<Node> {
 
 impl Mesh {
     async fn ask(&self, model: &str) -> Result<u16> {
-        let body = json!({"model":model,"messages":[]}).to_string();
+        self.post("/v1/chat/completions", json!({"model":model,"messages":[]})).await
+    }
+    async fn post(&self, path: &str, body: Value) -> Result<u16> {
+        let body = body.to_string();
         let mut io = TcpStream::connect(self.edge).await?;
-        io.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await?;
+        io.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await?;
         let mut reply = String::new();
         io.read_to_string(&mut reply).await?;
         Ok(reply.split(' ').nth(1).context("status")?.parse()?)
@@ -368,5 +405,24 @@ async fn a_free_card_answers_when_the_bigger_one_refuses() -> Result<()> {
     for _ in 0..3 {
         assert_eq!(mesh.ask("one").await?, 200);
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_model_answers_while_the_card_is_busy() -> Result<()> {
+    let mesh = mesh(0, 60).await?;
+    mesh.until(|g| matches!(g.lease, Some((_, false)))).await;
+    let before = mesh.gpu(|g| {
+        g.taken = true;
+        (g.loaded.clone(), g.leases)
+    });
+    let ask = json!({"model":"text","input":"hi","dimensions":2048});
+    assert_eq!(mesh.post("/api/embed", ask).await?, 200);
+    let sent = mesh.gpu(|g| g.cpu.clone());
+    assert_eq!((&sent["input"], &sent["dimensions"]), (&json!("hi"), &json!(2048)));
+    assert_eq!((&sent["keep_alive"], &sent["options"]["num_thread"]), (&json!(-1), &json!(4)));
+    assert_eq!(mesh.post("/v1/embeddings", json!({"model":"text","input":"hi"})).await?, 200);
+    // The model on the card was not touched.
+    assert_eq!(mesh.gpu(|g| (g.loaded.clone(), g.leases)), before);
     Ok(())
 }

@@ -97,13 +97,31 @@ pub fn inference(path: &str) -> bool {
 #[derive(Deserialize)]
 struct Model {
     digest: String,
+    /// Not needed for a CPU model.
+    #[serde(default)]
     vram_mb: u64,
+    #[serde(default)]
+    device: Device,
+    /// CPU model: threads for requests to `/api/...`.
+    #[serde(default)]
+    threads: Option<u32>,
+}
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Device {
+    #[default]
+    Gpu,
+    /// Runs in `cpu_upstream`, stays in RAM and takes no lease on the card.
+    Cpu,
 }
 #[derive(Deserialize)]
 struct Settings {
     listen: Option<SocketAddr>,
     stt_guard: Option<SocketAddr>,
     upstream: SocketAddr,
+    /// A second Ollama that sees no GPU, for models with `"device":"cpu"`.
+    #[serde(default)]
+    cpu_upstream: Option<SocketAddr>,
     broker: Option<SocketAddr>,
     models: BTreeMap<String, Model>,
     timeout_s: u64,
@@ -210,23 +228,35 @@ impl Runtime {
             .json()
             .await?)
     }
+    fn upstream(&self, model: &Model) -> SocketAddr {
+        match (model.device, self.cfg.cpu_upstream) {
+            (Device::Cpu, Some(addr)) => addr,
+            _ => self.cfg.upstream,
+        }
+    }
     async fn observe(&self, mesh: &MeshTransport) {
         let mut supported = vec![];
         let mut warm = vec![];
         // A busy GPU still supports its models: the edge has to tell "wait" from
         // "nobody has it", and an explicit pre-admission 503 settles the race.
-        let ready = self.pressure_allows()
+        let calm = self.pressure_allows();
+        let card = calm
             && match self.cfg.broker {
                 Some(b) => self.get(b, "/v1/status").await.is_ok(),
                 None => true,
             };
-        if ready {
+        let upstreams = [
+            (Device::Gpu, card.then_some(self.cfg.upstream)),
+            (Device::Cpu, self.cfg.cpu_upstream.filter(|_| calm)),
+        ];
+        for (device, upstream) in upstreams {
+            let Some(upstream) = upstream else { continue };
             for (path, classes) in [("/api/tags", &mut supported), ("/api/ps", &mut warm)] {
-                if let Ok(data) = self.get(self.cfg.upstream, path).await {
+                if let Ok(data) = self.get(upstream, path).await {
                     for row in data["models"].as_array().into_iter().flatten() {
                         let name = row["name"].as_str().unwrap_or_default();
                         if let Some(model) = self.cfg.models.get(name) {
-                            if row["digest"] == model.digest {
+                            if model.device == device && row["digest"] == model.digest {
                                 classes.push(class(name, model));
                             }
                         }
@@ -265,6 +295,7 @@ impl Runtime {
                 .filter(|d| d.accelerator == Accelerator::Cuda)
                 .filter_map(|d| d.vram_free_mb)
                 .max()
+                .or((m.device == Device::Cpu).then_some(0))
             else {
                 continue;
             };
@@ -498,6 +529,8 @@ impl Runtime {
         let model = self.cfg.models.get(&name);
         let mut lease = None;
         let mut admission = None;
+        let upstream = model.map_or(self.cfg.upstream, |m| self.upstream(m));
+        let cpu = model.is_some_and(|m| m.device == Device::Cpu);
         let mut count = false;
         if let Some(mesh) = mesh {
             if let Some(model) = model {
@@ -559,19 +592,30 @@ impl Runtime {
             let Some(m) = model else {
                 return Ok(rejected());
             };
-            let tags = self.get(self.cfg.upstream, "/api/tags").await?;
+            let tags = self.get(upstream, "/api/tags").await?;
             if !tags["models"].as_array().is_some_and(|rows| {
                 rows.iter()
                     .any(|r| r["name"] == name && r["digest"] == m.digest)
             }) {
                 return Ok(rejected());
             }
-            let active = self.gate.enter().await;
-            let Ok(ticket) = self.reserve(name.clone(), m.vram_mb, lost, active).await else {
-                return Ok(rejected());
-            };
-            lease = Some(ticket);
-            if path.starts_with("/api/") {
+            if !cpu {
+                let active = self.gate.enter().await;
+                let Ok(ticket) = self.reserve(name.clone(), m.vram_mb, lost, active).await else {
+                    return Ok(rejected());
+                };
+                lease = Some(ticket);
+            }
+            if path.starts_with("/api/") && cpu {
+                input["keep_alive"] = json!(-1);
+                if let Some(threads) = m.threads {
+                    if !input["options"].is_object() {
+                        input["options"] = json!({});
+                    }
+                    input["options"]["num_thread"] = json!(threads);
+                }
+                bytes = serde_json::to_vec(&input)?.into();
+            } else if path.starts_with("/api/") {
                 // Outlives the hold: the end of the lease unloads the model.
                 input["keep_alive"] = json!(match self.cfg.idle_hold_s {
                     0 => "0s".to_owned(),
@@ -596,10 +640,10 @@ impl Runtime {
         parts
             .headers
             .insert(header::CONTENT_LENGTH, bytes.len().into());
-        if infer && admission.is_none() && lease.is_none() {
+        if infer && !cpu && lease.is_none() {
             admission = Some(self.gate.enter().await);
         }
-        let socket = TcpStream::connect(self.cfg.upstream).await?;
+        let socket = TcpStream::connect(upstream).await?;
         let guard = if count {
             self.busy.fetch_add(1, Ordering::Relaxed);
             Some(Active(self.clone()))
@@ -672,6 +716,7 @@ pub fn run(path: &Path) -> Result<()> {
     let mut config = Config::from_file(path)?;
     ensure!(
         cfg.upstream.ip().is_loopback()
+            && cfg.cpu_upstream.is_none_or(|addr| addr.ip().is_loopback())
             && cfg.stt_guard.is_none_or(|addr| addr.ip().is_loopback())
             && cfg.timeout_s > 0
             && cfg.probe_s > 0
@@ -681,7 +726,12 @@ pub fn run(path: &Path) -> Result<()> {
             && cfg
                 .models
                 .values()
-                .all(|m| m.vram_mb > 0 && m.digest.len() == 64),
+                .all(|m| m.digest.len() == 64
+                    && match m.device {
+                        Device::Gpu => m.vram_mb > 0,
+                        // Only a peer runs the model itself.
+                        Device::Cpu => cfg.cpu_upstream.is_some() || cfg.broker.is_none(),
+                    }),
         "invalid inference settings"
     );
     let listen = cfg.listen;
