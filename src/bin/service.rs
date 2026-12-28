@@ -148,13 +148,29 @@ fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
     }
 }
 
-/// A local client that asked for a byte stream to a peer's service. It is
-/// opened after its request slot is free: a slow peer must not block status.
+/// A request that waits for a peer. It runs after its request slot is free:
+/// a slow peer must not block status.
+enum Remote { Stream(Upgrade), Send(Forward) }
+
+#[derive(Deserialize)]
+struct Send { peer: iroh::EndpointId, #[serde(flatten)] request: mesh_core::named_service::Request }
+
+struct Forward { local: UnixStream, send: Send }
+
+/// A local client that asked for a byte stream to a peer's service.
 struct Upgrade { local: UnixStream, peer: iroh::EndpointId, service: String, budget: Duration }
 
 const STREAM_BUDGET: Duration = Duration::from_secs(3);
 const MAX_STREAM_BUDGET_MS: u64 = 15_000;
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+/// Calls to peers under way at once. A silent peer holds each for the RPC deadline.
+const MAX_SENDS: usize = 32;
+/// The share of one peer: a silent one leaves room for calls to the others, and
+/// one caller cannot fill the 32 pending receipts that a receiver keeps.
+const MAX_PEER_SENDS: usize = MAX_SENDS / 2;
+const CALLER_CHECK: Duration = Duration::from_millis(50);
+/// How long a stopping daemon spends on closing its connections.
+const FAREWELL: Duration = Duration::from_millis(500);
 
 fn stream_request(query: &str) -> Option<(iroh::EndpointId, String, Duration)> {
     let mut fields = std::collections::BTreeMap::new();
@@ -170,6 +186,18 @@ fn stream_request(query: &str) -> Option<(iroh::EndpointId, String, Duration)> {
     fields.is_empty().then_some((peer, service, budget))
 }
 
+/// A withdrawal always ends by itself, so a caller that dies cannot leave the
+/// node out of the succession forever.
+const MAX_WITHDRAWAL_MS: u64 = 600_000;
+
+fn withdrawal(body: &[u8]) -> Option<Duration> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Withdraw { for_ms: u64 }
+    let Withdraw { for_ms } = serde_json::from_slice(body).ok()?;
+    (for_ms <= MAX_WITHDRAWAL_MS).then_some(Duration::from_millis(for_ms))
+}
+
 async fn run_stream(mut up: Upgrade, transport: Arc<Option<Arc<MeshTransport>>>, streams: Arc<Semaphore>) -> Result<()> {
     let Ok(_permit) = streams.try_acquire_owned() else {
         return response(&mut up.local, "503 Service Unavailable", json!({"error":"streams_busy"})).await;
@@ -182,14 +210,67 @@ async fn run_stream(mut up: Upgrade, transport: Arc<Option<Arc<MeshTransport>>>,
     mesh_core::service_stream::relay(up.local, remote).await
 }
 
-async fn handle(stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>) -> Result<Option<Upgrade>> {
-    let mut upgrade = None;
-    handle_request(stream, uid, config, local_id, transport, health, view, sticky, &mut upgrade).await?;
-    Ok(upgrade)
+/// Calls under way for each peer.
+type Sends = Arc<Mutex<std::collections::HashMap<iroh::EndpointId, usize>>>;
+
+struct SendSlot { sends: Sends, peer: iroh::EndpointId }
+
+impl SendSlot {
+    fn take(sends: &Sends, peer: iroh::EndpointId) -> Option<Self> {
+        let mut busy = sends.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.values().sum::<usize>() >= MAX_SENDS || busy.get(&peer).is_some_and(|n| *n >= MAX_PEER_SENDS) { return None; }
+        *busy.entry(peer).or_default() += 1;
+        Some(Self { sends: sends.clone(), peer })
+    }
+}
+
+impl Drop for SendSlot {
+    fn drop(&mut self) {
+        let mut busy = self.sends.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = busy.get_mut(&self.peer) { *n -= 1; }
+        busy.retain(|_, n| *n > 0);
+    }
+}
+
+async fn run_send(mut forward: Forward, transport: Arc<Option<Arc<MeshTransport>>>, sends: Sends) -> Result<()> {
+    let Some(_slot) = SendSlot::take(&sends, forward.send.peer) else {
+        return response(&mut forward.local, "503 Service Unavailable", json!({"error":"sends_busy"})).await;
+    };
+    let Send { peer, request } = forward.send;
+    let abandonable = request.abandonable();
+    let reply = async {
+        let mesh = transport.as_ref().as_ref().context("mesh unavailable")?;
+        mesh_core::named_service::send(mesh, peer, request).await
+    };
+    let result = tokio::select! {
+        result = reply => result,
+        _ = caller_left(&forward.local), if abandonable => return Ok(()),
+    };
+    match result {
+        Ok(value) => response(&mut forward.local, "200 OK", value).await,
+        Err(_) => response(&mut forward.local, "502 Bad Gateway", json!({"error":"send_failed"})).await,
+    }
+}
+
+/// Returns once the caller has closed its socket. A caller that only finished
+/// writing still waits for the answer.
+async fn caller_left(local: &UnixStream) {
+    loop {
+        match local.ready(tokio::io::Interest::WRITABLE).await {
+            Ok(ready) if !ready.is_write_closed() => tokio::time::sleep(CALLER_CHECK).await,
+            _ => return,
+        }
+    }
+}
+
+async fn handle(stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>) -> Result<Option<Remote>> {
+    let mut remote = None;
+    handle_request(stream, uid, config, local_id, transport, health, view, sticky, &mut remote).await?;
+    Ok(remote)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>, upgrade: &mut Option<Upgrade>) -> Result<()> {
+async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>, remote: &mut Option<Remote>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
     let peer_uid = stream.peer_cred()?.uid();
@@ -276,7 +357,7 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
             let Some((peer, service, budget)) = stream_request(query) else {
                 return response(&mut stream, "400 Bad Request", json!({"error":"invalid_stream_request"})).await;
             };
-            *upgrade = Some(Upgrade { local: stream, peer, service, budget });
+            *remote = Some(Remote::Stream(Upgrade { local: stream, peer, service, budget }));
             return Ok(());
         }
         if let Some(query) = path.strip_prefix("/v1/path?") {
@@ -341,16 +422,16 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
             Err(_) => response(&mut stream,"400 Bad Request",json!({"error":"pair_rejected"})).await,
         };
     }
+    if path == "/v1/withdraw" {
+        return match (transport.as_ref(), withdrawal(&body)) {
+            (None, _) => response(&mut stream,"503 Service Unavailable",json!({"error":"mesh_unavailable"})).await,
+            (_, None) => response(&mut stream,"400 Bad Request",json!({"error":"invalid_withdrawal"})).await,
+            (Some(mesh), Some(period)) => { mesh.withdraw(period); response(&mut stream,"200 OK",json!({"ok":true})).await }
+        };
+    }
     if path == "/v1/send" {
-        #[derive(Deserialize)]
-        struct Send { peer: iroh::EndpointId, #[serde(flatten)] request: mesh_core::named_service::Request }
-        let result = async {
-            let input: Send = serde_json::from_slice(&body)?;
-            let mesh = transport.as_ref().as_ref().context("mesh unavailable")?;
-            mesh_core::named_service::send(mesh,input.peer,input.request).await
-        }.await;
-        return match result {
-            Ok(value) => response(&mut stream,"200 OK",value).await,
+        return match serde_json::from_slice(&body) {
+            Ok(send) => { *remote = Some(Remote::Send(Forward { local: stream, send })); Ok(()) }
             Err(_) => response(&mut stream,"502 Bad Gateway",json!({"error":"send_failed"})).await,
         };
     }
@@ -760,11 +841,12 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         });
         let listener = UnixListener::bind(&socket).context("bind private core socket")?;
         let owned = std::fs::symlink_metadata(&socket)?;
-        let _generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
+        let generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
         let slots = Arc::new(Semaphore::new(8));
         let streams = Arc::new(Semaphore::new(mesh_core::service_stream::MAX_STREAMS));
+        let sends = Sends::default();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let serving = async {
@@ -783,20 +865,33 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
                 let view = view.clone();
                 let sticky = sticky.clone();
                 let streams = streams.clone();
+                let sends = sends.clone();
                 tokio::spawn(async move {
                     let handled = timeout(request_budget, handle(stream, uid, config, local_id, transport.clone(), health, view, sticky)).await;
                     drop(permit);
-                    if let Ok(Ok(Some(up))) = handled { let _ = run_stream(up, transport, streams).await; }
+                    let _ = match handled {
+                        Ok(Ok(Some(Remote::Stream(up)))) => run_stream(up, transport, streams).await,
+                        // A caller that stays but does not read its answer must not keep the slot.
+                        Ok(Ok(Some(Remote::Send(forward)))) => timeout(request_budget, run_send(forward, transport, sends)).await.unwrap_or(Ok(())),
+                        _ => Ok(()),
+                    };
                 });
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = serving => result,
             _ = terminate.recv() => Ok(()),
             _ = interrupt.recv() => Ok(()),
+        };
+        drop(listener);
+        if let Some(transport) = &*transport {
+            let _ = timeout(FAREWELL, transport.shutdown()).await;
         }
+        // The socket goes last: a missing one tells a supervisor that this daemon is done.
+        drop(generation);
+        result
     })
 }
 

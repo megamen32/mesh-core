@@ -24,6 +24,7 @@ is optional. Adoption by those products is a separate rollout.
 | GET /v1/loads | `loads` contains the local sample and received gossip. Each row has `load`, `age_ms` and `stale`. An unobserved node has no row. |
 | GET /v1/owner?role=NAME | URL-encoded role and its `owner` record. An unknown role returns null. |
 | POST /v1/send | Sends JSON to a single named service on a roster peer. Returns the service's JSON reply. |
+| POST /v1/withdraw | `{"for_ms":N}`, at most 600000. For that time this node asks not to hold a role. A later call replaces the period and zero ends it. See [ROSTER.md](ROSTER.md#observe-the-local-role-owner). |
 | GET /v1/stream?peer=ID&service=NAME[&budget_ms=1..15000] | Opens a byte stream to a `stream_services` entry of a roster peer. See [Service streams](#service-streams). |
 | GET /v1/path?peer=ID | `path` is the route iroh selected for service streams: `kind` (`direct` or `relay`), `remote` and `rtt_ms`. Null without a live connection. |
 | POST /v1/normalize, /v1/place, /v1/topology, /v1/task/run | Existing private core contracts, including the caller-supplied placement snapshot. |

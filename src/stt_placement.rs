@@ -88,36 +88,43 @@ mod tests {
         assert!(inspect(0, &node).await.is_err());
         server.await.unwrap();
     }
-    #[tokio::test]
-    async fn a_loaded_standby_answers_when_no_card_is_free() {
-        use tokio::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    /// A provider whose CPU standby may answer after this many milliseconds.
+    async fn provider(standby_ms: u64) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0; 1024];
                 let _ = socket.read(&mut request).await.unwrap();
-                let body = r#"{"status":"ok","standby_ms":{"large-v3":50}}"#;
+                let body = format!(r#"{{"status":"ok","standby_ms":{{"large-v3":{standby_ms}}}}}"#);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len());
                 let _ = socket
-                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                    .write_all(format!("{head}Connection: close\r\n\r\n{body}").as_bytes())
                     .await;
             }
         });
+        endpoint
+    }
+
+    #[tokio::test]
+    async fn a_loaded_standby_answers_when_no_card_is_free() {
         // Nobody listens on the broker and guard ports: no card can be placed.
-        let nodes = [Node {
+        let node = |endpoint, local| Node {
             endpoint,
             broker: "127.0.0.1:1".parse().unwrap(),
             guard: "127.0.0.1:1".parse().unwrap(),
-            local: true,
-        }];
+            local,
+        };
+        let (slow, quick) = (provider(60_000).await, provider(50).await);
+        let nodes = [node(slow, true), node(quick, false)];
         let group = "0123456789abcdef0123456789abcdef";
         let soon = || Instant::now() + Duration::from_secs(1);
         let state = Arc::new(Mutex::new(State::default()));
         let (target, hold) = acquire(&nodes, state.clone(), group, Stage::Asr, soon())
             .await
             .unwrap();
-        assert_eq!(target, endpoint);
+        assert_eq!(target, quick);
         assert!(hold.is_none());
         // Splitting a recording by speakers has no CPU standby.
         assert!(acquire(&nodes, state, group, Stage::Diarization, soon())
@@ -550,15 +557,28 @@ async fn health(node: &Node) -> anyhow::Result<Health> {
     Ok(serde_json::from_slice(&data).unwrap_or_default())
 }
 
+/// The provider whose standby may answer soonest.
 async fn standby(nodes: &[Node]) -> Option<(SocketAddr, Duration)> {
-    for node in nodes {
-        if let Ok(Ok(health)) = timeout(Duration::from_secs(2), health(node)).await {
-            if let Some(wait) = health.standby_ms.get(ASR_MODEL) {
-                return Some((node.endpoint, Duration::from_millis(*wait)));
+    let mut lookups = tokio::task::JoinSet::new();
+    for node in nodes.iter().cloned() {
+        lookups.spawn(async move {
+            let health = timeout(Duration::from_secs(2), health(&node))
+                .await
+                .ok()?
+                .ok()?;
+            let wait = *health.standby_ms.get(ASR_MODEL)?;
+            Some((node.endpoint, Duration::from_millis(wait)))
+        });
+    }
+    let mut best: Option<(SocketAddr, Duration)> = None;
+    while let Some(answer) = lookups.join_next().await {
+        if let Ok(Some(found)) = answer {
+            if best.is_none_or(|best| found.1 < best.1) {
+                best = Some(found);
             }
         }
     }
-    None
+    best
 }
 
 pub(super) struct Hold {

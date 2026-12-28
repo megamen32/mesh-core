@@ -116,9 +116,12 @@ struct Settings {
     #[serde(default)]
     queue_wait_s: u64,
     /// Peer: how long a model stays loaded, idle and evictable, after a request.
+    /// A year in practice means: until another model needs the room.
     #[serde(default)]
     idle_hold_s: u64,
 }
+/// Ten years: larger values would overflow the clock.
+const MAX_IDLE_HOLD_S: u64 = 10 * 365 * 24 * 3600;
 /// How often a waiting request looks for a free GPU.
 const QUEUE_POLL: Duration = Duration::from_millis(250);
 /// How long a waiting request tolerates that no live peer has its model.
@@ -673,6 +676,7 @@ pub fn run(path: &Path) -> Result<()> {
             && cfg.timeout_s > 0
             && cfg.probe_s > 0
             && cfg.max_request_bytes > 0
+            && cfg.idle_hold_s <= MAX_IDLE_HOLD_S
             && cfg.max_io_full_avg60.is_none_or(|value| value.is_finite() && (0.0..=100.0).contains(&value))
             && cfg
                 .models

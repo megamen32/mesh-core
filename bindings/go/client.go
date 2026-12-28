@@ -43,6 +43,14 @@ func(c *Client) Normalize(ctx context.Context, input RouteInput)(Route,error) {
  return result, err
 }
 
+// Withdraw asks the domain not to give this node a role for the period: the
+// service behind it cannot do the work. A later call replaces the period and
+// zero ends it. The daemon refuses a period longer than ten minutes.
+func(c *Client) Withdraw(ctx context.Context, period time.Duration) error {
+ var result struct{}
+ return c.call(ctx, "/v1/withdraw", map[string]int64{"for_ms": period.Milliseconds()}, &result)
+}
+
 func(c *Client) call(ctx context.Context, path string, input, result interface{}) error {
  // Serialize before I/O; credentials and mutable caller state never enter the core.
  body,err:=json.Marshal(input); if err!=nil{return errors.New("invalid core input")}
