@@ -1708,10 +1708,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml 0.5.11",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

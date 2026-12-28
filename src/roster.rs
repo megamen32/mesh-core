@@ -48,8 +48,18 @@ pub struct Hlc {
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Candidate,
+    Standby,
     Relay,
     Leaf,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Node {
+    pub fn candidate(&self) -> bool {
+        self.roles.iter().any(|r| matches!(r, Role::Candidate)) &&
+            !self.roles.iter().any(|r| matches!(r, Role::Standby | Role::Unknown))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,8 +1,7 @@
 //! A stream to a peer's local service: no size limit and no RPC deadline.
 #![cfg(all(unix, feature = "transport-iroh"))]
 use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
-use mesh_core::service_stream::MAX_STREAMS;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::{Duration, Instant}};
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -71,15 +70,17 @@ async fn long_large_stream_carries_the_authenticated_caller() -> anyhow::Result<
 
     // Longer than the three-second RPC deadline and larger than its 128 KiB.
     sleep(Duration::from_millis(3300)).await;
-    let sent: Vec<u8> = (0..1_000_000u32).map(|n| (n % 251) as u8).collect();
+    let sent: Vec<u8> = (0..32_000_000u32).map(|n| (n % 251) as u8).collect();
     let body = sent.clone();
     let writer = tokio::spawn(async move {
         tx.write_all(&body).await?;
         tx.shutdown().await
     });
+    let started = Instant::now();
     let mut got = Vec::new();
     timeout(Duration::from_secs(10), rx.read_to_end(&mut got)).await??;
     writer.await??;
+    eprintln!("mesh stream transfer: {:.2} MiB/s", got.len() as f64 / 1_048_576.0 / started.elapsed().as_secs_f64());
     assert!(got == sent, "stream changed the bytes: {} of {}", got.len(), sent.len());
     assert_eq!(client.service_path(server.node_id()).unwrap().kind, "direct");
     client.close().await;
@@ -151,11 +152,13 @@ async fn a_restarted_peer_is_reached_again() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn all_peers_share_the_receivers_stream_limit() -> anyhow::Result<()> {
+    const LIMIT: usize = 128;
     let dir = tempdir()?;
     let callers = [key(dir.path(), "first"), key(dir.path(), "second")];
     let socket = dir.path().join("hub.sock");
     echo(&socket);
     let server = MeshTransport::start(Config {
+        max_streams: LIMIT,
         stream_services: [("hub".into(), socket)].into(),
         peers: callers.map(|node_id| Peer { node_id, addresses: vec![], relay_url: None }).into(),
         ..local(dir.path(), "server")
@@ -168,7 +171,7 @@ async fn all_peers_share_the_receivers_stream_limit() -> anyhow::Result<()> {
         }).await?);
     }
     let mut open = vec![];
-    for n in 0..MAX_STREAMS {
+    for n in 0..LIMIT {
         open.push(clients[n % 2].open_service(server.node_id(), "hub", BUDGET).await?);
     }
     for client in &clients {

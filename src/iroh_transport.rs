@@ -36,6 +36,8 @@ pub const WORKLOAD_STREAM: u8 = 5;
 pub const OLLAMA: u8 = 6;
 #[cfg(unix)]
 pub const SERVICE_STREAM: u8 = 7;
+#[cfg(unix)]
+pub const ENTRY_STREAM: u8 = 8;
 const ATTEMPT: Duration = Duration::from_secs(10);
 /// A silent path is given up after this long, and the connection moves to
 /// another one. Three missed probes declare a peer dead after 15 seconds, so a
@@ -72,6 +74,8 @@ pub struct Config {
     /// Long-lived byte streams: service name to an absolute local socket.
     #[cfg(unix)]
     pub stream_services: std::collections::BTreeMap<String, PathBuf>,
+    #[cfg(unix)]
+    pub max_streams: usize,
     #[cfg(unix)]
     pub workload_services: std::collections::BTreeMap<String, crate::workload_stream::Service>,
     pub status_file: Option<PathBuf>,
@@ -116,6 +120,8 @@ impl Default for Config {
             live_services: Default::default(),
             #[cfg(unix)]
             stream_services: Default::default(),
+            #[cfg(unix)]
+            max_streams: crate::service_stream::MAX_STREAMS,
             #[cfg(unix)]
             workload_services: Default::default(),
             status_file: None,
@@ -322,7 +328,13 @@ impl MeshTransport {
             builder = builder.clear_ip_transports().bind_addr(addr)?;
         }
         let relay_usage = crate::relay_usage::RelayUsageSink::default();
-        let transport = QuicTransportConfig::builder()
+        let transport = QuicTransportConfig::builder();
+        #[cfg(unix)]
+        let transport = {
+            ensure!((1..=crate::service_stream::MAX_STREAMS).contains(&config.max_streams), "max_streams outside 1..=512");
+            transport.max_concurrent_bidi_streams((config.max_streams as u32 + 32).into())
+        };
+        let transport = transport
             .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
             .default_path_max_idle_timeout(PATH_IDLE)
             .max_idle_timeout(Some(CONNECTION_IDLE.try_into()?))
@@ -419,7 +431,7 @@ impl MeshTransport {
             #[cfg(unix)]
             std::sync::Arc::new(config.workload_services.clone()),
             #[cfg(unix)]
-            crate::service_stream::Offered::new(config.stream_services.clone()),
+            crate::service_stream::Offered::new(config.stream_services.clone(), config.max_streams),
             std::sync::Arc::new(config.peers.iter().map(|p| p.node_id).collect()),
         ));
         Ok(Self {
@@ -475,7 +487,7 @@ impl MeshTransport {
                 children.insert(id, child.clone());
                 return None;
             }
-            n.roles.iter().any(|r| matches!(r, crate::roster::Role::Candidate)).then_some((id, n.priority))
+            n.candidate().then_some((id, n.priority))
         }).collect();
         let mut state = Leader::new(
             self.node_id().to_string(),
@@ -1056,9 +1068,9 @@ async fn accept_loop(
                         return Ok::<_, anyhow::Error>(());
                     }
                     #[cfg(unix)]
-                    if frame[0] == SERVICE_STREAM {
+                    if matches!(frame[0], SERVICE_STREAM | ENTRY_STREAM) {
                         ensure!(task_peers.contains(&peer), "unlisted stream caller");
-                        return crate::service_stream::serve(peer, stream_services, send, recv).await;
+                        return crate::service_stream::serve(peer, stream_services, send, recv, frame[0] == ENTRY_STREAM).await;
                     }
                     if frame[0] == RPC {
                         timeout(crate::named_service::DEADLINE, async {
