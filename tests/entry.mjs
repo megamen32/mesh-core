@@ -59,7 +59,8 @@ async function exercise(configs) {
         const meta=JSON.parse(bytes.subarray(0,end)); assert.equal(meta.site,name);
         if(meta.probe) return s.end('OK\n');
         assert.match(meta.client,/^127\.0\.0\.1:/);
-        s.pause(); s.unshift(bytes.subarray(end+1)); app.emit('connection',s); s.resume();
+        // TLS must consume the buffered ClientHello before the raw socket resumes.
+        s.pause(); s.unshift(bytes.subarray(end+1)); app.emit('connection',s);
       });
     }).listen(`${base}/${i}/app`); servers.push(server); await once(server,'listening');
     const entry=i===3?`\n[https_entry]\nlisten="${host}:${port}"\nservice="web"\nsites=["${name}"]\nnodes=${JSON.stringify(nodes.slice(0,3).map(x=>x.node_id))}\naddresses=["${host}:${port}","${host}:${endpoint.address().port}"]`:'';
