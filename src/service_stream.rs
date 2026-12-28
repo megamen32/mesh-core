@@ -37,7 +37,7 @@ pub struct Entry {
 }
 /// How long an idle connection may take to prove that its peer still answers.
 const REUSE: Duration = Duration::from_millis(1200);
-const MAX_PROBES: usize = 8;
+const MAX_PROBES: usize = 64;
 
 pub type ServiceStream = Join<RecvStream, SendStream>;
 
@@ -74,6 +74,15 @@ impl Connections {
         #[cfg(test)]
         self.dialed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn forget(&self, peer: EndpointId, conn: &Connection) {
+        let mut latest = self.latest.lock().unwrap();
+        if latest
+            .get(&peer)
+            .is_some_and(|current| current.stable_id() == conn.stable_id())
+        {
+            latest.remove(&peer);
+        }
     }
     fn dial(&self, peer: EndpointId) -> Arc<tokio::sync::Mutex<()>> {
         self.dialing
@@ -182,21 +191,24 @@ impl MeshTransport {
             "new service caller in limited mode"
         );
         let deadline = Instant::now() + budget;
+        let readiness_probe = entry.is_some_and(|entry| entry.client.is_none());
         let cached = self.service_connections.get(peer);
         if let Some(conn) = &cached {
             // A quiet connection may belong to a peer that has restarted.
+            let reuse_until = deadline.min(Instant::now() + REUSE);
             match offer(
                 conn,
                 service,
                 entry,
-                deadline.min(Instant::now() + REUSE),
-                deadline,
+                reuse_until,
+                if readiness_probe { deadline } else { reuse_until },
             )
             .await
             {
                 Ok(Some(stream)) => return Ok(stream),
                 Ok(None) => anyhow::bail!("peer refused the service"),
-                _ => {}
+                Err(_) if readiness_probe => self.service_connections.forget(peer, conn),
+                Err(_) => {}
             }
         }
         let dial = self.service_connections.dial(peer);
