@@ -55,7 +55,8 @@ func(c *Client) Withdraw(ctx context.Context, period time.Duration) error {
 // before the period ends: silence after the first call takes the roles away
 // until the next one, which is how a service that hangs as a whole loses them.
 // After restartAfter of silence the daemon ends the calling process, if that is
-// the one that started it, and its manager starts it again. Zero asks for none.
+// the one that started it, and its manager starts it again. Zero asks for none
+// and ends an earlier request: each call sets both periods anew.
 func(c *Client) Ready(ctx context.Context, period, restartAfter time.Duration) error {
  var result struct{}
  input := map[string]int64{"for_ms": period.Milliseconds()}
