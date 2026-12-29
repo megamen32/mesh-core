@@ -9,16 +9,25 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
+    time::Duration,
 };
+
+const TXT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Lookup<T> = Pin<Box<dyn Future<Output = Result<BoxIter<T>, DnsError>> + Send>>;
 
 pub fn resolver() -> DnsResolver {
-    DnsResolver::custom(SystemDns)
+    DnsResolver::custom(SystemDns {
+        txt: DnsResolver::new(),
+    })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SystemDns;
+/// The operating system has no call for TXT, so those records, which hold a
+/// peer's public home relay, still go through iroh's own resolver.
+#[derive(Debug)]
+struct SystemDns {
+    txt: DnsResolver,
+}
 
 fn ipv4(found: Vec<IpAddr>) -> Vec<Ipv4Addr> {
     found
@@ -63,13 +72,17 @@ impl Resolver for SystemDns {
     fn lookup_ipv6(&self, host: String) -> Lookup<Ipv6Addr> {
         Box::pin(async { answer(ipv6(ask(host).await)) })
     }
-    /// The operating system has no call for TXT; only public iroh discovery needs them.
-    fn lookup_txt(&self, _host: String) -> Lookup<TxtRecordData> {
-        Box::pin(async { answer(Vec::new()) })
+    fn lookup_txt(&self, host: String) -> Lookup<TxtRecordData> {
+        let txt = self.txt.clone();
+        Box::pin(async move { answer(txt.lookup_txt(host, TXT_TIMEOUT).await?.collect()) })
     }
-    fn clear_cache(&self) {}
+    fn clear_cache(&self) {
+        self.txt.clear_cache();
+    }
     fn reset(&self) -> Box<dyn Resolver> {
-        Box::new(*self)
+        Box::new(SystemDns {
+            txt: DnsResolver::new(),
+        })
     }
 }
 
@@ -99,9 +112,26 @@ mod tests {
     #[tokio::test]
     async fn the_resolver_iroh_gets_finds_what_the_system_knows() {
         let found = resolver()
-            .lookup_ipv4("localhost", std::time::Duration::from_secs(5))
+            .lookup_ipv4("localhost", Duration::from_secs(5))
             .await
             .unwrap();
         assert!(found.into_iter().any(|ip| ip.is_loopback()));
+    }
+
+    #[tokio::test]
+    async fn txt_records_are_asked_of_the_resolver_that_can_find_them() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ours = DnsResolver::custom(SystemDns {
+            txt: DnsResolver::with_nameserver(server.local_addr().unwrap()),
+        });
+        let asked = tokio::spawn(async move {
+            let mut query = [0; 512];
+            server.recv_from(&mut query).await.unwrap().0
+        });
+        let lookup = ours.lookup_txt("_iroh.example.org", Duration::from_secs(5));
+        tokio::select! {
+            length = asked => assert!(length.unwrap() > 0),
+            _ = lookup => panic!("answered without asking the nameserver"),
+        }
     }
 }
