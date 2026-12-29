@@ -34,6 +34,9 @@ pub mod transport;
 
 #[cfg(feature = "transport-iroh")]
 pub mod iroh_transport;
+// Built in tests everywhere, used on macOS only.
+#[cfg(all(any(target_os = "macos", test), feature = "transport-iroh"))]
+mod system_dns;
 #[cfg(feature = "transport-iroh")]
 mod live_roster;
 pub mod roster;
