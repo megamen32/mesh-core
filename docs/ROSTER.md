@@ -134,9 +134,13 @@ because its disk stopped. That service calls `POST /v1/withdraw` on the local
 `meshd`. The ping reply then says `withdrawn`, and every node passes the roles
 to the best live candidate that did not withdraw, within one or two intervals.
 Afterwards the return delay applies as after a recovery. If every live
-candidate withdrew, the roles stay where they are. A member with an older
+candidate withdrew, the priority decides as if none had. A member with an older
 version cannot tell that it understands the mark; while such a candidate is live
 the roles stay too, because two names would leave the domain without an owner.
+
+A service that hangs as a whole cannot withdraw. One that calls
+`POST /v1/ready` regularly is watched: when the time it named passes without
+another call, the node counts as withdrawn until the service calls again.
 
 The CLI prints the initial view and each change. Epoch is process-local:
 it starts at zero with no owner and increments on transitions, including
