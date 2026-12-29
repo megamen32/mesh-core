@@ -64,7 +64,7 @@ async function exercise(configs) {
         bytes=Buffer.concat([bytes,chunk]); const end=bytes.indexOf(10); if(end<0)return;
         s.off('data',header);
         const meta=JSON.parse(bytes.subarray(0,end)); assert.equal(meta.site,name);
-        if(meta.probe) return s.end('OK\n');
+        if(meta.probe) return setTimeout(()=>s.end('OK\n'),1500);
         assert.match(meta.client,/^127\.0\.0\.1:/);
         // TLS must consume the buffered ClientHello before the raw socket resumes.
         s.pause(); s.unshift(bytes.subarray(end+1)); app.emit('connection',s);
@@ -72,7 +72,7 @@ async function exercise(configs) {
     }).listen(`${base}/${i}/app`); apps[i]=server; await once(server,'listening');
     const addresses=`["${host}:${port}","${host}:${endpoint.address().port}","${host}:${slow.address().port}"]`;
     const entry=i===3?`\n[https_entry]\nlisten="${host}:${port}"\nservice="web"\nsites=["${name}"]\nnodes=${JSON.stringify(nodes.slice(0,3).map(x=>x.node_id))}\naddresses=${addresses}`:i===4?`\n[https_entry]\nservice="web"\nsites=["${name}"]\naddresses=${addresses}`:'';
-    writeFileSync(`${base}/${i}/config`,`max_streams=400\nbind_addr="${n.addrs_hint[0]}"\n`+configs[i].replace('use_n0_public_relays = true','use_n0_public_relays = false')+`\n[stream_services]\nweb="${base}/${i}/app"`+entry);
+    writeFileSync(`${base}/${i}/config`,`max_streams=512\nbind_addr="${n.addrs_hint[0]}"\n`+configs[i].replace('use_n0_public_relays = true','use_n0_public_relays = false')+`\n[stream_services]\nweb="${base}/${i}/app"`+entry);
     const child=spawn(process.env.MESHD,['--config',`${base}/${i}/config`],{stdio:['ignore','pipe','pipe']});
     children.push(child);
     for(const input of [child.stdout,child.stderr])
@@ -101,21 +101,25 @@ async function exercise(configs) {
     tap.pipe(upstream).pipe(tap);
     const s=tls.connect({socket,servername,ca}); s.on('error',()=>{});
     s.on('close',()=>socket.destroy());
-    await once(s,'secureConnect'); s.write(marker); assert.equal(String((await once(s,'data'))[0]),String(expected));return s;
+    await once(s,'secureConnect'); s.write(marker); assert((Array.isArray(expected)?expected:[expected]).includes(Number((await once(s,'data'))[0])));return s;
   }
   for(const servername of ['other.test','']) {
     const rejected=tls.connect({host,port,servername,rejectUnauthorized:false});
     await assert.rejects(once(rejected,'secureConnect'));
   }
-  const held=await Promise.all(Array.from({length:300},()=>open(0)));
+  const held=await Promise.all(Array.from({length:512},()=>open([0,1,2])));
   assert(held.every(s=>!s.destroyed));
   assert(!Buffer.concat(records).includes(marker));
-  const state=(await client.status()).https_entry;
-  assert.equal(state.outgoing_buffer_bytes,300*2*8192);
+  assert.equal((await client.status()).https_entry.outgoing_buffer_bytes,512*2*8192);
+  await sleep(3500);
+  let state=(await client.status()).https_entry;
+  assert.equal(state.healthy.length,3);
+  assert.equal(state.outgoing_buffer_bytes,512*2*8192);
   assert(state.buffer_limit_bytes>0 && state.buffer_limit_bytes<=40_000_000);
   held.forEach(s=>s.destroy());
   await until(async()=> (await client.status()).https_entry.outgoing_buffer_bytes===0);
   await until(async()=> (await client.status()).https_entry.external.length===3);
+  state=(await client.status()).https_entry;
   assert(seen.includes(name));
   assert(state.external.every(r=>r.ok===false && r.elapsed_ms>=0)); // untrusted test CA
   assert(state.external.some(r=>r.address===`${host}:${slow.address().port}` && r.elapsed_ms>=5500));

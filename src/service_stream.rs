@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     io::{copy_bidirectional_with_sizes, AsyncReadExt, AsyncWriteExt, Join},
     net::UnixStream,
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{timeout_at, Instant},
 };
 
@@ -37,6 +37,9 @@ pub struct Entry {
 }
 /// How long an idle connection may take to prove that its peer still answers.
 const REUSE: Duration = Duration::from_millis(1200);
+/// Readiness probes a daemon answers at once, as many as one entry may send.
+/// They have slots of their own: a node full of clients is still ready.
+const MAX_PROBES: usize = 64;
 
 pub type ServiceStream = Join<RecvStream, SendStream>;
 
@@ -67,6 +70,12 @@ impl Connections {
         self.latest.lock().unwrap().insert(peer, conn);
         #[cfg(test)]
         self.dialed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn forget(&self, peer: EndpointId, conn: &Connection) {
+        let mut latest = self.latest.lock().unwrap();
+        if latest.get(&peer).is_some_and(|c| c.stable_id() == conn.stable_id()) {
+            latest.remove(&peer);
+        }
     }
     fn dial(&self, peer: EndpointId) -> Arc<tokio::sync::Mutex<()>> {
         self.dialing.lock().unwrap().entry(peer).or_default().clone()
@@ -123,9 +132,14 @@ impl MeshTransport {
         let cached = self.service_connections.get(peer);
         if let Some(conn) = &cached {
             // A quiet connection may belong to a peer that has restarted.
-            match timeout_at(deadline.min(Instant::now() + REUSE), offer(conn, service, entry)).await {
+            // A probe waits for the application too, so it gets the whole budget;
+            // the next one dials if this connection turns out to be dead.
+            let probe = entry.is_some_and(|e| e.client.is_none());
+            let until = if probe { deadline } else { deadline.min(Instant::now() + REUSE) };
+            match timeout_at(until, offer(conn, service, entry)).await {
                 Ok(Ok(Some(stream))) => return Ok(stream),
                 Ok(Ok(None)) => anyhow::bail!("peer refused the service"),
+                _ if probe => self.service_connections.forget(peer, conn),
                 _ => {}
             }
         }
@@ -152,12 +166,12 @@ impl MeshTransport {
     }
 }
 
-async fn admit(peer: EndpointId, services: &BTreeMap<String, PathBuf>, recv: &mut RecvStream, entry: bool) -> Result<UnixStream> {
+async fn admit(peer: EndpointId, offered: &Offered, recv: &mut RecvStream, entry: bool) -> Result<(UnixStream, OwnedSemaphorePermit)> {
     let mut name = vec![0; recv.read_u8().await? as usize];
     recv.read_exact(&mut name).await?;
     let name = std::str::from_utf8(&name)?;
     ensure!(valid_name(name), "invalid service name");
-    let path: &Path = services.get(name).context("unknown stream service")?;
+    let path: &Path = offered.services.get(name).context("unknown stream service")?;
     let mut header = serde_json::json!({"peer": peer, "service": name});
     if entry {
         let size = recv.read_u16().await? as usize;
@@ -169,6 +183,8 @@ async fn admit(peer: EndpointId, services: &BTreeMap<String, PathBuf>, recv: &mu
         header["client"] = serde_json::json!(meta.client);
         header["probe"] = meta.client.is_none().into();
     }
+    let slots = if header["probe"] == true { &offered.probes } else { &offered.slots };
+    let slot = slots.clone().try_acquire_owned()?;
     let mut local = UnixStream::connect(path).await?;
     let mut preface = serde_json::to_vec(&header)?;
     preface.push(b'\n');
@@ -178,7 +194,7 @@ async fn admit(peer: EndpointId, services: &BTreeMap<String, PathBuf>, recv: &mu
         local.read_exact(&mut ack).await?;
         ensure!(&ack == b"OK\n", "application unavailable");
     }
-    Ok(local)
+    Ok((local, slot))
 }
 
 /// Services offered to roster peers and the slots their streams share.
@@ -186,22 +202,19 @@ async fn admit(peer: EndpointId, services: &BTreeMap<String, PathBuf>, recv: &mu
 pub(crate) struct Offered {
     services: Arc<BTreeMap<String, PathBuf>>,
     slots: Arc<Semaphore>,
+    probes: Arc<Semaphore>,
 }
 
 impl Offered {
     pub(crate) fn new(services: BTreeMap<String, PathBuf>, limit: usize) -> Self {
-        Self { services: Arc::new(services), slots: Arc::new(Semaphore::new(limit)) }
+        Self { services: Arc::new(services), slots: Arc::new(Semaphore::new(limit)), probes: Arc::new(Semaphore::new(MAX_PROBES)) }
     }
 }
 
 pub(crate) async fn serve(peer: EndpointId, offered: Offered, mut send: SendStream, mut recv: RecvStream, entry: bool) -> Result<()> {
-    // Held until the stream ends, so peers together cannot exhaust sockets.
-    let slot = offered.slots.try_acquire();
-    let admitted = match &slot {
-        Ok(_) => timeout_at(Instant::now() + ADMISSION, admit(peer, &offered.services, &mut recv, entry)).await.ok().and_then(Result::ok),
-        Err(_) => None,
-    };
-    let Some(local) = admitted else {
+    // The slot is held until the stream ends, so peers together cannot exhaust sockets.
+    let admitted = timeout_at(Instant::now() + ADMISSION, admit(peer, &offered, &mut recv, entry)).await.ok().and_then(Result::ok);
+    let Some((local, _slot)) = admitted else {
         send.write_u8(0).await?;
         send.finish()?;
         return Ok(());
@@ -250,6 +263,85 @@ mod tests {
         let mut streams = vec![];
         for stream in opening { streams.push(stream.await??); }
         assert_eq!(client.service_connections.dialed.load(std::sync::atomic::Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    /// A client that knows the server, and the socket the server's service listens on.
+    async fn pair(dir: &Path) -> Result<(MeshTransport, MeshTransport, tokio::net::UnixListener)> {
+        let key = iroh::SecretKey::generate();
+        std::fs::write(dir.join("client"), key.to_bytes())?;
+        let listener = tokio::net::UnixListener::bind(dir.join("hub.sock"))?;
+        let server = MeshTransport::start(served(dir, key.public(), "127.0.0.1:0")).await?;
+        let client = MeshTransport::start(Config {
+            peers: vec![Peer { node_id: server.node_id(), addresses: server.bound_sockets(), relay_url: None }],
+            ..local(dir, "client")
+        }).await?;
+        Ok((client, server, listener))
+    }
+
+    fn served(dir: &Path, client: EndpointId, bind: &str) -> Config {
+        Config { stream_services: [("hub".into(), dir.join("hub.sock"))].into(), max_streams: 4,
+            peers: vec![Peer { node_id: client, addresses: vec![], relay_url: None }],
+            bind_addr: Some(bind.parse().unwrap()), ..local(dir, "server") }
+    }
+
+    #[tokio::test]
+    async fn a_probe_waits_for_the_application_on_a_reused_connection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (client, server, listener) = pair(dir.path()).await?;
+        client.open_service(server.node_id(), "hub", Duration::from_secs(3)).await?;
+        drop(listener.accept().await?);
+        let application = tokio::spawn(async move {
+            let (mut local, _) = listener.accept().await?;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            local.write_all(b"OK\n").await
+        });
+        let entry = Entry { site: "probe.test".into(), client: None };
+        client.open_with_entry(server.node_id(), "hub", Duration::from_secs(2), Some(&entry)).await?;
+        application.await??;
+        assert_eq!(client.service_connections.dialed.load(std::sync::atomic::Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_node_full_of_clients_still_answers_probes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (client, server, listener) = pair(dir.path()).await?;
+        let peer = server.node_id();
+        let mut held = vec![];
+        for _ in 0..4 { held.push(client.open_service(peer, "hub", Duration::from_secs(3)).await?); }
+        assert!(client.open_service(peer, "hub", Duration::from_secs(3)).await.is_err());
+        for _ in &held { std::mem::forget(listener.accept().await?); }
+        let application = tokio::spawn(async move { listener.accept().await?.0.write_all(b"OK\n").await });
+        let entry = Entry { site: "probe.test".into(), client: None };
+        client.open_with_entry(peer, "hub", Duration::from_secs(3), Some(&entry)).await?;
+        application.await??;
+        Ok(())
+    }
+
+    /// The peer dies without a goodbye and is back on the same port, so the old
+    /// connection stays open here and answers nothing.
+    #[test]
+    fn a_stream_reaches_a_peer_that_restarted_silently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+        let (here, first, second) = (runtime()?, runtime()?, runtime()?);
+        let key = iroh::SecretKey::generate();
+        std::fs::write(dir.path().join("client"), key.to_bytes())?;
+        let _listener = { let _in = here.enter(); tokio::net::UnixListener::bind(dir.path().join("hub.sock"))? };
+        let server = first.block_on(MeshTransport::start(served(dir.path(), key.public(), "127.0.0.1:0")))?;
+        let (peer, addresses) = (server.node_id(), server.bound_sockets());
+        let client = here.block_on(MeshTransport::start(Config {
+            peers: vec![Peer { node_id: peer, addresses: addresses.clone(), relay_url: None }],
+            ..local(dir.path(), "client")
+        }))?;
+        here.block_on(client.open_service(peer, "hub", Duration::from_secs(3)))?;
+        first.shutdown_timeout(Duration::from_secs(5)); // kills its tasks before any goodbye
+        drop(server);
+        let _back = second.block_on(MeshTransport::start(served(dir.path(), key.public(), &addresses[0].to_string())))?;
+        assert!(client.service_connections.get(peer).is_some(), "the old connection is still cached");
+        here.block_on(client.open_service(peer, "hub", Duration::from_secs(3)))?;
+        assert_eq!(client.service_connections.dialed.load(std::sync::atomic::Ordering::Relaxed), 2);
         Ok(())
     }
 }

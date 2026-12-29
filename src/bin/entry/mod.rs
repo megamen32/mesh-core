@@ -125,12 +125,7 @@ impl Config {
                 if !node.candidate() && !standby {
                     return None;
                 }
-                Some((
-                    standby,
-                    Some(node.node_id.as_str()) != leader,
-                    node.priority,
-                    id,
-                ))
+                Some((standby, leader_differs(id, leader), node.priority, id))
             })
             .collect::<Vec<_>>();
         peers.sort_unstable();
@@ -287,6 +282,10 @@ impl Config {
     }
 }
 
+fn leader_differs(id: EndpointId, leader: Option<&str>) -> bool {
+    leader.and_then(|value| value.parse::<EndpointId>().ok()) != Some(id)
+}
+
 fn enable_keepalive(tcp: &TcpStream) -> std::io::Result<()> {
     SockRef::from(tcp).set_tcp_keepalive(
         &TcpKeepalive::new()
@@ -322,6 +321,14 @@ async fn hello(tcp: &mut TcpStream) -> Result<(String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leader_matches_an_alternate_endpoint_id_encoding() {
+        let id = iroh::SecretKey::generate().public();
+        let alternate = data_encoding::BASE32_NOPAD.encode(id.as_bytes());
+        assert_ne!(alternate, id.to_string());
+        assert!(!leader_differs(id, Some(&alternate)));
+    }
 
     #[tokio::test]
     async fn accepted_sockets_use_sixty_second_three_probe_keepalive() {
