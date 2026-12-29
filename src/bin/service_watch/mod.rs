@@ -40,9 +40,10 @@ pub fn watch(caller: Option<i32>, restart_after: Option<Duration>) -> bool {
 fn guard() {
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let Some(pid) = overdue() else { continue };
+        let Some(due) = overdue() else { continue };
+        let pid = due.0;
         eprintln!("mesh: the service that started this daemon (pid {pid}) went silent and is being restarted");
-        if !end(pid) { continue; }
+        if !end(due) { continue; }
         // The restarted service starts a daemon of its own. Leave in order, so that
         // no socket stays in its way; a daemon that hangs too just ends.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM); }
@@ -51,18 +52,20 @@ fn guard() {
     }
 }
 
-/// The watched process, once it has been silent for too long.
-fn overdue() -> Option<i32> {
-    DEADLINE.lock().unwrap().filter(|(_, at)| Instant::now() >= *at).map(|(pid, _)| pid)
+/// The watched process and when its time ran out, once it did.
+fn overdue() -> Option<(i32, Instant)> {
+    DEADLINE.lock().unwrap().filter(|(_, at)| Instant::now() >= *at)
 }
 
 /// SIGABRT lets a program that still runs report its stacks; SIGKILL ends one
 /// that does not. Tells whether the process is gone: one that survives SIGABRT
 /// and calls again works after all.
-fn end(pid: i32) -> bool {
+fn end(due: (i32, Instant)) -> bool {
+    let (pid, _) = due;
     for signal in [libc::SIGABRT, libc::SIGKILL] {
+        let renewed = overdue() != Some(due);
         if parent() != pid { return true; }
-        if overdue().is_none() { return false; }
+        if renewed { return false; }
         unsafe { libc::kill(pid, signal); }
         let until = Instant::now() + LAST_WORDS;
         while parent() == pid && Instant::now() < until {
