@@ -20,6 +20,8 @@ struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode, #[s
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
 #[path = "entry/mod.rs"]
 mod entry;
+#[path = "service_watch/mod.rs"]
+mod service_watch;
 
 #[derive(Deserialize)]
 struct ExecutorConfig {
@@ -436,6 +438,17 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
             (None, _) => response(&mut stream,"503 Service Unavailable",json!({"error":"mesh_unavailable"})).await,
             (_, None) => response(&mut stream,"400 Bad Request",json!({"error":"invalid_withdrawal"})).await,
             (Some(mesh), Some(period)) => { mesh.withdraw(period); response(&mut stream,"200 OK",json!({"ok":true})).await }
+        };
+    }
+    if path == "/v1/ready" {
+        return match (transport.as_ref(), service_watch::request(&body)) {
+            (None, _) => response(&mut stream,"503 Service Unavailable",json!({"error":"mesh_unavailable"})).await,
+            (_, None) => response(&mut stream,"400 Bad Request",json!({"error":"invalid_period"})).await,
+            (Some(mesh), Some((period, restart_after))) => {
+                mesh.ready(period);
+                let restarts = service_watch::watch(stream.peer_cred()?.pid(), restart_after);
+                response(&mut stream,"200 OK",json!({"ok":true, "restarts":restarts})).await
+            }
         };
     }
     if path == "/v1/send" {

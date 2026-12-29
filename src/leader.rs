@@ -48,7 +48,7 @@ pub struct Candidate {
 }
 
 /// Who may hold a role: a live node that did not withdraw. When every live node
-/// withdrew, all of them stay eligible, so a role never moves without a gain.
+/// withdrew, all of them stay eligible and the priority decides as usual.
 /// A live node of an older version keeps naming the withdrawn owner, and two
 /// names would leave the domain without any; until it is updated nobody moves.
 pub(crate) fn electable(table: &BTreeMap<String, Candidate>) -> impl Fn(&Candidate) -> bool {
