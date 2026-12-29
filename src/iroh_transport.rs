@@ -267,6 +267,7 @@ pub struct MeshTransport {
     pub(crate) service_connections: crate::service_stream::Connections,
     status: watch::Sender<Status>,
     withdrawn_until: std::sync::Mutex<Option<Instant>>,
+    ready_until: std::sync::Mutex<Option<Instant>>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     pub executors: std::sync::Arc<crate::container::Executors>,
@@ -444,6 +445,7 @@ impl MeshTransport {
             service_connections: Default::default(),
             status,
             withdrawn_until: Default::default(),
+            ready_until: Default::default(),
             started,
             policy,
             active_relay,
@@ -659,11 +661,21 @@ impl MeshTransport {
     /// probe. A later call replaces the period; zero ends it.
     pub fn withdraw(&self, period: Duration) {
         *self.withdrawn_until.lock().unwrap() = Instant::now().checked_add(period);
-        self.status.send_modify(|s| s.withdrawn = Some(!period.is_zero()));
+        self.status.send_modify(|s| s.withdrawn = Some(self.withdrawn()));
+    }
+
+    /// The service behind this node vouches for itself for `period`. A service
+    /// that hangs cannot call `withdraw`, so its silence counts as one, until it
+    /// calls again. A node whose service never called is not watched.
+    pub fn ready(&self, period: Duration) {
+        *self.ready_until.lock().unwrap() = Instant::now().checked_add(period);
+        self.status.send_modify(|s| s.withdrawn = Some(self.withdrawn()));
     }
 
     fn withdrawn(&self) -> bool {
-        self.withdrawn_until.lock().unwrap().is_some_and(|until| Instant::now() < until)
+        let now = Instant::now();
+        self.withdrawn_until.lock().unwrap().is_some_and(|until| now < until)
+            || self.ready_until.lock().unwrap().is_some_and(|until| now >= until)
     }
 
     pub fn writer_allowed(&self, peer: EndpointId) -> bool {

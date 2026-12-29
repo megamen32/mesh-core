@@ -15,6 +15,7 @@ export class MeshCoreClient {
   loads() { return this.#read('/v1/loads'); }
   owner(role) { return this.#read('/v1/owner?' + new URLSearchParams({role})); }
   withdraw(for_ms) { return this.#call('/v1/withdraw', { for_ms }); }
+  ready(for_ms, restart_after_ms) { return this.#call('/v1/ready', { for_ms, restart_after_ms }); }
   send(input) { return this.#call('/v1/send', input); }
   async #read(path) {
     try { return await this.#call(path); }

@@ -51,6 +51,18 @@ func(c *Client) Withdraw(ctx context.Context, period time.Duration) error {
  return c.call(ctx, "/v1/withdraw", map[string]int64{"for_ms": period.Milliseconds()}, &result)
 }
 
+// Ready vouches for the service behind this node for the period. Call it again
+// before the period ends: silence after the first call takes the roles away
+// until the next one, which is how a service that hangs as a whole loses them.
+// After restartAfter of silence the daemon ends the calling process, if that is
+// the one that started it, and its manager starts it again. Zero asks for none.
+func(c *Client) Ready(ctx context.Context, period, restartAfter time.Duration) error {
+ var result struct{}
+ input := map[string]int64{"for_ms": period.Milliseconds()}
+ if restartAfter > 0 { input["restart_after_ms"] = restartAfter.Milliseconds() }
+ return c.call(ctx, "/v1/ready", input, &result)
+}
+
 func(c *Client) call(ctx context.Context, path string, input, result interface{}) error {
  // Serialize before I/O; credentials and mutable caller state never enter the core.
  body,err:=json.Marshal(input); if err!=nil{return errors.New("invalid core input")}

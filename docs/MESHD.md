@@ -25,6 +25,7 @@ is optional. Adoption by those products is a separate rollout.
 | GET /v1/owner?role=NAME | URL-encoded role and its `owner` record. An unknown role returns null. |
 | POST /v1/send | Sends JSON to a single named service on a roster peer. Returns the service's JSON reply. |
 | POST /v1/withdraw | `{"for_ms":N}`, at most 600000. For that time this node asks not to hold a role. A later call replaces the period and zero ends it. See [ROSTER.md](ROSTER.md#observe-the-local-role-owner). |
+| POST /v1/ready | `{"for_ms":N[,"restart_after_ms":M]}`, N at most 600000, M at most 3600000. The service behind this node works, and calls again before N ends. Its silence then counts as a withdrawal until the next call. A node whose service never called is not watched. After M of silence the daemon ends the calling process with SIGABRT, ten seconds later with SIGKILL, and exits, so that the service manager starts both again. It does this only to the process that started it; `restarts` in the reply tells whether it will. |
 | GET /v1/stream?peer=ID&service=NAME[&budget_ms=1..15000] | Opens a byte stream to a `stream_services` entry of a roster peer. See [Service streams](#service-streams). |
 | GET /v1/path?peer=ID | `path` is the route iroh selected for service streams: `kind` (`direct` or `relay`), `remote` and `rtt_ms`. Null without a live connection. |
 | POST /v1/normalize, /v1/place, /v1/topology, /v1/task/run | Existing private core contracts, including the caller-supplied placement snapshot. |
