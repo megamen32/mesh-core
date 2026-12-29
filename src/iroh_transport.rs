@@ -333,11 +333,12 @@ impl MeshTransport {
             } else {
                 RelayMode::Custom(RelayMap::from_iter(config.relays.iter().cloned()))
             };
-            let builder = Endpoint::builder(presets::Minimal).relay_mode(mode);
-            #[cfg(target_os = "macos")]
-            let builder = builder.dns_resolver(crate::system_dns::resolver());
-            builder
+            Endpoint::builder(presets::Minimal).relay_mode(mode)
         };
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.dns_resolver(crate::system_dns::resolver());
+        }
         if config.relay_only {
             builder = builder.clear_ip_transports();
         } else if let Some(addr) = config.bind_addr {

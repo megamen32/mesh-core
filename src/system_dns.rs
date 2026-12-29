@@ -1,9 +1,9 @@
 //! Names of relays looked up by the operating system itself.
 //!
-//! iroh reads the nameservers from `/etc/resolv.conf`. On macOS that file cannot
-//! name a port, so with a VPN whose nameserver listens on another port (for
-//! example 127.0.0.1:28153) it points at a dead address, no relay is ever found,
-//! and two machines behind NAT never meet. `getaddrinfo` asks the real resolver.
+//! On macOS iroh takes the nameserver addresses from SystemConfiguration, but not
+//! their port, and asks port 53. With a VPN whose nameserver listens on another
+//! port (for example 127.0.0.1:28153) nobody answers, no relay is found, and two
+//! machines behind NAT never meet. `getaddrinfo` asks the real resolver.
 use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
 use std::{
     future::Future,
@@ -58,19 +58,22 @@ fn answer<T: Send + 'static>(found: Vec<T>) -> Result<BoxIter<T>, DnsError> {
     Ok(Box::new(found.into_iter()))
 }
 
-async fn ask(host: String) -> Vec<IpAddr> {
+async fn ask(host: String) -> Result<Vec<IpAddr>, DnsError> {
     tokio::net::lookup_host((host.trim_end_matches('.'), 0))
         .await
         .map(|found| found.map(|addr| addr.ip()).collect())
-        .unwrap_or_default()
+        .map_err(|error| DnsError::Resolve {
+            source: error.into(),
+            meta: Default::default(),
+        })
 }
 
 impl Resolver for SystemDns {
     fn lookup_ipv4(&self, host: String) -> Lookup<Ipv4Addr> {
-        Box::pin(async { answer(ipv4(ask(host).await)) })
+        Box::pin(async { answer(ipv4(ask(host).await?)) })
     }
     fn lookup_ipv6(&self, host: String) -> Lookup<Ipv6Addr> {
-        Box::pin(async { answer(ipv6(ask(host).await)) })
+        Box::pin(async { answer(ipv6(ask(host).await?)) })
     }
     fn lookup_txt(&self, host: String) -> Lookup<TxtRecordData> {
         let txt = self.txt.clone();
@@ -116,6 +119,12 @@ mod tests {
             .await
             .unwrap();
         assert!(found.into_iter().any(|ip| ip.is_loopback()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_keeps_its_cause() {
+        let failed = ask("a host name with spaces".into()).await;
+        assert!(matches!(failed, Err(DnsError::Resolve { .. })));
     }
 
     #[tokio::test]
