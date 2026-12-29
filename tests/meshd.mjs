@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -194,16 +195,21 @@ try {
   const stranger = 'const { MeshCoreClient } = await import(process.argv[1]); console.log((await new MeshCoreClient(process.argv[2]).ready(60000, 120000)).restarts)';
   assert.equal(execFileSync(process.execPath,['--input-type=module','-e',stranger,new URL('../bindings/node/client.mjs',import.meta.url).href,join(paths[0],'core.sock')],{encoding:'utf8'}).trim(), 'false');
   await Promise.all(children.map(async child => { const stopped = once(child,'exit'); child.kill(); await stopped; }));
-  await Promise.all([['busy','SIGABRT'],['stopped','SIGKILL']].map(async ([how, expected], i) => {
-    await rm(join(paths[i],'core.sock'),{force:true});
-    const service = spawn(process.execPath,[new URL('hanging-service.mjs',import.meta.url).pathname,join(paths[i],'config'),join(paths[i],'core.sock'),how],{stdio:['ignore','inherit','inherit']});
-    const guard = setTimer(() => service.kill("SIGTERM"), 60000);
-    const [, signal] = await once(service,'exit');
+  const hang = async (i, how, expected) => {
+    const socket = join(paths[i],'core.sock');
+    const service = spawn(process.execPath,[new URL('hanging-service.mjs',import.meta.url).pathname,join(paths[i],'config'),socket,how],{stdio:['ignore','inherit','inherit']});
+    let late = false;
+    const guard = setTimer(() => { late = true; service.kill('SIGKILL'); }, 60000);
+    const ended = await once(service,'exit');
     clearTimeout(guard);
-    assert.equal(signal, expected, `a ${how} service`);
-    for (let n=0;n<30 && await clients[i].status();n++) await sleep(100);
+    assert(!late, `the ${how} service was never ended`);
+    assert.deepEqual(ended, expected, `a ${how} service`);
+    for (let n=0;n<50 && existsSync(socket);n++) await sleep(100);
+    assert(!existsSync(socket), 'the daemon left its socket in the way of the next one');
     assert.equal(await clients[i].status(), null, 'the daemon outlived its service');
-  }));
+  };
+  await Promise.all(paths.slice(0,2).map(path => rm(join(path,'core.sock'),{force:true})));
+  await Promise.all([hang(0,'busy',[null,'SIGABRT']).then(() => hang(0,'silent',[0,null])), hang(1,'stopped',[null,'SIGKILL'])]);
   console.log('PASS hanging service is ended, with its stacks if it can still write them');
   console.log('PASS signed roster, owner, peers, fresh loads, normalize, named RPC replay and absent daemon');
 } finally {

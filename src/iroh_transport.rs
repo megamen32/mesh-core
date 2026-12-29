@@ -257,6 +257,19 @@ fn load_key(path: &Path) -> Result<SecretKey> {
     }
 }
 
+/// Until when this node asks not to hold a role, and until when the service
+/// behind it vouched for itself.
+#[derive(Default)]
+struct Duty { withdrawn_until: std::sync::Mutex<Option<Instant>>, ready_until: std::sync::Mutex<Option<Instant>> }
+
+impl Duty {
+    fn withdrawn(&self) -> bool {
+        let now = Instant::now();
+        self.withdrawn_until.lock().unwrap().is_some_and(|until| now < until)
+            || self.ready_until.lock().unwrap().is_some_and(|until| now >= until)
+    }
+}
+
 pub struct MeshTransport {
     pub relay_usage: crate::relay_usage::RelayUsageSink,
     endpoint: Endpoint,
@@ -266,8 +279,7 @@ pub struct MeshTransport {
     #[cfg(unix)]
     pub(crate) service_connections: crate::service_stream::Connections,
     status: watch::Sender<Status>,
-    withdrawn_until: std::sync::Mutex<Option<Instant>>,
-    ready_until: std::sync::Mutex<Option<Instant>>,
+    duty: std::sync::Arc<Duty>,
     started: Instant,
     pub load_gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     pub executors: std::sync::Arc<crate::container::Executors>,
@@ -416,6 +428,7 @@ impl MeshTransport {
             });
         }
         ensure!(config.max_request_bytes > 0 && config.max_request_bytes <= (usize::MAX-65536)/4, "invalid request limit");
+        let duty = std::sync::Arc::<Duty>::default();
         let accept = tokio::spawn(accept_loop(
             endpoint.clone(),
             live.clone(),
@@ -424,6 +437,7 @@ impl MeshTransport {
             config.max_request_bytes,
             load_gossip.clone(),
             rx,
+            duty.clone(),
             started,
             executors.clone(),
             std::sync::Arc::new(crate::named_service::Services::new(
@@ -444,8 +458,7 @@ impl MeshTransport {
             #[cfg(unix)]
             service_connections: Default::default(),
             status,
-            withdrawn_until: Default::default(),
-            ready_until: Default::default(),
+            duty,
             started,
             policy,
             active_relay,
@@ -568,7 +581,7 @@ impl MeshTransport {
                 version: 1,
                 uptime_s: self.started.elapsed().as_secs(),
                 reachable_count: None,
-                withdrawn: Some(self.withdrawn()),
+                withdrawn: Some(self.duty.withdrawn()),
                 load: sampler.sample(),
             };
             let mut owners = BTreeMap::new();
@@ -660,22 +673,14 @@ impl MeshTransport {
     /// service behind it cannot do the work. Peers learn it from their next
     /// probe. A later call replaces the period; zero ends it.
     pub fn withdraw(&self, period: Duration) {
-        *self.withdrawn_until.lock().unwrap() = Instant::now().checked_add(period);
-        self.status.send_modify(|s| s.withdrawn = Some(self.withdrawn()));
+        *self.duty.withdrawn_until.lock().unwrap() = Instant::now().checked_add(period);
     }
 
     /// The service behind this node vouches for itself for `period`. A service
     /// that hangs cannot call `withdraw`, so its silence counts as one, until it
     /// calls again. A node whose service never called is not watched.
     pub fn ready(&self, period: Duration) {
-        *self.ready_until.lock().unwrap() = Instant::now().checked_add(period);
-        self.status.send_modify(|s| s.withdrawn = Some(self.withdrawn()));
-    }
-
-    fn withdrawn(&self) -> bool {
-        let now = Instant::now();
-        self.withdrawn_until.lock().unwrap().is_some_and(|until| now < until)
-            || self.ready_until.lock().unwrap().is_some_and(|until| now >= until)
+        *self.duty.ready_until.lock().unwrap() = Instant::now().checked_add(period);
     }
 
     pub fn writer_allowed(&self, peer: EndpointId) -> bool {
@@ -1007,6 +1012,7 @@ async fn accept_loop(
     max_request_bytes: usize,
     gossip: std::sync::Arc<crate::load_gossip::LoadGossip>,
     status: watch::Receiver<Status>,
+    duty: std::sync::Arc<Duty>,
     started: Instant,
     executors: std::sync::Arc<crate::container::Executors>,
     services: std::sync::Arc<crate::named_service::Services>,
@@ -1023,6 +1029,7 @@ async fn accept_loop(
         let task_peers = task_peers.clone();
         let gossip = gossip.clone();
         let status = status.clone();
+        let duty = duty.clone();
         let services = services.clone();
         let executors = executors.clone();
         #[cfg(unix)]
@@ -1059,6 +1066,8 @@ async fn accept_loop(
                 let stream_services = stream_services.clone();
                 let mut snapshot = *status.borrow();
                 snapshot.uptime_s = started.elapsed().as_secs();
+                // Both periods end without a call, also on a node that runs no elections.
+                snapshot.withdrawn = Some(duty.withdrawn());
                 tokio::spawn(async move {
                     let operation = async move {
                     let mut frame = [0; 9];
@@ -1318,5 +1327,27 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[tokio::test]
+    async fn silence_shows_in_replies_of_a_node_without_elections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = |name: &str, peers| Config {
+            key_path: Some(dir.path().join(name)), bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            use_n0_public_relays: false, peers, ..Default::default()
+        };
+        let asker = load_key(&dir.path().join("asker"))?;
+        let node = MeshTransport::start(config("node", vec![Peer { node_id: asker.public(), addresses: vec![], relay_url: None }])).await?;
+        let peer = MeshTransport::start(config("asker", vec![Peer { node_id: node.node_id(), addresses: node.bound_sockets(), relay_url: None }])).await?;
+        let conn = peer.connect(node.node_id(), &[]).await?;
+        let withdrawn = async || Ok::<_, anyhow::Error>(echo(&conn).await?.status.context("no status")?.withdrawn);
+        assert_eq!(withdrawn().await?, Some(false));
+        node.ready(Duration::from_millis(300));
+        assert_eq!(withdrawn().await?, Some(false));
+        sleep(Duration::from_millis(400)).await;
+        assert_eq!(withdrawn().await?, Some(true));
+        node.ready(Duration::from_secs(60));
+        assert_eq!(withdrawn().await?, Some(false));
+        Ok(())
     }
 }

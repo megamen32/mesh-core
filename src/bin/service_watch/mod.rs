@@ -1,7 +1,7 @@
 //! Ends a service that hangs as a whole, so that its manager starts it again.
 //! Only the process that started this daemon is ever ended, and only after it
-//! asked for that itself: a process number cannot pass to a stranger while the
-//! kernel still names it as our parent.
+//! asked for that itself. Its number is compared with our parent's right before
+//! each signal: while the kernel names it as our parent, no stranger has it.
 use serde::Deserialize;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -26,7 +26,9 @@ pub fn request(body: &[u8]) -> Option<(Duration, Option<Duration>)> {
 
 /// Tells whether the caller will be restarted when it falls silent.
 pub fn watch(caller: Option<i32>, restart_after: Option<Duration>) -> bool {
-    let watched = caller.zip(restart_after).filter(|(pid, _)| *pid == parent());
+    // Somebody else's call says nothing about the watched process.
+    if caller != Some(parent()) { return false; }
+    let watched = caller.zip(restart_after);
     *DEADLINE.lock().unwrap() = watched.and_then(|(pid, after)| Some((pid, Instant::now().checked_add(after)?)));
     if watched.is_some() {
         // A thread of its own: the daemon's runtime has other work to do.
@@ -38,25 +40,36 @@ pub fn watch(caller: Option<i32>, restart_after: Option<Duration>) -> bool {
 fn guard() {
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let due = DEADLINE.lock().unwrap().filter(|(_, at)| Instant::now() >= *at);
-        let Some((pid, _)) = due else { continue };
+        let Some(pid) = overdue() else { continue };
         eprintln!("mesh: the service that started this daemon (pid {pid}) went silent and is being restarted");
-        end(pid);
-        std::process::exit(1); // the restarted service starts a daemon of its own
+        if !end(pid) { continue; }
+        // The restarted service starts a daemon of its own. Leave in order, so that
+        // no socket stays in its way; a daemon that hangs too just ends.
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM); }
+        std::thread::sleep(LAST_WORDS);
+        std::process::exit(1);
     }
 }
 
+/// The watched process, once it has been silent for too long.
+fn overdue() -> Option<i32> {
+    DEADLINE.lock().unwrap().filter(|(_, at)| Instant::now() >= *at).map(|(pid, _)| pid)
+}
+
 /// SIGABRT lets a program that still runs report its stacks; SIGKILL ends one
-/// that does not.
-fn end(pid: i32) {
+/// that does not. Tells whether the process is gone: one that survives SIGABRT
+/// and calls again works after all.
+fn end(pid: i32) -> bool {
     for signal in [libc::SIGABRT, libc::SIGKILL] {
-        if parent() != pid { return; }
+        if parent() != pid { return true; }
+        if overdue().is_none() { return false; }
         unsafe { libc::kill(pid, signal); }
         let until = Instant::now() + LAST_WORDS;
         while parent() == pid && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    parent() != pid
 }
 
 fn parent() -> i32 { unsafe { libc::getppid() } }
@@ -83,6 +96,8 @@ mod tests {
         assert!(!watch(Some(parent()), None));
         assert!(DEADLINE.lock().unwrap().is_none());
         assert!(watch(Some(parent()), Some(Duration::from_secs(3600))));
+        assert!(!watch(Some(std::process::id() as i32), None));
+        assert!(DEADLINE.lock().unwrap().is_some(), "somebody else's call ended the watch");
         assert!(!watch(Some(parent()), None), "a call without the period ends the watch");
     }
 }
