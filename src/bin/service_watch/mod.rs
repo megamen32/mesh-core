@@ -81,7 +81,11 @@ fn guard() {
             continue;
         }
         eprintln!("mesh: the service that started this daemon (pid {pid}) went silent and is being restarted");
-        if !end(due) { continue; }
+        if !end(due) {
+            // It works after all, so there was no restart.
+            if let Some(note) = LAST_RESTART.get() { let _ = std::fs::remove_file(note); }
+            continue;
+        }
         // The restarted service starts a daemon of its own. Leave in order, so that
         // no socket stays in its way; a daemon that hangs too just ends.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM); }

@@ -209,8 +209,14 @@ try {
     assert.equal(await clients[i].status(), null, 'the daemon outlived its service');
   };
   await Promise.all(paths.slice(0,2).map(path => rm(join(path,'core.sock'),{force:true})));
-  await Promise.all([hang(0,'busy',[null,'SIGABRT']).then(() => hang(0,'silent',[0,null])), hang(1,'stopped',[null,'SIGKILL'])]);
-  console.log('PASS hanging service is ended, with its stacks if it can still write them');
+  // One that only paused was not restarted, so it does not count; the restart after it does, for the next hour.
+  const once_an_hour = async () => {
+    await hang(0,'silent',[0,null]);
+    await hang(0,'busy',[null,'SIGABRT']);
+    await hang(0,'silent',[1,null]);
+  };
+  await Promise.all([once_an_hour(), hang(1,'stopped',[null,'SIGKILL'])]);
+  console.log('PASS hanging service is ended once an hour, with its stacks if it can still write them');
   console.log('PASS signed roster, owner, peers, fresh loads, normalize, named RPC replay and absent daemon');
 } finally {
   await Promise.all(children.map(async child => {
