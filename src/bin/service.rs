@@ -119,6 +119,18 @@ struct PlaceRequest {
 }
 
 struct OwnedSocket { path: PathBuf, dev: u64, inode: u64, uid: u32 }
+/// A connect answer means a live peer keeps the socket; a refusal means a
+/// leftover from an unclean stop. A path that changed identity between the
+/// probe and the removal was claimed meanwhile and must not be unlinked.
+fn stale_socket(connect: Result<(), std::io::ErrorKind>, probed: (u64,u64,u32), found: Option<(u64,u64,u32)>) -> StaleSocket {
+    match connect {
+        Ok(()) => StaleSocket::Live,
+        Err(_) if found.map_or(true, |now| now == probed) => StaleSocket::Remove,
+        Err(_) => StaleSocket::Keep,
+    }
+}
+#[derive(PartialEq, Debug)]
+enum StaleSocket { Live, Remove, Keep }
 fn allowed_peer(owner: u32, peer: u32) -> bool { peer == owner || peer == 0 }
 impl Drop for OwnedSocket {
     fn drop(&mut self) {
@@ -836,8 +848,18 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
     if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 || parent.canonicalize()? != parent {
         return Err(anyhow!("canonical private directory required"));
     }
-    // Refuse any existing socket/file; never adopt or unlink another generation.
-    if std::fs::symlink_metadata(&socket).is_ok() { return Err(anyhow!("socket already exists")); }
+    // A socket nobody answers is a leftover from an unclean stop: remove it and
+    // bind. An answered socket is a live peer; never adopt or unlink it.
+    if let Ok(meta) = std::fs::symlink_metadata(&socket) {
+        let probed = (meta.dev(), meta.ino(), meta.uid());
+        let connect = std::os::unix::net::UnixStream::connect(&socket).map(|_| ()).map_err(|e| e.kind());
+        let found = std::fs::symlink_metadata(&socket).ok().map(|m| (m.dev(), m.ino(), m.uid()));
+        match stale_socket(connect, probed, found) {
+            StaleSocket::Live => return Err(anyhow!("socket already exists: another daemon is serving this socket")),
+            StaleSocket::Keep => return Err(anyhow!("socket already exists: replaced while recovering")),
+            StaleSocket::Remove => { let _ = std::fs::remove_file(&socket); }
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
         let view = Arc::new(Mutex::new(Value::Null));
@@ -925,6 +947,16 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_socket_verdict_follows_the_probe_and_the_recheck() {
+        let probed = (1u64, 2u64, 1000u32);
+        use std::io::ErrorKind;
+        assert_eq!(stale_socket(Ok(()), probed, Some(probed)), StaleSocket::Live);
+        assert_eq!(stale_socket(Err(ErrorKind::ConnectionRefused), probed, Some(probed)), StaleSocket::Remove);
+        assert_eq!(stale_socket(Err(ErrorKind::ConnectionRefused), probed, Some((3u64, 4u64, 1000u32))), StaleSocket::Keep);
+        assert_eq!(stale_socket(Err(ErrorKind::ConnectionRefused), probed, None), StaleSocket::Remove);
+        assert_eq!(stale_socket(Err(ErrorKind::PermissionDenied), probed, Some(probed)), StaleSocket::Remove);
+    }
     #[tokio::test]
     async fn scheduler_requires_fresh_capability_for_embeddings() -> anyhow::Result<()> {
         use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
