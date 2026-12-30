@@ -103,7 +103,7 @@ fn a_leftover_socket_is_removed_and_a_fresh_daemon_serves() {
 fn a_second_daemon_beside_a_running_one_still_refuses() {
     let (_dir, root) = private_root();
     let (mut first, socket) = start(&root);
-    wait_until_serving(&socket, &mut first);
+    wait_until_serving(&socket, &mut first.0);
     let (mut second, _) = start(&root);
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
