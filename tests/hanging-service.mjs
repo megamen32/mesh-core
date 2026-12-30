@@ -13,6 +13,7 @@ console.log('watched');
 if (how === 'stopped') process.kill(process.pid, 'SIGSTOP');
 if (how === 'silent') {
   // It only paused, so the first signal wakes it and it vouches for itself again.
+  // Exit code 1 says that no signal came.
   let woken = false;
   process.on('SIGABRT', async () => { woken = true; await client.ready(500, 60000); });
   await sleep(14000);

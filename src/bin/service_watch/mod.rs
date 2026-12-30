@@ -3,15 +3,26 @@
 //! asked for that itself. Its number is compared with our parent's right before
 //! each signal: while the kernel names it as our parent, no stranger has it.
 use serde::Deserialize;
-use std::sync::{Mutex, Once};
-use std::time::{Duration, Instant};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Once, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_SILENCE_MS: u64 = 3_600_000;
 /// How long the stopped service may write down where it hung.
 const LAST_WORDS: Duration = Duration::from_secs(10);
+/// A service that hangs again so soon is not helped by one more restart.
+const BETWEEN_RESTARTS: Duration = Duration::from_secs(3600);
 
 static DEADLINE: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
 static WATCHING: Once = Once::new();
+static LAST_RESTART: OnceLock<PathBuf> = OnceLock::new();
+
+/// Names the file whose age is that of the last restart. This daemon ends with
+/// the service, so its own memory would not do.
+pub fn remember_restarts_beside(socket: &Path) {
+    let _ = LAST_RESTART.set(socket.with_extension("restarted"));
+}
 
 /// How long the service vouches for itself, and after how much silence it wants
 /// to be restarted.
@@ -37,13 +48,44 @@ pub fn watch(caller: Option<i32>, restart_after: Option<Duration>) -> bool {
     watched.is_some()
 }
 
+/// Allows a restart and notes it, unless there was one within the hour.
+fn may_restart(note: &Path) -> bool {
+    match std::fs::metadata(note).and_then(|file| file.modified()) {
+        Ok(at) => match SystemTime::now().duration_since(at) {
+            Ok(age) if age < BETWEEN_RESTARTS => return false,
+            Ok(_) => {}
+            // The clock went back. Count the hour from now, not from that future.
+            Err(_) => {
+                let _ = std::fs::write(note, "restarted\n");
+                return false;
+            }
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    std::fs::write(note, "restarted\n").is_ok()
+}
+
 fn guard() {
+    let mut refused = None;
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let Some(due) = overdue() else { continue };
         let pid = due.0;
+        if !LAST_RESTART.get().is_some_and(|note| may_restart(note)) {
+            if refused != Some(due) {
+                eprintln!("mesh: the service that started this daemon (pid {pid}) went silent; it was restarted within the hour, or that cannot be noted, so it is left alone");
+                refused = Some(due);
+            }
+            std::thread::sleep(Duration::from_secs(30));
+            continue;
+        }
         eprintln!("mesh: the service that started this daemon (pid {pid}) went silent and is being restarted");
-        if !end(due) { continue; }
+        if !end(due) {
+            // It works after all, so there was no restart.
+            if let Some(note) = LAST_RESTART.get() { let _ = std::fs::remove_file(note); }
+            continue;
+        }
         // The restarted service starts a daemon of its own. Leave in order, so that
         // no socket stays in its way; a daemon that hangs too just ends.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM); }
@@ -90,6 +132,23 @@ mod tests {
             r#"{"for_ms":1,"restart_after_ms":3600001}"#, r#"{"for_ms":1,"pid":7}"#] {
             assert_eq!(request(bad.as_bytes()), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_service_is_restarted_once_an_hour() {
+        let directory = tempfile::tempdir().unwrap();
+        let note = directory.path().join("core.restarted");
+        let at = |time| std::fs::File::options().write(true).open(&note).unwrap().set_modified(time).unwrap();
+        assert!(may_restart(&note), "the first restart");
+        assert!(!may_restart(&note), "another one at once");
+        at(SystemTime::now() - BETWEEN_RESTARTS + Duration::from_secs(60));
+        assert!(!may_restart(&note), "within the hour");
+        at(SystemTime::now() - BETWEEN_RESTARTS);
+        assert!(may_restart(&note), "an hour later");
+        at(SystemTime::now() + Duration::from_secs(86_400));
+        assert!(!may_restart(&note), "the clock went back a day");
+        assert!(std::fs::metadata(&note).unwrap().modified().unwrap() <= SystemTime::now(), "the hour counts from now");
+        assert!(!may_restart(&directory.path().join("missing/core.restarted")), "a restart that cannot be noted");
     }
 
     #[test]
