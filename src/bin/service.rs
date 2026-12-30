@@ -868,6 +868,7 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
             None => None,
         });
         let listener = UnixListener::bind(&socket).context("bind private core socket")?;
+        service_watch::remember_restarts_beside(&socket);
         let owned = std::fs::symlink_metadata(&socket)?;
         let generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
