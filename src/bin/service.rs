@@ -119,18 +119,59 @@ struct PlaceRequest {
 }
 
 struct OwnedSocket { path: PathBuf, dev: u64, inode: u64, uid: u32 }
-/// A connect answer means a live peer keeps the socket; a refusal means a
-/// leftover from an unclean stop. A path that changed identity between the
-/// probe and the removal was claimed meanwhile and must not be unlinked.
-fn stale_socket(connect: Result<(), std::io::ErrorKind>, probed: (u64,u64,u32), found: Option<(u64,u64,u32)>) -> StaleSocket {
-    match connect {
-        Ok(()) => StaleSocket::Live,
-        Err(_) if found.map_or(true, |now| now == probed) => StaleSocket::Remove,
-        Err(_) => StaleSocket::Keep,
+#[derive(Debug, PartialEq, Eq)]
+enum ExistingSocket {
+    Live,
+    Remove,
+    Keep,
+}
+
+fn existing_socket(probe: Result<(), std::io::ErrorKind>, same_socket: bool) -> ExistingSocket {
+    match probe {
+        Ok(()) => ExistingSocket::Live,
+        Err(std::io::ErrorKind::ConnectionRefused) if same_socket => ExistingSocket::Remove,
+        Err(_) => ExistingSocket::Keep,
     }
 }
-#[derive(PartialEq, Debug)]
-enum StaleSocket { Live, Remove, Keep }
+
+fn bind_core_socket(path: &std::path::Path, parent: &std::path::Path) -> Result<UnixListener> {
+    use std::{io::ErrorKind, os::fd::AsRawFd};
+
+    // Serialize the probe, unlink and bind among starters without leaving a lock
+    // file behind. Drop the claim once a connect can see our new listener.
+    let directory = std::fs::File::open(parent)?;
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("claim core socket directory");
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(old) => {
+            anyhow::ensure!(old.file_type().is_socket(), "socket already exists: not a Unix socket");
+            let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+            // A full accept backlog must neither block startup nor authorize unlink.
+            probe.set_nonblocking(true)?;
+            let address = socket2::SockAddr::unix(path)?;
+            let connected = probe.connect(&address);
+            let same_socket = match std::fs::symlink_metadata(path) {
+                Ok(now) => now.file_type().is_socket()
+                    && (now.dev(), now.ino(), now.uid()) == (old.dev(), old.ino(), old.uid()),
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) => return Err(error).context("recheck core socket"),
+            };
+            match existing_socket(connected.as_ref().map_err(|error| error.kind()).copied(), same_socket) {
+                ExistingSocket::Live => anyhow::bail!("socket already exists: another daemon is serving this socket"),
+                ExistingSocket::Remove => std::fs::remove_file(path).context("remove stale core socket")?,
+                ExistingSocket::Keep => anyhow::bail!(
+                    "socket already exists: refusing to remove core socket ({})",
+                    connected.unwrap_err()
+                ),
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect core socket"),
+    }
+    UnixListener::bind(path).context("bind private core socket")
+}
+
 fn allowed_peer(owner: u32, peer: u32) -> bool { peer == owner || peer == 0 }
 impl Drop for OwnedSocket {
     fn drop(&mut self) {
@@ -848,20 +889,13 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
     if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 || parent.canonicalize()? != parent {
         return Err(anyhow!("canonical private directory required"));
     }
-    // A socket nobody answers is a leftover from an unclean stop: remove it and
-    // bind. An answered socket is a live peer; never adopt or unlink it.
-    if let Ok(meta) = std::fs::symlink_metadata(&socket) {
-        let probed = (meta.dev(), meta.ino(), meta.uid());
-        let connect = std::os::unix::net::UnixStream::connect(&socket).map(|_| ()).map_err(|e| e.kind());
-        let found = std::fs::symlink_metadata(&socket).ok().map(|m| (m.dev(), m.ino(), m.uid()));
-        match stale_socket(connect, probed, found) {
-            StaleSocket::Live => return Err(anyhow!("socket already exists: another daemon is serving this socket")),
-            StaleSocket::Keep => return Err(anyhow!("socket already exists: replaced while recovering")),
-            StaleSocket::Remove => { let _ = std::fs::remove_file(&socket); }
-        }
-    }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
+        let listener = bind_core_socket(&socket, parent)?;
+        let owned = std::fs::symlink_metadata(&socket)?;
+        let generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
         let view = Arc::new(Mutex::new(Value::Null));
         let limit = mesh.as_ref().map_or(mesh_core::service_stream::MAX_STREAMS, |m| m.max_streams);
         anyhow::ensure!((1..=mesh_core::service_stream::MAX_STREAMS).contains(&limit), "invalid max_streams");
@@ -889,12 +923,7 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
             }
             None => None,
         });
-        let listener = UnixListener::bind(&socket).context("bind private core socket")?;
         service_watch::remember_restarts_beside(&socket);
-        let owned = std::fs::symlink_metadata(&socket)?;
-        let generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-        if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
         let slots = Arc::new(Semaphore::new(8));
         let sends = Sends::default();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -949,14 +978,18 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
 mod tests {
     use super::*;
     #[test]
-    fn stale_socket_verdict_follows_the_probe_and_the_recheck() {
-        let probed = (1u64, 2u64, 1000u32);
-        use std::io::ErrorKind;
-        assert_eq!(stale_socket(Ok(()), probed, Some(probed)), StaleSocket::Live);
-        assert_eq!(stale_socket(Err(ErrorKind::ConnectionRefused), probed, Some(probed)), StaleSocket::Remove);
-        assert_eq!(stale_socket(Err(ErrorKind::ConnectionRefused), probed, Some((3u64, 4u64, 1000u32))), StaleSocket::Keep);
-        assert_eq!(stale_socket(Err(ErrorKind::ConnectionRefused), probed, None), StaleSocket::Remove);
-        assert_eq!(stale_socket(Err(ErrorKind::PermissionDenied), probed, Some(probed)), StaleSocket::Remove);
+    fn only_a_refused_connection_to_the_same_socket_authorizes_removal() {
+        use std::io::ErrorKind::*;
+        for (probe, same, expected) in [
+            (Ok(()), true, ExistingSocket::Live),
+            (Err(ConnectionRefused), true, ExistingSocket::Remove),
+            (Err(ConnectionRefused), false, ExistingSocket::Keep),
+            (Err(PermissionDenied), true, ExistingSocket::Keep),
+            (Err(NotFound), true, ExistingSocket::Keep),
+            (Err(WouldBlock), true, ExistingSocket::Keep),
+        ] {
+            assert_eq!(existing_socket(probe, same), expected, "{probe:?}, same={same}");
+        }
     }
     #[tokio::test]
     async fn scheduler_requires_fresh_capability_for_embeddings() -> anyhow::Result<()> {
