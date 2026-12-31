@@ -1,14 +1,8 @@
 #![cfg(all(unix, feature = "service"))]
 
-//! A socket left behind by an unclean stop must not wedge the daemon in a
-//! restart loop: startup removes a socket nobody answers and refuses beside a
-//! daemon that answers. Covers the startup path shared by `meshd` and
-//! `mesh-core-service`.
-
-use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,103 +15,127 @@ impl Drop for Daemon {
     }
 }
 
-/// A socket file with no listener behind it, as a `kill -9` of meshd leaves.
-fn leftover(socket: &Path) {
-    drop(std::os::unix::net::UnixListener::bind(socket).unwrap());
-    let refused = UnixStream::connect(socket).unwrap_err();
-    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+fn cli(binary: &str, args: &[&str]) -> String {
+    let output = Command::new(binary).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-fn private_root() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    (dir, root)
-}
-
-fn start(root: &Path) -> (Daemon, PathBuf) {
+fn configure(root: &Path) {
+    let roster = env!("CARGO_BIN_EXE_mesh-roster");
+    let domain = root.join("domain.key");
+    let node = root.join("node.key");
+    let draft = root.join("draft.json");
+    let signed = root.join("signed.json");
+    let public = cli(roster, &["keygen", "--key", domain.to_str().unwrap()]);
+    let node_id = cli(roster, &["keygen", "--key", node.to_str().unwrap()]);
+    let contents = serde_json::json!({
+        "domain_id": "local-test",
+        "version": 1,
+        "issued_at_hlc": {"physical_ms": 1, "logical": 0},
+        "ordered_roles": ["control plane"],
+        "nodes": [{"node_id": node_id, "name": "local", "priority": 0, "roles": ["candidate"]}]
+    });
+    std::fs::write(&draft, contents.to_string()).unwrap();
+    std::fs::write(
+        &signed,
+        cli(roster, &["sign", draft.to_str().unwrap(), "--key", domain.to_str().unwrap()]),
+    )
+    .unwrap();
     let socket = root.join("core.sock");
-    let config = root.join("core.json");
-    std::fs::write(&config, b"{}").unwrap();
-    let daemon = Daemon(
-        Command::new(env!("CARGO_BIN_EXE_mesh-core-service"))
-            .args(["--socket", socket.to_str().unwrap(), "--config", config.to_str().unwrap()])
+    let config = cli(
+        env!("CARGO_BIN_EXE_meshd"),
+        &[
+            "init-config",
+            signed.to_str().unwrap(),
+            &public,
+            socket.to_str().unwrap(),
+            root.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(
+        root.join("meshd.toml"),
+        format!(
+            "bind_addr = \"127.0.0.1:0\"\n{}\n",
+            config.replace("use_n0_public_relays = true", "use_n0_public_relays = false")
+        ),
+    )
+    .unwrap();
+}
+
+fn start(root: &Path) -> Daemon {
+    Daemon(
+        Command::new(env!("CARGO_BIN_EXE_meshd"))
+            .arg("--config")
+            .arg(root.join("meshd.toml"))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
-    );
-    (daemon, socket)
+    )
 }
 
-/// Plain HTTP/1.1 over the private socket, the way local clients ask meshd.
-fn get(socket: &Path, path: &str) -> Option<String> {
-    let mut stream = UnixStream::connect(socket).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    let head = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
-    stream.write_all(head.as_bytes()).ok()?;
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).ok()?;
-    Some(String::from_utf8_lossy(&answer).into_owned())
+fn peers(socket: &Path) -> io::Result<String> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(b"GET /v1/peers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    Ok(answer)
 }
 
-/// The daemon's stderr once it has exited, for naming the failure.
-fn last_words(daemon: &mut Child) -> String {
-    let _ = daemon.wait();
+fn exited_stderr(child: &mut Child) -> String {
     let mut stderr = String::new();
-    if let Some(pipe) = daemon.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut std::io::BufReader::new(pipe), &mut stderr);
-    }
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
     stderr
 }
 
-fn wait_until_serving(socket: &Path, daemon: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if let Some(answer) = get(socket, "/v1/peers") {
-            if answer.starts_with("HTTP/1.1 200") {
-                return;
-            }
-        } else if let Ok(None) = daemon.try_wait() {
-            // Still starting up.
-        } else {
+fn assert_serving(answer: &str) {
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains(r#""peers":[]"#), "{answer}");
+}
+
+#[test]
+fn meshd_recovers_a_leftover_socket_and_refuses_a_second_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    configure(&root);
+    let socket = root.join("core.sock");
+    drop(UnixListener::bind(&socket).unwrap());
+    assert_eq!(
+        UnixStream::connect(&socket).unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+
+    let mut first = start(&root);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = first.0.try_wait().unwrap() {
+            panic!("meshd exited with {status}: {}", exited_stderr(&mut first.0));
+        }
+        if let Ok(answer) = peers(&socket) {
+            assert_serving(&answer);
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(Instant::now() < deadline, "meshd never served {socket:?}");
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let stderr = last_words(daemon);
-    panic!("daemon never served {socket:?}: {stderr}");
-}
 
-#[test]
-fn a_leftover_socket_is_removed_and_a_fresh_daemon_serves() {
-    let (_dir, root) = private_root();
-    let socket = root.join("core.sock");
-    leftover(&socket);
-    let (mut daemon, socket) = start(&root);
-    wait_until_serving(&socket, &mut daemon.0);
-    let answer = get(&socket, "/v1/peers").unwrap();
-    assert!(answer.contains("\"peers\""), "{answer}");
-}
-
-#[test]
-fn a_second_daemon_beside_a_running_one_still_refuses() {
-    let (_dir, root) = private_root();
-    let (mut first, socket) = start(&root);
-    wait_until_serving(&socket, &mut first.0);
-    let (mut second, _) = start(&root);
+    let mut second = start(&root);
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
-        match second.0.try_wait().unwrap() {
-            Some(status) => break status,
-            None => {
-                assert!(Instant::now() < deadline, "second daemon ignored the live socket");
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        if let Some(status) = second.0.try_wait().unwrap() {
+            break status;
         }
+        assert!(Instant::now() < deadline, "second meshd ignored the live socket");
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let stderr = last_words(&mut second.0);
-    assert!(!status.success(), "second daemon started beside the first: {stderr}");
-    assert!(stderr.contains("socket already exists"), "{stderr}");
-    let answer = get(&socket, "/v1/peers").unwrap();
-    assert!(answer.starts_with("HTTP/1.1 200"), "first daemon lost its socket: {answer}");
+    let stderr = exited_stderr(&mut second.0);
+    assert!(!status.success(), "second meshd started: {stderr}");
+    assert!(stderr.contains("another daemon is serving"), "{stderr}");
+    assert_serving(&peers(&socket).unwrap());
 }
