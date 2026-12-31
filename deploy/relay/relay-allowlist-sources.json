@@ -1,0 +1,12 @@
+[
+  {
+    "name": "bezhands",
+    "pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+    "path": "/var/lib/relay-roster/inbox/bezhands.json"
+  },
+  {
+    "name": "fleet",
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "/var/lib/relay-roster/inbox/fleet.json"
+  }
+]

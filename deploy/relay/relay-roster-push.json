@@ -1,0 +1,8 @@
+{
+  "relay": "relay-roster@relay.example.com",
+  "identity": "/etc/relay-roster-push/id_ed25519",
+  "sources": [
+    { "name": "bezhands", "path": "/var/lib/ordered-mesh/roster.json" },
+    { "name": "fleet", "path": "/etc/meshd/signed.json" }
+  ]
+}

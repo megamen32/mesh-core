@@ -1,0 +1,12 @@
+[Unit]
+Description=Send changed signed rosters to the fleet iroh relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=relay-roster-push
+ExecStart=/usr/bin/python3 /opt/mesh/relay_allowlist.py push --config /etc/relay-roster-push.json --state /var/lib/relay-roster-push/state.json
+CPUWeight=20
+MemoryMax=64M
+TasksMax=16
