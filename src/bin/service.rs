@@ -135,14 +135,12 @@ fn existing_socket(probe: Result<(), std::io::ErrorKind>, same_socket: bool) -> 
 }
 
 fn bind_core_socket(path: &std::path::Path, parent: &std::path::Path) -> Result<UnixListener> {
-    use std::{io::ErrorKind, os::fd::AsRawFd};
+    use std::io::ErrorKind;
 
-    // Serialize the probe, unlink and bind among starters without leaving a lock
-    // file behind. Drop the claim once a connect can see our new listener.
+    // Different sockets in the same directory may start concurrently. Wait for
+    // the short probe/unlink/bind section, then release the lock after bind.
     let directory = std::fs::File::open(parent)?;
-    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("claim core socket directory");
-    }
+    directory.lock().context("claim core socket directory")?;
     match std::fs::symlink_metadata(path) {
         Ok(old) => {
             anyhow::ensure!(old.file_type().is_socket(), "socket already exists: not a Unix socket");
