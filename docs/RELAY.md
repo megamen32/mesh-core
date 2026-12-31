@@ -68,8 +68,9 @@ in the signed rosters, and it changes when a roster changes.
 A roster that is missing, broken or older than the one applied leaves the
 last good ids of its source in place. An empty union is never written, so
 the list is never empty and never "everyone". A relay that does not come
-back after the change gets its previous config. Each run that kept a source
-on old data exits non-zero and names the source in the journal.
+back after the change gets its previous config, and that allowlist is not
+tried again until the ids or the config around the list change. Each run that
+kept a source on old data exits non-zero and names the source in the journal.
 ### On the relay
 `mesh-roster` must read the rosters the publisher signs: a build older than
 the publisher's fails on a `mesh-roster/2` roster with `missing field

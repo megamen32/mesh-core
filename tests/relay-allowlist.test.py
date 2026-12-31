@@ -92,6 +92,15 @@ class Decisions(unittest.TestCase):
         self.assertEqual(out, bare + '\n' + self.mod.MANAGED + '\n[access]\nallowlist = [\n  "%s",\n]\n' % A)
         self.assertEqual(self.mod.allowlisted(bare), None)
 
+    def test_attempt_key_follows_the_ids_and_the_config_around_the_list(self):
+        key = self.mod.attempt_key
+        text = ('enable_relay = true\n\n[access]\nallowlist = [\n  "%s",\n]\n\n'
+                '[tls]\nhttps_bind_addr = "0.0.0.0:8443"\n') % A
+        same = key(text, [B])
+        self.assertEqual(key(text.replace(A, B), [B]), same)
+        self.assertNotEqual(key(text, [B, C]), same)
+        self.assertNotEqual(key(text.replace('8443', '9443'), [B]), same)
+
     def test_template_ships_closed(self):
         self.assertEqual(self.mod.allowlisted((ROOT / 'deploy/relay/iroh-relay.toml').read_text()), [])
 
@@ -193,6 +202,22 @@ class Runs(unittest.TestCase):
         result = self.sync()
         self.assertEqual((result.returncode, self.config.read_bytes()), (1, before))
         self.assertEqual(self.log('systemctl.log'), ['restart mesh-iroh-relay.service'] * 2)
+
+    def test_a_refused_allowlist_is_tried_again_only_when_ids_or_config_change(self):
+        self.list_sources(self.roster('hands', 'hands', [A]))
+        before = self.config.read_bytes()
+        (self.root / 'relay-dead').touch()
+        first, second = self.sync(), self.sync()
+        self.assertEqual((first.returncode, second.returncode), (1, 1))
+        self.assertEqual((self.config.read_bytes(), self.log('systemctl.log')),
+                         (before, ['restart mesh-iroh-relay.service'] * 2))
+        self.assertIn('not tried again', second.stderr)
+        self.list_sources(self.roster('hands', 'hands', [A, B], serial=2))
+        self.assertEqual(self.sync().returncode, 1)
+        self.assertEqual(self.log('systemctl.log'), ['restart mesh-iroh-relay.service'] * 4)
+        self.config.write_bytes(b'# another template\n' + before)
+        self.assertEqual(self.sync().returncode, 1)
+        self.assertEqual(self.log('systemctl.log'), ['restart mesh-iroh-relay.service'] * 6)
 
     def test_a_failed_restart_puts_the_previous_config_back(self):
         self.list_sources(self.roster('hands', 'hands', [A]))

@@ -15,7 +15,8 @@ Three commands, standard library only:
          the relay config and restarts the relay only when the list changed.
 
 A roster that is missing, broken or not newer than the one applied keeps the last good
-ids of its source. An empty union is never written.
+ids of its source. An empty union is never written. An allowlist the relay refused is not
+tried again until the ids or the config around the list change.
 
 The sources file is [{"name", "pubkey", "path"}]: the domain public key as 64 hex
 characters and the signed roster's path on this host. The push config is
@@ -106,6 +107,14 @@ def with_allowlist(text, ids):
     while body and not body[-1].strip():
         body.pop()
     return '\n'.join(lines[:span[0]] + block + [''] * (span[1] - span[0] - len(body)) + lines[span[1]:])
+
+
+def attempt_key(text, ids):
+    """What an apply would write: the ids and the config around the list, without the list itself."""
+    lines = text.split('\n')
+    span = section(text)
+    around = text if span is None else '\n'.join(lines[:span[0]] + lines[span[1]:])
+    return hashlib.sha256(json.dumps([sorted(ids), around]).encode()).hexdigest()
 
 
 def sources(data):
@@ -203,7 +212,8 @@ def apply(config, old, new):
 def sync(args):
     rosters = {source['name']: verified(args.mesh_roster, source)
                for source in sources(read(args.sources))}
-    state, ids, problems = decide(load_json(args.state, {}).get('sources', {}), rosters)
+    recorded = load_json(args.state, {})
+    state, ids, problems = decide(recorded.get('sources', {}), rosters)
     old = read(args.config)
     current = allowlisted(old.decode())
     for problem in problems:
@@ -211,9 +221,20 @@ def sync(args):
     if not ids:
         print('no verified roster: the allowlist stays as it is', file=sys.stderr)
         return 1
+    key = attempt_key(old.decode(), ids)
+    rejected = recorded.get('rejected') or {}
+    if current != ids and rejected.get('key') == key:
+        print('the relay refused this allowlist before (%s): it is not tried again until the ids or the config change'
+              % rejected.get('error'), file=sys.stderr)
+        return 1
+    try:
+        if current != ids:
+            apply(args.config, old, with_allowlist(old.decode(), ids).encode())
+    except (SystemExit, subprocess.SubprocessError) as error:
+        save_json(args.state, {'sources': state, 'rejected': {'key': key, 'error': str(error)}})
+        raise
     save_json(args.state, {'sources': state})
     if current != ids:
-        apply(args.config, old, with_allowlist(old.decode(), ids).encode())
         print('allowlist now has %d node ids' % len(ids))
     return int(bool(problems))
 
