@@ -9,7 +9,7 @@ pub mod jobs;
 pub mod progress_priors;
 #[cfg(unix)]
 pub mod lazy_jobs;
-#[cfg(feature = "service")]
+#[cfg(all(unix, feature = "service"))]
 pub mod gateway;
 #[cfg(all(unix, feature = "service"))]
 pub mod ollama;
