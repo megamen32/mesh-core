@@ -2,6 +2,8 @@
 //! Only the process that started this daemon is ever ended, and only after it
 //! asked for that itself. Its number is compared with our parent's right before
 //! each signal: while the kernel names it as our parent, no stranger has it.
+//! Windows names no parent: there it is the process whose open handle this
+//! daemon keeps, opened once and only when it is older than this daemon.
 use serde::Deserialize;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,12 +19,17 @@ const BETWEEN_RESTARTS: Duration = Duration::from_secs(3600);
 static DEADLINE: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
 static WATCHING: Once = Once::new();
 static LAST_RESTART: OnceLock<PathBuf> = OnceLock::new();
+/// Set when the service has been ended and the daemon must leave.
+static LEAVING: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Names the file whose age is that of the last restart. This daemon ends with
 /// the service, so its own memory would not do.
 pub fn remember_restarts_beside(socket: &Path) {
     let _ = LAST_RESTART.set(socket.with_extension("restarted"));
 }
+
+/// Resolves when the watch has ended the service and the daemon must leave.
+pub async fn leaving() { LEAVING.notified().await }
 
 /// How long the service vouches for itself, and after how much silence it wants
 /// to be restarted.
@@ -88,7 +95,7 @@ fn guard() {
         }
         // The restarted service starts a daemon of its own. Leave in order, so that
         // no socket stays in its way; a daemon that hangs too just ends.
-        unsafe { libc::kill(libc::getpid(), libc::SIGTERM); }
+        LEAVING.notify_one();
         std::thread::sleep(LAST_WORDS);
         std::process::exit(1);
     }
@@ -101,14 +108,15 @@ fn overdue() -> Option<(i32, Instant)> {
 
 /// SIGABRT lets a program that still runs report its stacks; SIGKILL ends one
 /// that does not. Tells whether the process is gone: one that survives SIGABRT
-/// and calls again works after all.
+/// and calls again works after all. Windows has no such signal and ends the
+/// process at once.
 fn end(due: (i32, Instant)) -> bool {
     let (pid, _) = due;
-    for signal in [libc::SIGABRT, libc::SIGKILL] {
+    for signal in SIGNALS {
         let renewed = overdue() != Some(due);
         if parent() != pid { return true; }
         if renewed { return false; }
-        unsafe { libc::kill(pid, signal); }
+        end_process(pid, signal);
         let until = Instant::now() + LAST_WORDS;
         while parent() == pid && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
@@ -117,7 +125,119 @@ fn end(due: (i32, Instant)) -> bool {
     parent() != pid
 }
 
+#[cfg(unix)]
+const SIGNALS: [i32; 2] = [libc::SIGABRT, libc::SIGKILL];
+
+#[cfg(unix)]
+fn end_process(pid: i32, signal: i32) { unsafe { libc::kill(pid, signal); } }
+
+#[cfg(unix)]
 fn parent() -> i32 { unsafe { libc::getppid() } }
+
+#[cfg(windows)]
+const SIGNALS: [u32; 1] = [1];
+
+#[cfg(windows)]
+fn end_process(pid: i32, code: u32) { windows::end(pid, code); }
+
+#[cfg(windows)]
+fn parent() -> i32 { windows::parent() }
+
+/// The parent of this daemon on Windows, where the system names none.
+#[cfg(windows)]
+mod windows {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    type Handle = *mut c_void;
+    const INVALID: isize = -1;
+    const SNAP_PROCESSES: u32 = 0x0000_0002;
+    const TERMINATE: u32 = 0x0001;
+    const QUERY_LIMITED: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    /// PROCESSENTRY32W
+    #[repr(C)]
+    struct ProcessEntry {
+        size: u32, usage: u32, pid: u32, heap: usize, module: u32, threads: u32, parent: u32, priority: i32, flags: u32, image: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+        fn GetCurrentProcessId() -> u32;
+        fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> Handle;
+        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
+        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, id: u32) -> Handle;
+        fn GetProcessTimes(process: Handle, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn TerminateProcess(process: Handle, code: u32) -> i32;
+        fn WaitForSingleObject(object: Handle, milliseconds: u32) -> u32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+
+    /// The process that started this daemon. Its open handle keeps the system
+    /// from giving its number to another process.
+    struct Parent { pid: u32, handle: Handle }
+
+    // SAFETY: a process handle may be waited on and used from any thread.
+    unsafe impl Send for Parent {}
+    unsafe impl Sync for Parent {}
+
+    static PARENT: OnceLock<Option<Parent>> = OnceLock::new();
+
+    fn born(process: Handle) -> Option<u64> {
+        let (mut creation, mut exit, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+        // SAFETY: the kernel writes one FILETIME into each of the four values.
+        let answered = unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
+        (answered != 0).then_some(creation)
+    }
+
+    fn open_parent() -> Option<Parent> {
+        // SAFETY: the snapshot is closed before this returns, `entry` is as large
+        // as it says, and the process handle stays open in `Parent`.
+        unsafe {
+            let own = GetCurrentProcessId();
+            let snapshot = CreateToolhelp32Snapshot(SNAP_PROCESSES, 0);
+            if snapshot.is_null() || snapshot as isize == INVALID { return None; }
+            let mut entry: ProcessEntry = std::mem::zeroed();
+            entry.size = std::mem::size_of::<ProcessEntry>() as u32;
+            let mut creator = None;
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                if entry.pid == own { creator = Some(entry.parent); break; }
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+            let pid = creator.filter(|pid| *pid != 0)?;
+            let handle = OpenProcess(TERMINATE | QUERY_LIMITED | SYNCHRONIZE, 0, pid);
+            if handle.is_null() { return None; }
+            // A number that now belongs to a process younger than this daemon never was its parent.
+            if !matches!((born(handle), born(GetCurrentProcess())), (Some(parent), Some(own)) if parent <= own) {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(Parent { pid, handle })
+        }
+    }
+
+    /// Our parent's number while it lives, none once it is gone.
+    pub fn parent() -> i32 {
+        match PARENT.get_or_init(open_parent) {
+            // SAFETY: the handle is open for the life of the daemon.
+            Some(parent) if unsafe { WaitForSingleObject(parent.handle, 0) } == WAIT_TIMEOUT => parent.pid as i32,
+            _ => 0,
+        }
+    }
+
+    pub fn end(pid: i32, code: u32) {
+        let Some(parent) = PARENT.get().and_then(Option::as_ref) else { return };
+        if parent.pid != pid as u32 { return; }
+        // SAFETY: the handle was opened with the right to end that process.
+        unsafe { TerminateProcess(parent.handle, code); }
+    }
+}
 
 #[cfg(test)]
 mod tests {

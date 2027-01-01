@@ -3,7 +3,7 @@ import http from 'node:http';
 /** Same-user private Rust singleton. Caller retains authorization and discovery. */
 export class MeshCoreClient {
   constructor(socketPath) {
-    if (typeof socketPath !== 'string' || !socketPath.startsWith('/')) throw new Error('absolute core socket required');
+    if (typeof socketPath !== 'string' || !(socketPath.startsWith('/') || socketPath.startsWith('\\\\.\\pipe\\'))) throw new Error('absolute core socket required');
     this.socketPath = socketPath;
   }
   async normalize(input) { return this.#call('/v1/normalize', input); }
