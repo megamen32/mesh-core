@@ -56,9 +56,10 @@ mod unix {
             let directory = directory(socket)?;
             let inner = UnixListener::bind(socket).context("bind private core socket")?;
             let owned = std::fs::symlink_metadata(socket)?;
+            // From here on a failed check removes the socket again.
+            let generation = Generation { path: socket.to_path_buf(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
             std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
             if owned.uid() != directory.uid() { return Err(anyhow!("private directory owner mismatch")); }
-            let generation = Generation { path: socket.to_path_buf(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
             Ok((Self { inner, owner: owned.uid() }, generation))
         }
 
@@ -97,18 +98,33 @@ pub use windows::{peer, stopped, Listener};
 mod windows {
     use super::Peer;
     use anyhow::{anyhow, Context, Result};
-    use std::{ffi::OsString, os::windows::io::AsRawHandle, path::Path};
+    use std::{ffi::{c_void, OsStr, OsString}, os::windows::io::AsRawHandle, path::Path};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetNamedPipeClientProcessId(pipe: *mut std::ffi::c_void, id: *mut u32) -> i32;
+        fn GetNamedPipeClientProcessId(pipe: *mut c_void, id: *mut u32) -> i32;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
-    /// A pipe lives in the pipe namespace, not in a directory. Its default ACL
-    /// admits the creating account, SYSTEM and administrators, as the mode 0700
-    /// directory admits the owner and root.
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, revision: u32, descriptor: *mut *mut c_void, size: *mut u32) -> i32;
+    }
+
+    /// SECURITY_ATTRIBUTES
+    #[repr(C)]
+    struct SecurityAttributes { length: u32, descriptor: *mut c_void, inherit: i32 }
+
+    /// A pipe lives in the pipe namespace, not in a directory.
     const PIPE: &str = r"\\.\pipe\";
+    /// Full control for the creating account, SYSTEM and administrators, as the mode 0700
+    /// directory admits the owner and root. The default DACL of a pipe would also grant
+    /// read access to Everyone and the anonymous account.
+    const DACL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;CO)";
+
+    /// A pipe leaves nothing behind when its listener is dropped.
+    pub struct Generation;
 
     pub struct Listener { name: OsString, next: NamedPipeServer }
 
@@ -118,11 +134,11 @@ mod windows {
             Ok(())
         }
 
-        pub fn bind(socket: &Path) -> Result<(Self, ())> {
+        pub fn bind(socket: &Path) -> Result<(Self, Generation)> {
             Self::check(socket)?;
             // The first instance fails when the name is taken: never adopt another generation.
-            let next = options().first_pipe_instance(true).create(socket).context("bind private core pipe")?;
-            Ok((Self { name: socket.as_os_str().to_owned(), next }, ()))
+            let next = instance(true, socket.as_os_str()).context("bind private core pipe")?;
+            Ok((Self { name: socket.as_os_str().to_owned(), next }, Generation))
         }
 
         pub fn owner(&self) -> u32 { 0 }
@@ -130,15 +146,29 @@ mod windows {
         pub async fn accept(&mut self) -> std::io::Result<NamedPipeServer> {
             self.next.connect().await?;
             // A spare instance exists before the caller is served, so one that connects meanwhile is not turned away.
-            let spare = options().create(&self.name)?;
+            let spare = instance(false, &self.name)?;
             Ok(std::mem::replace(&mut self.next, spare))
         }
     }
 
-    fn options() -> ServerOptions {
-        let mut options = ServerOptions::new();
-        options.reject_remote_clients(true);
-        options
+    /// Creates one instance of the pipe, private and closed to remote clients.
+    fn instance(first: bool, name: &OsStr) -> std::io::Result<NamedPipeServer> {
+        let dacl: Vec<u16> = DACL.encode_utf16().chain([0]).collect();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the kernel copies the descriptor during the call, which finishes before the memory is freed.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut attributes = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor, inherit: 0 };
+            let mut options = ServerOptions::new();
+            let created = options
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, (&mut attributes as *mut SecurityAttributes).cast());
+            LocalFree(descriptor);
+            created
+        }
     }
 
     pub fn peer(stream: &NamedPipeServer) -> Result<Peer> {

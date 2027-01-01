@@ -40,10 +40,10 @@ has mode 0700, the socket 0600. The listener checks the kernel peer UID for
 the socket owner or root. The private socket is never a network listener.
 
 On macOS the same socket and the same watchdog work as on Linux. On Windows
-`socket_path` is a named pipe, `\\.\pipe\NAME`. Its default ACL admits the
-account that created it, SYSTEM and administrators, as the mode 0700 directory
-admits the owner and root, and remote clients are refused. A pipe name is
-global to the host: start the daemon before its clients. Windows answers
+`socket_path` is a named pipe, `\\.\pipe\NAME`. Its DACL admits the account
+that created it, SYSTEM and administrators, as the mode 0700 directory admits
+the owner and root, and remote clients are refused. A pipe name is global to
+the host: start the daemon before its clients. Windows answers
 `404` to `/v1/models`, `/v1/priors`, `/v1/jobs`, `/v1/stream`, `/v1/path` and `https_entry`
 is null in the status, because the job store, service streams and HTTPS entry
 are built for Unix sockets only.
