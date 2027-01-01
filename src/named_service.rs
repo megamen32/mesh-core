@@ -188,7 +188,11 @@ pub async fn send(mesh: &MeshTransport, peer: EndpointId, mut req: Request) -> R
     let deadline = tokio::time::Instant::now() + DEADLINE;
     if matched.is_none() && !external {
         let conn = mesh.answering(peer, deadline).await?;
-        let reply = tokio::time::timeout_at(deadline, ask(&conn, &bytes)).await.map_err(Into::into).and_then(|r| r);
+        let reply = async {
+            let stream = conn.open_bi().await?;
+            ask(stream, &bytes).await
+        };
+        let reply = tokio::time::timeout_at(deadline, reply).await.map_err(Into::into).and_then(|r| r);
         match &reply {
             Ok(_) => mesh.calls.heard(peer, &conn),
             // The peer may have accepted it before its roster named this node,
@@ -201,14 +205,16 @@ pub async fn send(mesh: &MeshTransport, peer: EndpointId, mut req: Request) -> R
         let Some(pair) = matched else {
             let route = mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
             let conn = mesh.connect_pair(peer, &route.addrs_hint).await?;
+            let stream = conn.open_bi().await?;
             mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
-            let reply = ask(&conn, &bytes).await?;
+            let reply = ask(stream, &bytes).await?;
             mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
             return Ok(reply);
         };
         let conn = mesh.connect_pair(peer, &pair.route.addrs_hint).await?;
+        let stream = conn.open_bi().await?;
         mesh.pairs.active(&pair)?;
-        let reply = ask(&conn, &bytes).await?;
+        let reply = ask(stream, &bytes).await?;
         mesh.pairs.finish(pair, &reply)?;
         Ok(reply)
     })
@@ -216,8 +222,7 @@ pub async fn send(mesh: &MeshTransport, peer: EndpointId, mut req: Request) -> R
 }
 
 /// One call over a stream of its own. An error leaves its outcome unknown.
-async fn ask(conn: &iroh::endpoint::Connection, request: &[u8]) -> Result<Value> {
-    let (mut tx, mut rx) = conn.open_bi().await?;
+async fn ask((mut tx, mut rx): (iroh::endpoint::SendStream, iroh::endpoint::RecvStream), request: &[u8]) -> Result<Value> {
     tx.write_u8(RPC).await?;
     tx.write_all(request).await?;
     tx.finish()?;
