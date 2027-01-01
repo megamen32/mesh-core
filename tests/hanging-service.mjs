@@ -10,7 +10,7 @@ const meshd = process.env.MESHD ?? fileURLToPath(new URL(`../target/debug/meshd$
 const daemon = spawn(meshd, ['--config', config], {stdio:['ignore','ignore','inherit']});
 const client = new MeshCoreClient(socket);
 let answer;
-while (!answer) { await sleep(100); answer = await client.ready(500, restartAfter).catch(() => null); }
+while (!answer) { await sleep(100); answer = await client.ready(500, Number(restartAfter)).catch(() => null); }
 if (!answer.restarts) throw new Error('the daemon does not watch the process that started it');
 console.log('watched');
 if (how === 'stopped') process.kill(process.pid, 'SIGSTOP');

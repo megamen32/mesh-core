@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as setTimer } from 'node:timers';
@@ -19,7 +19,8 @@ const windows = process.platform === 'win32';
 const built = name => fileURLToPath(new URL(`../target/debug/${name}${windows ? '.exe' : ''}`, import.meta.url));
 const meshd = process.env.MESHD ?? built('meshd');
 const meshRoster = process.env.MESH_ROSTER ?? built('mesh-roster');
-const base = await mkdtemp(join(tmpdir(), 'watchdog-'));
+// The daemon wants a directory without a link in its path, as /var is on macOS.
+const base = await realpath(await mkdtemp(join(tmpdir(), 'watchdog-')));
 const dir = join(base, 'node');
 const socket = windows ? `\\\\.\\pipe\\mesh-core-${randomBytes(8).toString('hex')}` : join(dir, 'core.sock');
 const client = new MeshCoreClient(socket);
@@ -46,10 +47,10 @@ try {
   let out = '';
   service.stdout.on('data', chunk => { out += chunk; });
   const ended = once(service, 'exit');
-  while (!/^watched$/m.test(out) && service.exitCode === null && service.signalCode === null) await sleep(100);
+  for (let n = 0; n < 300 && !/^watched$/m.test(out) && service.exitCode === null && service.signalCode === null; n++) await sleep(100);
   assert.match(out, /^watched$/m, 'the daemon does not watch the process that started it');
   const stranger = 'const { MeshCoreClient } = await import(process.argv[1]); console.log((await new MeshCoreClient(process.argv[2]).ready(60000, 120000)).restarts)';
-  assert.equal(execFileSync(process.execPath, ['--input-type=module', '-e', stranger, new URL('../bindings/node/client.mjs', import.meta.url).href, socket], {encoding:'utf8'}).trim(), 'false', 'a stranger is watched');
+  assert.equal(execFileSync(process.execPath, ['--input-type=module', '-e', stranger, new URL('../bindings/node/client.mjs', import.meta.url).href, socket], {encoding:'utf8', timeout:15000}).trim(), 'false', 'a stranger is watched');
   let late = false;
   const guard = setTimer(() => { late = true; service.kill(); }, 60000);
   const exit = await ended;
@@ -62,5 +63,5 @@ try {
   console.log('PASS the daemon ends the hanging service that started it and leaves; a stranger is not watched');
 } finally {
   service?.kill();
-  await rm(base, {recursive:true, force:true, maxRetries:20, retryDelay:100});
+  await rm(base, {recursive:true, force:true, maxRetries:20, retryDelay:100}).catch(() => {});
 }
