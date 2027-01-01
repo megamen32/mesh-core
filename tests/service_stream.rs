@@ -45,6 +45,16 @@ fn echo(path: &Path) {
 
 #[tokio::test]
 async fn long_large_stream_carries_the_authenticated_caller() -> anyhow::Result<()> {
+    check_idle_stream(&[Duration::from_millis(3300)]).await
+}
+
+#[tokio::test]
+#[ignore = "takes at least one hour; run explicitly for stream acceptance"]
+async fn stream_survives_an_hour_between_sparse_messages() -> anyhow::Result<()> {
+    check_idle_stream(&[Duration::from_secs(15 * 60); 4]).await
+}
+
+async fn check_idle_stream(idle_gaps: &[Duration]) -> anyhow::Result<()> {
     let dir = tempdir()?;
     let caller = key(dir.path(), "client");
     let socket = dir.path().join("hub.sock");
@@ -63,13 +73,24 @@ async fn long_large_stream_carries_the_authenticated_caller() -> anyhow::Result<
     let (rx, mut tx) = tokio::io::split(stream);
     let mut rx = BufReader::new(rx);
     let mut preface = String::new();
-    rx.read_line(&mut preface).await?;
+    timeout(BUDGET, rx.read_line(&mut preface)).await??;
     let preface: serde_json::Value = serde_json::from_str(&preface)?;
     assert_eq!(preface["peer"], caller.to_string());
     assert_eq!(preface["service"], "hub");
 
-    // Longer than the three-second RPC deadline and larger than its 128 KiB.
-    sleep(Duration::from_millis(3300)).await;
+    // Keep using the same open stream, without application traffic in each gap.
+    for (index, gap) in idle_gaps.iter().enumerate() {
+        sleep(*gap).await;
+        let ping = (index as u64).to_be_bytes();
+        let mut reply = [0; 8];
+        timeout(BUDGET, async {
+            tx.write_all(&ping).await?;
+            rx.read_exact(&mut reply).await
+        }).await??;
+        assert_eq!(reply, ping);
+    }
+
+    // Larger than the 128 KiB RPC ceiling (and the 1 MiB needed by MCP).
     let sent: Vec<u8> = (0..32_000_000u32).map(|n| (n % 251) as u8).collect();
     let body = sent.clone();
     let writer = tokio::spawn(async move {
@@ -139,9 +160,17 @@ async fn a_restarted_peer_is_reached_again() -> anyhow::Result<()> {
         ..local(dir.path(), "client")
     }).await?);
     let server = start().await?;
-    drop(client.open_service(server_id, "hub", BUDGET).await?);
+    let mut old = BufReader::new(client.open_service(server_id, "hub", BUDGET).await?);
+    let mut preface = String::new();
+    timeout(BUDGET, old.read_line(&mut preface)).await??;
+    assert!(!preface.is_empty(), "old stream was never established");
+
     server.close().await;
     let server = start().await?;
+    let mut byte = [0; 1];
+    let ended = timeout(Duration::from_secs(12), old.read(&mut byte)).await?;
+    assert!(!matches!(ended, Ok(n) if n != 0), "old stream sent bytes after restart");
+
     let mut stream = client.open_service(server_id, "hub", BUDGET).await?;
     let mut first = [0; 1];
     timeout(Duration::from_secs(2), stream.read_exact(&mut first)).await??;
