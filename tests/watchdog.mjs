@@ -22,7 +22,8 @@ const meshRoster = process.env.MESH_ROSTER ?? built('mesh-roster');
 // The daemon wants a directory without a link in its path, as /var is on macOS.
 const base = await realpath(await mkdtemp(join(tmpdir(), 'watchdog-')));
 const dir = join(base, 'node');
-const socket = windows ? `\\\\.\\pipe\\mesh-core-${randomBytes(8).toString('hex')}` : join(dir, 'core.sock');
+const goParent = process.env.GO_WATCHDOG_PARENT;
+const socket = goParent ? execFileSync(goParent, ['endpoint', dir], {encoding:'utf8'}).trim() : windows ? `\\\\.\\pipe\\mesh-core-${randomBytes(8).toString('hex')}` : join(dir, 'core.sock');
 const client = new MeshCoreClient(socket);
 const roster = (...args) => execFileSync(meshRoster, args, {encoding:'utf8'}).trim();
 let service;
@@ -42,10 +43,19 @@ try {
   await writeFile(signed, roster('sign', join(base, 'draft'), '--key', domainKey));
   const config = execFileSync(meshd, ['init-config', signed, pub, socket, dir], {encoding:'utf8'});
   await writeFile(join(dir, 'config'), `load_interval_secs = 1\nbind_addr = "${address}"\n${config.replace('use_n0_public_relays = true', 'use_n0_public_relays = false')}`);
-  service = spawn(process.execPath, [fileURLToPath(new URL('hanging-service.mjs', import.meta.url)), join(dir, 'config'), socket, 'busy', '5000'],
-    {stdio:['ignore', 'pipe', 'inherit'], env:{...process.env, MESHD:meshd}});
+  const start = () => spawn(goParent ?? process.execPath,
+    goParent ? [join(dir, 'config'), socket] :
+      [fileURLToPath(new URL('hanging-service.mjs', import.meta.url)), join(dir, 'config'), socket, 'busy', '5000'],
+    {stdio:[goParent ? 'pipe' : 'ignore', 'pipe', goParent ? 'pipe' : 'inherit'], env:{...process.env, MESHD:meshd}});
+  service = start();
   let out = '';
-  service.stdout.on('data', chunk => { out += chunk; });
+  let diagnostic = '';
+  const attachOutput = child => {
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.stderr?.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-65536); process.stderr.write(chunk); });
+    child.stdin?.on('error', () => {}); // a killed parent may close its pipe before controlled cleanup
+  };
+  attachOutput(service);
   const ended = once(service, 'exit');
   for (let n = 0; n < 300 && !/^watched$/m.test(out) && service.exitCode === null && service.signalCode === null; n++) await sleep(100);
   assert.match(out, /^watched$/m, 'the daemon does not watch the process that started it');
@@ -61,7 +71,34 @@ try {
   assert.equal(await client.status(), null, 'the daemon outlived its service');
   if (!windows) assert(!existsSync(socket), 'the daemon left its socket in the way of the next one');
   console.log('PASS the daemon ends the hanging service that started it and leaves; a stranger is not watched');
+  if (goParent) {
+    const receipt = diagnostic.match(/reason=ready_timeout elapsed_ms=(\d+) last_success_unix_ms=(\d+)/);
+    assert(receipt && Number(receipt[1]) >= 5000 && Number(receipt[2]) > 0,
+      'restart lacks observed silence duration and last successful readiness');
+    // The restarted product starts another daemon with the same config. The
+    // persistent one-hour fence must survive both processes' disappearance.
+    service = start();
+    out = '';
+    diagnostic = '';
+    attachOutput(service);
+    const secondEnded = once(service, 'exit');
+    for (let n = 0; n < 300 && !/^watched$/m.test(out) && service.exitCode === null && service.signalCode === null; n++) await sleep(100);
+    assert.match(out, /^watched$/m, 'second Go parent could not recover and renew readiness');
+    assert(await client.status() !== null, 'the second daemon does not answer');
+    await sleep(7000);
+    assert.equal(service.exitCode, null, 'the same service was restarted twice inside the hour');
+    assert.equal(service.signalCode, null, 'the same service received a second signal inside the hour');
+    assert(await client.status() !== null, 'second daemon stopped inside the cooldown');
+    assert.match(diagnostic, /restarted within the hour/, 'second hang did not reach the persistent restart fence');
+    service.stdin.end('stop\n');
+    assert.deepEqual(await secondEnded, [0, null], 'controlled synthetic cleanup failed');
+    console.log('PASS real Go parent recovers and survives its second hang within the hour');
+  }
 } finally {
-  service?.kill();
+  if (service?.stdin?.writable) service.stdin.end('stop\n');
+  if (service?.exitCode === null && service?.signalCode === null) {
+    await sleep(200);
+    service.kill();
+  }
   await rm(base, {recursive:true, force:true, maxRetries:20, retryDelay:100}).catch(() => {});
 }

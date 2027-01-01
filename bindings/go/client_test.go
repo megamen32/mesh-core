@@ -56,7 +56,9 @@ func TestRealCoreSingleton(t *testing.T) {
 }
 
 func TestOptionalMeshAbsent(t *testing.T) {
-    client, err := New(filepath.Join(t.TempDir(), "missing.sock"))
+    endpoint, err := LocalEndpoint(t.TempDir())
+    if err != nil { t.Fatal(err) }
+    client, err := New(endpoint)
     if err != nil { t.Fatal(err) }
     ctx := context.Background()
     state, err := client.Status(ctx)
