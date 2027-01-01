@@ -25,7 +25,7 @@ is optional. Adoption by those products is a separate rollout.
 | GET /v1/owner?role=NAME | URL-encoded role and its `owner` record. An unknown role returns null. |
 | POST /v1/send | Sends JSON to a single named service on a roster peer. Returns the service's JSON reply. |
 | POST /v1/withdraw | `{"for_ms":N}`, at most 600000. For that time this node asks not to hold a role. A later call replaces the period and zero ends it. See [ROSTER.md](ROSTER.md#observe-the-local-role-owner). |
-| POST /v1/ready | `{"for_ms":N[,"restart_after_ms":M]}`, both whole milliseconds, N at most 600000, M greater than N and at most 3600000. The service behind this node works, and calls again before N ends. Its silence then counts as a withdrawal until the next call. A node whose service never called is not watched. After M of silence the daemon ends the calling process with SIGABRT, ten seconds later with SIGKILL, and exits, so that the service manager starts both again. It does so at most once an hour: the age of `core.restarted`, next to the socket, is that of the last restart. It does this only to the process that started it; `restarts` in the reply tells whether it will. Each call sets both periods anew, so a call without M ends the restart watch. |
+| POST /v1/ready | `{"for_ms":N[,"restart_after_ms":M]}`, both whole milliseconds, N at most 600000, M greater than N and at most 3600000. The service behind this node works, and calls again before N ends. Its silence then counts as a withdrawal until the next call. A node whose service never called is not watched. After M of silence the daemon ends the calling process with SIGABRT, ten seconds later with SIGKILL, and exits, so that the service manager starts both again. It does so at most once an hour: the age of `core.restarted`, next to the socket, is that of the last restart. On Windows, where no signal lets a program report its stacks, the process is ended at once, and the file is kept beside the node key. It does this only to the process that started it; `restarts` in the reply tells whether it will. Each call sets both periods anew, so a call without M ends the restart watch. |
 | GET /v1/stream?peer=ID&service=NAME[&budget_ms=1..15000] | Opens a byte stream to a `stream_services` entry of a roster peer. See [Service streams](#service-streams). |
 | GET /v1/path?peer=ID | `path` is the route iroh selected for service streams: `kind` (`direct` or `relay`), `remote` and `rtt_ms`. Null without a live connection. |
 | POST /v1/normalize, /v1/place, /v1/topology, /v1/task/run | Existing private core contracts, including the caller-supplied placement snapshot. |
@@ -38,6 +38,15 @@ is optional. Adoption by those products is a separate rollout.
 The default system socket is `/run/mesh-core-USER/core.sock`. The directory
 has mode 0700, the socket 0600. The listener checks the kernel peer UID for
 the socket owner or root. The private socket is never a network listener.
+
+On macOS the same socket and the same watchdog work as on Linux. On Windows
+`socket_path` is a named pipe, `\\.\pipe\NAME`. Its default ACL admits the
+account that created it, SYSTEM and administrators, as the mode 0700 directory
+admits the owner and root, and remote clients are refused. A pipe name is
+global to the host: start the daemon before its clients. Windows answers
+`404` to `/v1/models`, `/v1/priors`, `/v1/jobs`, `/v1/stream`, `/v1/path` and `https_entry`
+is null in the status, because the job store, service streams and HTTPS entry
+are built for Unix sockets only.
 
 The optional job store is configured by `job_state_dir`, an existing absolute
 private directory, and `job_policies`, a map from permitted task class to
@@ -225,6 +234,24 @@ set a top-level `relay_policy` array of roster-style entries. The
 MemorySwapMax=0 and LimitNOFILE=1536, one descriptor for each of the 1024 possible
 streams and a reserve. Raise `memory_max_mib` for many large streams. Restart the service after editing other
 runtime settings.
+
+## macOS and Windows
+
+Build the daemon for the host and start it from the service that should be
+restarted when it hangs; that service is its parent and asks for the watch
+with `POST /v1/ready`.
+
+```sh
+cargo build --release --features service --bin meshd --bin mesh-roster
+meshd init-config /absolute/signed.json "$DOMAIN_PUBLIC_HEX" /absolute/private/core.sock /absolute/state > meshd.toml
+meshd --config meshd.toml
+```
+
+On Windows pass a pipe such as `\\.\pipe\mesh-core-NAME` as the socket and
+keep `key_path` in the config: the note of the last restart is kept beside
+that key. `tests/watchdog.mjs` checks on all three systems that the daemon
+ends a hanging service that started it, leaves afterwards and does not watch
+a stranger.
 
 ## T14 acceptance
 
