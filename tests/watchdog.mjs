@@ -1,0 +1,66 @@
+// MESHD and MESH_ROSTER point at the two built binaries; by default the ones in target/debug.
+// A service that starts its own daemon, vouches for itself and hangs is ended by that daemon.
+// A process that did not start the daemon is not watched.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { createSocket } from 'node:dgram';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as setTimer } from 'node:timers';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { MeshCoreClient } from '../bindings/node/client.mjs';
+
+const windows = process.platform === 'win32';
+const built = name => fileURLToPath(new URL(`../target/debug/${name}${windows ? '.exe' : ''}`, import.meta.url));
+const meshd = process.env.MESHD ?? built('meshd');
+const meshRoster = process.env.MESH_ROSTER ?? built('mesh-roster');
+const base = await mkdtemp(join(tmpdir(), 'watchdog-'));
+const dir = join(base, 'node');
+const socket = windows ? `\\\\.\\pipe\\mesh-core-${randomBytes(8).toString('hex')}` : join(dir, 'core.sock');
+const client = new MeshCoreClient(socket);
+const roster = (...args) => execFileSync(meshRoster, args, {encoding:'utf8'}).trim();
+let service;
+try {
+  await mkdir(dir, {mode:0o700});
+  const domainKey = join(base, 'domain');
+  const pub = roster('keygen', '--key', domainKey);
+  const node = roster('keygen', '--key', join(dir, 'node.key'));
+  // Keep an OS-allocated UDP port long enough to determine a signed direct hint.
+  const udp = createSocket('udp4');
+  udp.bind(0, '127.0.0.1');
+  await once(udp, 'listening');
+  const address = `127.0.0.1:${udp.address().port}`;
+  udp.close();
+  await writeFile(join(base, 'draft'), JSON.stringify({domain_id:'local-test', version:1, issued_at_hlc:{physical_ms:1, logical:0}, ordered_roles:['control plane'], nodes:[{node_id:node, name:'0', priority:0, roles:['candidate'], addrs_hint:[address]}]}));
+  const signed = join(base, 'signed');
+  await writeFile(signed, roster('sign', join(base, 'draft'), '--key', domainKey));
+  const config = execFileSync(meshd, ['init-config', signed, pub, socket, dir], {encoding:'utf8'});
+  await writeFile(join(dir, 'config'), `load_interval_secs = 1\nbind_addr = "${address}"\n${config.replace('use_n0_public_relays = true', 'use_n0_public_relays = false')}`);
+  service = spawn(process.execPath, [fileURLToPath(new URL('hanging-service.mjs', import.meta.url)), join(dir, 'config'), socket, 'busy', '5000'],
+    {stdio:['ignore', 'pipe', 'inherit'], env:{...process.env, MESHD:meshd}});
+  let out = '';
+  service.stdout.on('data', chunk => { out += chunk; });
+  const ended = once(service, 'exit');
+  while (!/^watched$/m.test(out) && service.exitCode === null && service.signalCode === null) await sleep(100);
+  assert.match(out, /^watched$/m, 'the daemon does not watch the process that started it');
+  const stranger = 'const { MeshCoreClient } = await import(process.argv[1]); console.log((await new MeshCoreClient(process.argv[2]).ready(60000, 120000)).restarts)';
+  assert.equal(execFileSync(process.execPath, ['--input-type=module', '-e', stranger, new URL('../bindings/node/client.mjs', import.meta.url).href, socket], {encoding:'utf8'}).trim(), 'false', 'a stranger is watched');
+  let late = false;
+  const guard = setTimer(() => { late = true; service.kill(); }, 60000);
+  const exit = await ended;
+  clearTimeout(guard);
+  assert(!late, 'the hanging service was never ended');
+  assert.notEqual(exit[0], 0, 'the service ended by itself');
+  for (let n = 0; n < 50 && await client.status() !== null; n++) await sleep(100);
+  assert.equal(await client.status(), null, 'the daemon outlived its service');
+  if (!windows) assert(!existsSync(socket), 'the daemon left its socket in the way of the next one');
+  console.log('PASS the daemon ends the hanging service that started it and leaves; a stranger is not watched');
+} finally {
+  service?.kill();
+  await rm(base, {recursive:true, force:true, maxRetries:20, retryDelay:100});
+}
