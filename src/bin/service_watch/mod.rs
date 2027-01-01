@@ -16,7 +16,15 @@ const LAST_WORDS: Duration = Duration::from_secs(10);
 /// A service that hangs again so soon is not helped by one more restart.
 const BETWEEN_RESTARTS: Duration = Duration::from_secs(3600);
 
-static DEADLINE: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WatchDeadline {
+    pid: i32,
+    ready_at: Instant,
+    at: Instant,
+    last_success_unix_ms: Option<u128>,
+}
+
+static DEADLINE: Mutex<Option<WatchDeadline>> = Mutex::new(None);
 static WATCHING: Once = Once::new();
 static LAST_RESTART: OnceLock<PathBuf> = OnceLock::new();
 /// Set when the service has been ended and the daemon must leave.
@@ -47,7 +55,13 @@ pub fn watch(caller: Option<i32>, restart_after: Option<Duration>) -> bool {
     // Somebody else's call says nothing about the watched process.
     if caller != Some(parent()) { return false; }
     let watched = caller.zip(restart_after);
-    *DEADLINE.lock().unwrap() = watched.and_then(|(pid, after)| Some((pid, Instant::now().checked_add(after)?)));
+    *DEADLINE.lock().unwrap() = watched.and_then(|(pid, after)| {
+        let ready_at = Instant::now();
+        Some(WatchDeadline {
+            pid, ready_at, at: ready_at.checked_add(after)?,
+            last_success_unix_ms: SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|age| age.as_millis()),
+        })
+    });
     if watched.is_some() {
         // A thread of its own: the daemon's runtime has other work to do.
         WATCHING.call_once(|| { std::thread::spawn(guard); });
@@ -78,7 +92,7 @@ fn guard() {
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let Some(due) = overdue() else { continue };
-        let pid = due.0;
+        let pid = due.pid;
         if !LAST_RESTART.get().is_some_and(|note| may_restart(note)) {
             if refused != Some(due) {
                 eprintln!("mesh: the service that started this daemon (pid {pid}) went silent; it was restarted within the hour, or that cannot be noted, so it is left alone");
@@ -87,7 +101,12 @@ fn guard() {
             std::thread::sleep(Duration::from_secs(30));
             continue;
         }
-        eprintln!("mesh: the service that started this daemon (pid {pid}) went silent and is being restarted");
+        // The last successful readiness is an observed receipt, not a guess
+        // about why the service stopped responding. Keep the monotonic duration
+        // even if the wall clock moved backwards; never invent a Windows stack.
+        let elapsed_ms = due.ready_at.elapsed().as_millis();
+        let last_success = due.last_success_unix_ms.map(|time| time.to_string()).unwrap_or_else(|| "unknown".into());
+        eprintln!("mesh: the service that started this daemon (pid {pid}) went silent and is being restarted; reason=ready_timeout elapsed_ms={elapsed_ms} last_success_unix_ms={last_success}");
         if !end(due) {
             // It works after all, so there was no restart.
             if let Some(note) = LAST_RESTART.get() { let _ = std::fs::remove_file(note); }
@@ -102,16 +121,16 @@ fn guard() {
 }
 
 /// The watched process and when its time ran out, once it did.
-fn overdue() -> Option<(i32, Instant)> {
-    DEADLINE.lock().unwrap().filter(|(_, at)| Instant::now() >= *at)
+fn overdue() -> Option<WatchDeadline> {
+    DEADLINE.lock().unwrap().filter(|due| Instant::now() >= due.at)
 }
 
 /// SIGABRT lets a program that still runs report its stacks; SIGKILL ends one
 /// that does not. Tells whether the process is gone: one that survives SIGABRT
 /// and calls again works after all. Windows has no such signal and ends the
 /// process at once.
-fn end(due: (i32, Instant)) -> bool {
-    let (pid, _) = due;
+fn end(due: WatchDeadline) -> bool {
+    let pid = due.pid;
     for signal in SIGNALS {
         let renewed = overdue() != Some(due);
         if parent() != pid { return true; }

@@ -251,7 +251,17 @@ On Windows pass a pipe such as `\\.\pipe\mesh-core-NAME` as the socket and
 keep `key_path` in the config: the note of the last restart is kept beside
 that key. `tests/watchdog.mjs` checks on all three systems that the daemon
 ends a hanging service that started it, leaves afterwards and does not watch
-a stranger.
+a stranger. The Go binding exposes LocalEndpoint(absoluteStateDirectory): on
+Unix this is the existing core.sock, on Windows a bounded local pipe name
+derived from the configured directory spelling. Supply that same directory on
+every restart. Windows Go clients reject remote pipe names and verify the
+kernel-reported server process's user SID before writing any HTTP request; the
+daemon continues to enforce its own DACL and actual caller PID. No TCP fallback
+is used. Native acceptance also exercises an actual Go parent, recovers using
+the same config, and verifies the persistent one-hour fence.
+The restart journal records the observed silence duration and last successful
+readiness time; it does not invent a stack or reason for a Windows process that
+must be terminated. Unix retains its existing SIGABRT/SIGKILL behavior.
 
 ## T14 acceptance
 

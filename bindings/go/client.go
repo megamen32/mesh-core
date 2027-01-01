@@ -10,7 +10,6 @@ import (
  "io"
  "net"
  "net/http"
- "path/filepath"
  "time"
 )
 
@@ -30,9 +29,9 @@ type Route struct {
  Hosts []string `json:"hosts"`
 }
 func New(socket string) (*Client, error) {
- if !filepath.IsAbs(socket) { return nil, errors.New("absolute core socket required") }
+ if err := validateLocalSocket(socket); err != nil { return nil, err }
  transport := &http.Transport{DisableKeepAlives:true, MaxConnsPerHost:8,
-  DialContext:func(ctx context.Context, _, _ string)(net.Conn,error){ return (&net.Dialer{Timeout:3*time.Second}).DialContext(ctx,"unix",socket) }}
+  DialContext:func(ctx context.Context, _, _ string)(net.Conn,error){ return dialLocal(ctx,socket) }}
  return &Client{http:&http.Client{Transport:transport,Timeout:3*time.Second,
   CheckRedirect:func(_ *http.Request,_ []*http.Request)error{return http.ErrUseLastResponse}}},nil
 }

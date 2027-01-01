@@ -66,9 +66,12 @@ jobs:
         run: |
           cargo +1.96.1 build --locked --all-features --bin meshd --bin mesh-roster
           node tests/watchdog.mjs
+      - name: Native Go endpoint contract
+        working-directory: bindings/go
+        run: go test -mod=readonly -p 1 -count=1 ./...
       - name: Build actual Go watchdog parent
         working-directory: bindings/go
-        run: go build -o "${{ runner.temp }}/watchdog-fixture.exe" ./cmd/watchdog-fixture
+        run: go build -mod=readonly -o "${{ runner.temp }}/watchdog-fixture.exe" ./cmd/watchdog-fixture
       - name: Native watchdog with actual Go parent and cooldown
         env:
           GO_WATCHDOG_PARENT: ${{ runner.temp }}/watchdog-fixture.exe

@@ -14,6 +14,14 @@ import (
 )
 
 func run() error {
+	if len(os.Args) == 3 && os.Args[1] == "endpoint" {
+		endpoint, err := meshcore.LocalEndpoint(os.Args[2])
+		if err != nil {
+			return err
+		}
+		fmt.Println(endpoint)
+		return nil
+	}
 	if len(os.Args) != 3 || os.Getenv("MESHD") == "" {
 		return fmt.Errorf("usage: MESHD=... watchdog-fixture CONFIG SOCKET")
 	}
