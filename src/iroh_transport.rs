@@ -277,7 +277,8 @@ pub struct MeshTransport {
     live: Live,
     pub(crate) pairs: std::sync::Arc<crate::pairing::Pairs>,
     #[cfg(unix)]
-    pub(crate) service_connections: crate::service_stream::Connections,
+    pub(crate) streams: crate::connections::Connections,
+    pub(crate) calls: crate::connections::Connections,
     status: watch::Sender<Status>,
     duty: std::sync::Arc<Duty>,
     started: Instant,
@@ -460,7 +461,8 @@ impl MeshTransport {
             live,
             pairs,
             #[cfg(unix)]
-            service_connections: Default::default(),
+            streams: Default::default(),
+            calls: Default::default(),
             status,
             duty,
             started,
@@ -1285,7 +1287,7 @@ impl MeshTransport {
     }
 }
 
-async fn echo(conn: &Connection) -> Result<Reply> {
+pub(crate) async fn echo(conn: &Connection) -> Result<Reply> {
     let stamp = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64).to_be_bytes();
     let start = Instant::now();
     let (mut send, mut recv) = conn.open_bi().await?;
