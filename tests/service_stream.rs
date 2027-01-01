@@ -1,11 +1,13 @@
 //! A stream to a peer's local service: no size limit and no RPC deadline.
 #![cfg(all(unix, feature = "transport-iroh"))]
-use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
+use anyhow::Context;
+use mesh_core::{iroh_transport::{Config, MeshTransport, Peer}, service_stream::Entry};
 use std::{path::Path, sync::Arc, time::{Duration, Instant}};
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixListener,
+    sync::Barrier,
     time::{sleep, timeout},
 };
 
@@ -26,16 +28,30 @@ fn key(dir: &Path, name: &str) -> iroh::EndpointId {
     key.public()
 }
 
-// The service reports the authenticated caller, then echoes every byte.
+// The service reports the authenticated caller, then echoes every byte. It
+// answers a readiness probe with OK.
 fn echo(path: &Path) {
+    echo_with_probe_gate(path, None);
+}
+
+fn echo_with_probe_gate(path: &Path, gate: Option<Arc<Barrier>>) {
     let listener = UnixListener::bind(path).unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let gate = gate.clone();
             tokio::spawn(async move {
                 let (rx, mut tx) = stream.into_split();
                 let mut rx = BufReader::new(rx);
                 let mut preface = String::new();
                 rx.read_line(&mut preface).await.unwrap();
+                let probe = serde_json::from_str::<serde_json::Value>(&preface).unwrap()["probe"] == true;
+                if probe {
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                    tx.write_all(b"OK\n").await.unwrap();
+                    return;
+                }
                 tx.write_all(preface.as_bytes()).await.unwrap();
                 let _ = tokio::io::copy(&mut rx, &mut tx).await;
             });
@@ -147,6 +163,104 @@ async fn a_restarted_peer_is_reached_again() -> anyhow::Result<()> {
     timeout(Duration::from_secs(2), stream.read_exact(&mut first)).await??;
     assert_eq!(&first, b"{");
     server.close().await;
+    Ok(())
+}
+
+fn restarting_peer(dir: &Path, addr: std::net::SocketAddr, caller: iroh::EndpointId) -> Config {
+    Config {
+        bind_addr: Some(addr),
+        stream_services: [("hub".into(), dir.join("hub.sock"))].into(),
+        peers: vec![Peer { node_id: caller, addresses: vec![], relay_url: None }],
+        ..local(dir, "server")
+    }
+}
+
+// Run by the test below in a process of its own, which it then kills.
+#[tokio::test]
+async fn peer_process_for_the_restart_test() -> anyhow::Result<()> {
+    let Ok(dir) = std::env::var("MESH_TEST_PEER_DIR") else { return Ok(()) };
+    let dir = Path::new(&dir);
+    let addr = std::env::var("MESH_TEST_PEER_ADDR")?.parse()?;
+    let caller = std::fs::read_to_string(dir.join("caller"))?.parse()?;
+    let _server = MeshTransport::start(restarting_peer(dir, addr, caller)).await?;
+    println!("\nMESH_TEST_PEER_READY");
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_silently_restarted_peer_is_reached_again_within_the_budget() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let caller = key(dir.path(), "client");
+    std::fs::write(dir.path().join("caller"), caller.to_string())?;
+    let server_id = key(dir.path(), "server");
+    echo(&dir.path().join("hub.sock"));
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    let client = MeshTransport::start(Config {
+        peers: vec![Peer { node_id: server_id, addresses: vec![addr], relay_url: None }],
+        ..local(dir.path(), "client")
+    }).await?;
+    let mut peer = tokio::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "peer_process_for_the_restart_test", "--nocapture"])
+        .env("MESH_TEST_PEER_DIR", dir.path())
+        .env("MESH_TEST_PEER_ADDR", addr.to_string())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut ready = BufReader::new(peer.stdout.take().unwrap()).lines();
+    timeout(Duration::from_secs(10), async {
+        while ready.next_line().await?.context("peer process ended before readiness")? != "MESH_TEST_PEER_READY" {}
+        Ok::<(), anyhow::Error>(())
+    }).await.context("peer process did not become ready")??;
+    drop(client.open_service(server_id, "hub", BUDGET).await?);
+    // Killed, the peer says no goodbye; it comes back on the same port.
+    peer.kill().await?;
+    let server = MeshTransport::start(restarting_peer(dir.path(), addr, caller)).await?;
+
+    let started = Instant::now();
+    let mut stream = client.open_service(server_id, "hub", BUDGET).await?;
+    assert!(started.elapsed() < BUDGET);
+    let mut first = [0; 1];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut first)).await??;
+    assert_eq!(&first, b"{");
+    server.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_with_every_slot_taken_answers_a_full_round_of_probes() -> anyhow::Result<()> {
+    const LIMIT: usize = 4;
+    const PROBES: usize = 64;
+    let dir = tempdir()?;
+    let caller = key(dir.path(), "client");
+    let socket = dir.path().join("hub.sock");
+    // Do not release any probe until all of them have reached the application.
+    echo_with_probe_gate(&socket, Some(Arc::new(Barrier::new(PROBES))));
+    let server = MeshTransport::start(Config {
+        max_streams: LIMIT,
+        stream_services: [("hub".into(), socket)].into(),
+        peers: vec![Peer { node_id: caller, addresses: vec![], relay_url: None }],
+        ..local(dir.path(), "server")
+    }).await?;
+    let client = Arc::new(MeshTransport::start(Config {
+        peers: vec![Peer { node_id: server.node_id(), addresses: server.bound_sockets(), relay_url: None }],
+        ..local(dir.path(), "client")
+    }).await?);
+    let peer = server.node_id();
+    let mut held = vec![];
+    for _ in 0..LIMIT {
+        held.push(client.open_service(peer, "hub", BUDGET).await?);
+    }
+    assert!(client.open_service(peer, "hub", BUDGET).await.is_err(), "stream above the limit");
+    // Probe the same cached connection that is carrying all the held streams.
+    let probes = (0..PROBES).map(|_| {
+        let client = client.clone();
+        async move {
+            let probe = Entry { site: "probe.test".into(), client: None };
+            client.open_with_entry(peer, "hub", BUDGET, Some(&probe)).await.map(drop)
+        }
+    });
+    futures::future::try_join_all(probes).await.context("full probe round")?;
     Ok(())
 }
 

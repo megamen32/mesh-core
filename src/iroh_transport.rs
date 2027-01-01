@@ -349,7 +349,7 @@ impl MeshTransport {
         #[cfg(unix)]
         let transport = {
             ensure!((1..=crate::service_stream::MAX_STREAMS).contains(&config.max_streams), "max_streams outside 1..=512");
-            transport.max_concurrent_bidi_streams((config.max_streams as u32 + 32).into())
+            transport.max_concurrent_bidi_streams((config.max_streams as u32 + crate::service_stream::MAX_PROBES as u32 + 32).into())
         };
         let transport = transport
             .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
