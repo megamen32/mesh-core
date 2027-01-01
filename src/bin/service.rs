@@ -6,8 +6,10 @@ use mesh_core::{request::{normalize_request, HostsInput}, task::{plan_with_healt
 use mesh_core::placement::{place, retry_plan, HopInfo, PlacementNode, TaskSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{UnixListener, UnixStream}, sync::{Semaphore, watch}, time::{timeout, timeout_at}};
+use std::{path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::Semaphore, time::{timeout, timeout_at}};
+#[cfg(unix)]
+use tokio::sync::watch;
 use mesh_core::iroh_transport::{run_executor, MeshTransport, TaskDispatchError};
 use mesh_core::jobs::{order_candidates, Candidate};
 
@@ -18,14 +20,20 @@ fn default_request_bytes() -> usize { 100 << 20 }
 struct TaskRunRequest { task: RunTaskSpec, input_base64: String, mode: Mode, #[serde(default)] warm_only:bool, #[serde(default)] allowed_nodes:Option<Vec<String>> }
 #[derive(Serialize)]
 struct TaskRunResponse { status: &'static str, result_base64: String, served_by: String }
+#[cfg(unix)]
 #[path = "entry/mod.rs"]
 mod entry;
+#[path = "local/mod.rs"]
+mod local;
 #[path = "service_watch/mod.rs"]
 mod service_watch;
+use self::local::Stream;
 
 #[derive(Deserialize)]
 struct ExecutorConfig {
+    #[cfg(unix)]
     https_entry: Option<entry::Config>,
+    #[cfg(unix)]
     #[serde(skip)]
     entry_status: entry::Status,
     #[serde(default = "default_request_bytes")]
@@ -39,10 +47,13 @@ struct ExecutorConfig {
     /// Upper bound for a task's `deadline_s` (speech and LLM jobs need minutes).
     #[serde(default = "default_max_deadline_s")]
     task_max_deadline_s: u64,
+    #[cfg(unix)]
     #[serde(default)]
     job_state_dir: Option<PathBuf>,
+    #[cfg(unix)]
     #[serde(default)]
     job_policies: std::collections::BTreeMap<String, mesh_core::lazy_jobs::Policy>,
+    #[cfg(unix)]
     #[serde(default)]
     job_speculation: std::collections::BTreeMap<String, u32>,
     #[serde(default)]
@@ -51,17 +62,22 @@ struct ExecutorConfig {
     catalog_trusted_images: std::collections::BTreeSet<String>,
     #[serde(skip)]
     catalog: Vec<mesh_core::workload::Manifest>,
+    #[cfg(unix)]
     #[serde(skip)]
     lazy: Option<Arc<LazyRuntime>>,
 }
 
+#[cfg(unix)]
 struct LazyRuntime { store: Arc<mesh_core::lazy_jobs::Store>, slots: Arc<Semaphore>, attempts: Arc<Semaphore>, changed: watch::Sender<u64> }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 enum JobResponseMode { Async, Hybrid { wait_ms:u64 } }
+#[cfg(unix)]
 impl Default for JobResponseMode { fn default() -> Self { Self::Async } }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct JobSubmit { task: RunTaskSpec, input_base64:String, mode:Mode, #[serde(default)] response:JobResponseMode, #[serde(default)] warm_only:bool, #[serde(default)] allowed_nodes:Option<Vec<String>>, #[serde(default)] latency_budget_ms:Option<u64> }
 
@@ -76,18 +92,24 @@ impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
             max_request_bytes: default_request_bytes(),
+            #[cfg(unix)]
             https_entry: None,
+            #[cfg(unix)]
             entry_status: Default::default(),
             executors: Default::default(),
             task_first_response_ms: default_first_response_ms(),
             task_cooldown_ms: default_cooldown_ms(),
             task_max_deadline_s: default_max_deadline_s(),
+            #[cfg(unix)]
             job_state_dir: None,
+            #[cfg(unix)]
             job_policies: Default::default(),
+            #[cfg(unix)]
             job_speculation: Default::default(),
             catalog_manifests: vec![],
             catalog_trusted_images: Default::default(),
             catalog: vec![],
+            #[cfg(unix)]
             lazy: None,
         }
     }
@@ -118,68 +140,7 @@ struct PlaceRequest {
     failed_nodes: Vec<String>,
 }
 
-struct OwnedSocket { path: PathBuf, dev: u64, inode: u64, uid: u32 }
-#[derive(Debug, PartialEq, Eq)]
-enum ExistingSocket {
-    Live,
-    Remove,
-    Keep,
-}
-
-fn existing_socket(probe: Result<(), std::io::ErrorKind>, same_socket: bool) -> ExistingSocket {
-    match probe {
-        Ok(()) => ExistingSocket::Live,
-        Err(std::io::ErrorKind::ConnectionRefused) if same_socket => ExistingSocket::Remove,
-        Err(_) => ExistingSocket::Keep,
-    }
-}
-
-fn bind_core_socket(path: &std::path::Path, parent: &std::path::Path) -> Result<UnixListener> {
-    use std::io::ErrorKind;
-
-    // Different sockets in the same directory may start concurrently. Wait for
-    // the short probe/unlink/bind section, then release the lock after bind.
-    let directory = std::fs::File::open(parent)?;
-    directory.lock().context("claim core socket directory")?;
-    match std::fs::symlink_metadata(path) {
-        Ok(old) => {
-            anyhow::ensure!(old.file_type().is_socket(), "socket already exists: not a Unix socket");
-            let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-            // A full accept backlog must neither block startup nor authorize unlink.
-            probe.set_nonblocking(true)?;
-            let address = socket2::SockAddr::unix(path)?;
-            let connected = probe.connect(&address);
-            let same_socket = match std::fs::symlink_metadata(path) {
-                Ok(now) => now.file_type().is_socket()
-                    && (now.dev(), now.ino(), now.uid()) == (old.dev(), old.ino(), old.uid()),
-                Err(error) if error.kind() == ErrorKind::NotFound => false,
-                Err(error) => return Err(error).context("recheck core socket"),
-            };
-            match existing_socket(connected.as_ref().map_err(|error| error.kind()).copied(), same_socket) {
-                ExistingSocket::Live => anyhow::bail!("socket already exists: another daemon is serving this socket"),
-                ExistingSocket::Remove => std::fs::remove_file(path).context("remove stale core socket")?,
-                ExistingSocket::Keep => anyhow::bail!(
-                    "socket already exists: refusing to remove core socket ({})",
-                    connected.unwrap_err()
-                ),
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("inspect core socket"),
-    }
-    UnixListener::bind(path).context("bind private core socket")
-}
-
 fn allowed_peer(owner: u32, peer: u32) -> bool { peer == owner || peer == 0 }
-impl Drop for OwnedSocket {
-    fn drop(&mut self) {
-        if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
-            if metadata.file_type().is_socket() && metadata.dev() == self.dev && metadata.ino() == self.inode && metadata.uid() == self.uid {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-}
 
 fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
     match path {
@@ -211,15 +172,20 @@ fn dispatch(path: &str, body: &[u8]) -> Result<Value> {
 
 /// A request that waits for a peer. It runs after its request slot is free:
 /// a slow peer must not block status.
-enum Remote { Stream(Upgrade), Send(Forward) }
+enum Remote {
+    #[cfg(unix)]
+    Stream(Upgrade),
+    Send(Forward),
+}
 
 #[derive(Deserialize)]
 struct Send { peer: iroh::EndpointId, #[serde(flatten)] request: mesh_core::named_service::Request }
 
-struct Forward { local: UnixStream, send: Send }
+struct Forward { local: Stream, send: Send }
 
 /// A local client that asked for a byte stream to a peer's service.
-struct Upgrade { local: UnixStream, peer: iroh::EndpointId, service: String, budget: Duration }
+#[cfg(unix)]
+struct Upgrade { local: Stream, peer: iroh::EndpointId, service: String, budget: Duration }
 
 const STREAM_BUDGET: Duration = Duration::from_secs(3);
 const MAX_STREAM_BUDGET_MS: u64 = 15_000;
@@ -233,6 +199,7 @@ const CALLER_CHECK: Duration = Duration::from_millis(50);
 /// How long a stopping daemon spends on closing its connections.
 const FAREWELL: Duration = Duration::from_millis(500);
 
+#[cfg(unix)]
 fn stream_request(query: &str) -> Option<(iroh::EndpointId, String, Duration)> {
     let mut fields = std::collections::BTreeMap::new();
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -259,6 +226,7 @@ fn withdrawal(body: &[u8]) -> Option<Duration> {
     (for_ms <= MAX_WITHDRAWAL_MS).then_some(Duration::from_millis(for_ms))
 }
 
+#[cfg(unix)]
 async fn run_stream(mut up: Upgrade, transport: Arc<Option<Arc<MeshTransport>>>, streams: Arc<Semaphore>) -> Result<()> {
     let Ok(_permit) = streams.try_acquire_owned() else {
         return response(&mut up.local, "503 Service Unavailable", json!({"error":"streams_busy"})).await;
@@ -315,7 +283,8 @@ async fn run_send(mut forward: Forward, transport: Arc<Option<Arc<MeshTransport>
 
 /// Returns once the caller has closed its socket. A caller that only finished
 /// writing still waits for the answer.
-async fn caller_left(local: &UnixStream) {
+#[cfg(unix)]
+async fn caller_left(local: &Stream) {
     loop {
         match local.ready(tokio::io::Interest::WRITABLE).await {
             Ok(ready) if !ready.is_write_closed() => tokio::time::sleep(CALLER_CHECK).await,
@@ -324,18 +293,22 @@ async fn caller_left(local: &UnixStream) {
     }
 }
 
-async fn handle(stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>) -> Result<Option<Remote>> {
+/// A pipe does not tell that its client is gone before the answer is written.
+#[cfg(windows)]
+async fn caller_left(_: &Stream) { std::future::pending().await }
+
+async fn handle(stream: Stream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>) -> Result<Option<Remote>> {
     let mut remote = None;
     handle_request(stream, uid, config, local_id, transport, health, view, sticky, &mut remote).await?;
     Ok(remote)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>, remote: &mut Option<Remote>) -> Result<()> {
+async fn handle_request(mut stream: Stream, uid: u32, config: Arc<ExecutorConfig>, local_id: Arc<String>, transport: Arc<Option<Arc<MeshTransport>>>, health: Arc<Mutex<NodeHealth>>, view: Arc<Mutex<Value>>, sticky: Arc<Sticky>, remote: &mut Option<Remote>) -> Result<()> {
     // The root-owned GPTAdmin service already has privileged access to this
     // private directory/socket. Other users remain outside the product edge.
-    let peer_uid = stream.peer_cred()?.uid();
-    if !allowed_peer(uid, peer_uid) { return Err(anyhow!("foreign Unix peer")); }
+    let peer = local::peer(&stream)?;
+    if !allowed_peer(uid, peer.owner) { return Err(anyhow!("foreign Unix peer")); }
     let mut header = Vec::new();
     loop {
         if header.len() >= 8192 { return Err(anyhow!("headers too large")); }
@@ -373,60 +346,66 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
     }
     if method == "GET" {
         anyhow::ensure!(length.unwrap_or(0) == 0, "unexpected GET body");
-        if path == "/v1/models" {
-            let mut names=std::collections::BTreeSet::new();
-            for manifest in &config.catalog {
-                if config.job_policies.contains_key(&manifest.class) { names.extend(manifest.api.models.iter().cloned()); }
+        #[cfg(unix)]
+        {
+            if path == "/v1/models" {
+                let mut names=std::collections::BTreeSet::new();
+                for manifest in &config.catalog {
+                    if config.job_policies.contains_key(&manifest.class) { names.extend(manifest.api.models.iter().cloned()); }
+                }
+                let data:Vec<_>=names.into_iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"mesh"})).collect();
+                return response(&mut stream,"200 OK",json!({"object":"list","data":data})).await;
             }
-            let data:Vec<_>=names.into_iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"mesh"})).collect();
-            return response(&mut stream,"200 OK",json!({"object":"list","data":data})).await;
-        }
-        if let Some(query) = path.strip_prefix("/v1/priors?") {
-            let Some(lazy)=&config.lazy else { return response(&mut stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
-            let mut fields=std::collections::BTreeMap::new();
-            for (key,value) in url::form_urlencoded::parse(query.as_bytes()) {
-                if fields.insert(key.into_owned(),value.into_owned()).is_some() { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_prior_query"})).await; }
+            if let Some(query) = path.strip_prefix("/v1/priors?") {
+                let Some(lazy)=&config.lazy else { return response(&mut stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
+                let mut fields=std::collections::BTreeMap::new();
+                for (key,value) in url::form_urlencoded::parse(query.as_bytes()) {
+                    if fields.insert(key.into_owned(),value.into_owned()).is_some() { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_prior_query"})).await; }
+                }
+                if fields.len()!=4 || ["node","class","revision","stage"].iter().any(|key|fields.get(*key).is_none_or(|v|v.is_empty() || v.len()>256)) { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_prior_query"})).await; }
+                if !config.job_policies.contains_key(&fields["class"]) { return response(&mut stream,"403 Forbidden",json!({"error":"operation_not_allowed"})).await; }
+                let key=mesh_core::progress_priors::Key { node:fields["node"].clone(),class:fields["class"].clone(),revision:fields["revision"].clone(),stage:fields["stage"].clone() };
+                let estimate=lazy.store.history()?.estimate(&key);
+                let value=estimate.map_or(json!({"estimate":null}),|e|json!({"kind":"observed_estimate","samples":e.samples,"mean_ms":e.mean_ms}));
+                return response(&mut stream,"200 OK",value).await;
             }
-            if fields.len()!=4 || ["node","class","revision","stage"].iter().any(|key|fields.get(*key).is_none_or(|v|v.is_empty() || v.len()>256)) { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_prior_query"})).await; }
-            if !config.job_policies.contains_key(&fields["class"]) { return response(&mut stream,"403 Forbidden",json!({"error":"operation_not_allowed"})).await; }
-            let key=mesh_core::progress_priors::Key { node:fields["node"].clone(),class:fields["class"].clone(),revision:fields["revision"].clone(),stage:fields["stage"].clone() };
-            let estimate=lazy.store.history()?.estimate(&key);
-            let value=estimate.map_or(json!({"estimate":null}),|e|json!({"kind":"observed_estimate","samples":e.samples,"mean_ms":e.mean_ms}));
-            return response(&mut stream,"200 OK",value).await;
-        }
-        if let Some(id) = path.strip_prefix("/v1/jobs/") {
-            let Some(lazy) = &config.lazy else { return response(&mut stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
-            let owner = format!("uid:{peer_uid}");
-            let (id, query) = id.split_once('?').map_or((id,""), |(id,q)|(id,q));
-            if let Some(id) = id.strip_suffix("/events") {
-                let query_cursor = url::form_urlencoded::parse(query.as_bytes()).find(|(k,_)| k == "cursor").map(|(_,v)|v.into_owned());
-                let raw = last_event_id.or(query_cursor.as_deref()).unwrap_or("0");
-                if last_event_id.is_some() && query_cursor.as_deref().is_some_and(|q| q != raw) { return response(&mut stream,"400 Bad Request",json!({"error":"cursor_conflict"})).await; }
-                let Ok(cursor) = raw.parse::<u64>() else { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_cursor"})).await; };
-                return job_events(&mut stream,lazy,&owner,id,cursor).await;
+            if let Some(id) = path.strip_prefix("/v1/jobs/") {
+                let Some(lazy) = &config.lazy else { return response(&mut stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
+                let owner = format!("uid:{}", peer.owner);
+                let (id, query) = id.split_once('?').map_or((id,""), |(id,q)|(id,q));
+                if let Some(id) = id.strip_suffix("/events") {
+                    let query_cursor = url::form_urlencoded::parse(query.as_bytes()).find(|(k,_)| k == "cursor").map(|(_,v)|v.into_owned());
+                    let raw = last_event_id.or(query_cursor.as_deref()).unwrap_or("0");
+                    if last_event_id.is_some() && query_cursor.as_deref().is_some_and(|q| q != raw) { return response(&mut stream,"400 Bad Request",json!({"error":"cursor_conflict"})).await; }
+                    let Ok(cursor) = raw.parse::<u64>() else { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_cursor"})).await; };
+                    return job_events(&mut stream,lazy,&owner,id,cursor).await;
+                }
+                if !query.is_empty() { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_job_query"})).await; }
+                return match lazy.store.load(&owner, id) {
+                    Ok(job) => response(&mut stream,"200 OK",job_view(&job)).await,
+                    Err(_) => response(&mut stream,"404 Not Found",json!({"error":"job_not_found"})).await,
+                };
             }
-            if !query.is_empty() { return response(&mut stream,"400 Bad Request",json!({"error":"invalid_job_query"})).await; }
-            return match lazy.store.load(&owner, id) {
-                Ok(job) => response(&mut stream,"200 OK",job_view(&job)).await,
-                Err(_) => response(&mut stream,"404 Not Found",json!({"error":"job_not_found"})).await,
-            };
         }
         let Some(mesh) = transport.as_ref().as_ref() else {
             return response(&mut stream, "503 Service Unavailable", json!({"error":"mesh_unavailable"})).await;
         };
-        if let Some(query) = path.strip_prefix("/v1/stream?") {
-            let Some((peer, service, budget)) = stream_request(query) else {
-                return response(&mut stream, "400 Bad Request", json!({"error":"invalid_stream_request"})).await;
-            };
-            *remote = Some(Remote::Stream(Upgrade { local: stream, peer, service, budget }));
-            return Ok(());
-        }
-        if let Some(query) = path.strip_prefix("/v1/path?") {
-            let peer = url::form_urlencoded::parse(query.as_bytes()).find(|(key,_)| key == "peer").and_then(|(_,id)| id.parse().ok());
-            let Some(peer) = peer else {
-                return response(&mut stream, "400 Bad Request", json!({"error":"peer_required"})).await;
-            };
-            return response(&mut stream, "200 OK", json!({"path":mesh.service_path(peer)})).await;
+        #[cfg(unix)]
+        {
+            if let Some(query) = path.strip_prefix("/v1/stream?") {
+                let Some((peer, service, budget)) = stream_request(query) else {
+                    return response(&mut stream, "400 Bad Request", json!({"error":"invalid_stream_request"})).await;
+                };
+                *remote = Some(Remote::Stream(Upgrade { local: stream, peer, service, budget }));
+                return Ok(());
+            }
+            if let Some(query) = path.strip_prefix("/v1/path?") {
+                let peer = url::form_urlencoded::parse(query.as_bytes()).find(|(key,_)| key == "peer").and_then(|(_,id)| id.parse().ok());
+                let Some(peer) = peer else {
+                    return response(&mut stream, "400 Bad Request", json!({"error":"peer_required"})).await;
+                };
+                return response(&mut stream, "200 OK", json!({"path":mesh.service_path(peer)})).await;
+            }
         }
         let peers = || mesh.peer_ids().into_iter()
             .filter(|id| *id != mesh.node_id()).collect::<Vec<_>>();
@@ -445,7 +424,7 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
                 let roster = mesh.roster();
                 json!({
                     "node_id": mesh.node_id(), "roster": roster, "peers": peers(),
-                    "https_entry": config.entry_status.snapshot(),
+                    "https_entry": https_entry(&config),
                     "limited":mesh.limited(), "last_confirmed_at":roster.as_ref().and_then(|r| r.revision.as_ref()).map(|v| v.issued_at),
                     "owners": state["roles"], "child_owners": state["child_owners"],
                     "epoch": state["epoch"], "since_ms": state["since_ms"],
@@ -471,8 +450,11 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
     let limit = if path == "/v1/task/run" || path == "/v1/jobs" { config.max_request_bytes.div_ceil(3) * 4 + 64 * 1024 } else { 128 * 1024 };
     if length > limit || content_type != Some("application/json") { return Err(anyhow!("invalid bounded JSON request")); }
     let mut body = vec![0; length]; stream.read_exact(&mut body).await?;
-    if path == "/v1/jobs" {
-        return submit_job(&mut stream, peer_uid, &body, config.clone(), local_id.clone(), transport.clone(), health.clone(), sticky.clone()).await;
+    #[cfg(unix)]
+    {
+        if path == "/v1/jobs" {
+            return submit_job(&mut stream, peer.owner, &body, config.clone(), local_id.clone(), transport.clone(), health.clone(), sticky.clone()).await;
+        }
     }
     // Never include input, credentials, URLs or parser messages in a public error.
     if matches!(path, "/v1/pair/prepare" | "/v1/pair/revoke") {
@@ -497,7 +479,7 @@ async fn handle_request(mut stream: UnixStream, uid: u32, config: Arc<ExecutorCo
             (_, None) => response(&mut stream,"400 Bad Request",json!({"error":"invalid_period"})).await,
             (Some(mesh), Some((period, restart_after))) => {
                 mesh.ready(period);
-                let restarts = service_watch::watch(stream.peer_cred()?.pid(), restart_after);
+                let restarts = service_watch::watch(peer.pid, restart_after);
                 response(&mut stream,"200 OK",json!({"ok":true, "restarts":restarts})).await
             }
         };
@@ -540,7 +522,8 @@ fn current_owners(mesh: &MeshTransport, view: &Value) -> Value {
     state
 }
 
-async fn job_events(stream:&mut UnixStream, lazy:&LazyRuntime, owner:&str, id:&str, mut cursor:u64) -> Result<()> {
+#[cfg(unix)]
+async fn job_events(stream:&mut Stream, lazy:&LazyRuntime, owner:&str, id:&str, mut cursor:u64) -> Result<()> {
     let mut changed=lazy.changed.subscribe();
     let initial=match lazy.store.load(owner,id) { Ok(job)=>job, Err(_)=>return response(stream,"404 Not Found",json!({"error":"job_not_found"})).await };
     if initial.events_after(cursor).is_err() { return response(stream,"409 Conflict",json!({"error":"cursor_unavailable"})).await; }
@@ -564,14 +547,17 @@ async fn job_events(stream:&mut UnixStream, lazy:&LazyRuntime, owner:&str, id:&s
     Ok(())
 }
 
+#[cfg(unix)]
 fn job_now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64 }
 
+#[cfg(unix)]
 fn job_view(job: &mesh_core::lazy_jobs::Job) -> Value {
     let result = job.result.as_deref().and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
     json!({"id":job.id,"type":job.operation,"status":job.status,"progress":job.events.last(),"result":result,"error":if job.status == mesh_core::lazy_jobs::Status::Unknown { Some("outcome_unknown") } else { None },"created_at":job.created_ms,"updated_at":job.events.last().map_or(job.created_ms,|e|e.at_ms)})
 }
 
-async fn job_response(stream: &mut UnixStream, job: &mesh_core::lazy_jobs::Job) -> Result<()> {
+#[cfg(unix)]
+async fn job_response(stream: &mut Stream, job: &mesh_core::lazy_jobs::Job) -> Result<()> {
     let status = if matches!(job.status, mesh_core::lazy_jobs::Status::Queued | mesh_core::lazy_jobs::Status::Running) { "202 Accepted" } else { "200 OK" };
     let body = serde_json::to_vec(&job_view(job))?;
     let header = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nLocation: /v1/jobs/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", job.id, body.len());
@@ -579,7 +565,8 @@ async fn job_response(stream: &mut UnixStream, job: &mesh_core::lazy_jobs::Job) 
     Ok(())
 }
 
-async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<ExecutorConfig>, local_id:Arc<String>, transport:Arc<Option<Arc<MeshTransport>>>, health:Arc<Mutex<NodeHealth>>, sticky:Arc<Sticky>) -> Result<()> {
+#[cfg(unix)]
+async fn submit_job(stream: &mut Stream, uid:u32, body:&[u8], config:Arc<ExecutorConfig>, local_id:Arc<String>, transport:Arc<Option<Arc<MeshTransport>>>, health:Arc<Mutex<NodeHealth>>, sticky:Arc<Sticky>) -> Result<()> {
     use mesh_core::lazy_jobs::{Event, Job, Mode as ReplyMode, Reply};
     use sha2::{Digest, Sha256};
     let Some(lazy) = config.lazy.clone() else { return response(stream,"503 Service Unavailable",json!({"error":"jobs_unavailable"})).await; };
@@ -685,7 +672,7 @@ async fn submit_job(stream: &mut UnixStream, uid:u32, body:&[u8], config:Arc<Exe
     job_response(stream,&job).await
 }
 
-async fn response(stream: &mut UnixStream, status:&str, value:Value) -> Result<()> {
+async fn response(stream: &mut Stream, status:&str, value:Value) -> Result<()> {
     let mut body = serde_json::to_vec(&value)?;
     let mut status = status;
     // Result limits are independent of operator-configured input limits.
@@ -803,6 +790,16 @@ async fn run_task(
     Some(timeout_at(deadline, execution).await.unwrap_or_else(|_| Err(anyhow!("task deadline exceeded"))))
 }
 
+/// The HTTPS entry exists where service streams do.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn https_entry(config: &ExecutorConfig) -> Value {
+    #[cfg(unix)]
+    let status = config.entry_status.snapshot();
+    #[cfg(not(unix))]
+    let status = Value::Null;
+    status
+}
+
 fn task_response(result: &[u8], served_by: &str) -> Result<Value> {
     Ok(serde_json::to_value(TaskRunResponse {
         status: "completed",
@@ -825,6 +822,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(args.next().is_none(),"unexpected OCR argument");
         return mesh_core::ocr_worker::run(endpoint);
     }
+    #[cfg(unix)]
     if mode.as_deref()==Some("--gateway") {
         let path=args.next().context("gateway config required")?;
         anyhow::ensure!(args.next().is_none(),"unexpected gateway argument");
@@ -851,28 +849,35 @@ pub fn meshd() -> Result<()> {
     let local:Local = toml::from_str(&data)?;
     let mesh:mesh_core::iroh_transport::Config = toml::from_str(&data)?;
     anyhow::ensure!(mesh.domain_pubkey.is_some(), "signed roster required");
+    // A pipe has no socket directory beside it for the note of the last restart.
+    #[cfg(windows)]
+    {
+        anyhow::ensure!(mesh.key_path.is_some(), "node key required");
+    }
     let executor: ExecutorConfig = toml::from_str(&data)?;
     serve(local.socket_path, executor, Some(mesh), true)
 }
 
 fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_transport::Config>, leader:bool) -> Result<()> {
     anyhow::ensure!(config.max_request_bytes > 0 && config.max_request_bytes <= (usize::MAX-65536)/4 && config.task_max_deadline_s > 0 && config.task_max_deadline_s.checked_mul(1000).is_some(), "invalid task limits");
-    if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
     let catalog_policy=mesh_core::workload::Policy { trusted_images:config.catalog_trusted_images.clone() };
     for path in &config.catalog_manifests {
         anyhow::ensure!(path.is_absolute(), "absolute manifest path required");
         config.catalog.push(mesh_core::workload::parse_manifest(&std::fs::read(path)?,&catalog_policy)?);
     }
-    for (class,width) in &config.job_speculation {
-        let policy=config.job_policies.get(class).context("speculation requires an operation policy")?;
-        anyhow::ensure!(*width >= 1 && *width <= policy.max_attempts && *width <= 8 && policy.side_effect_free && !policy.streaming, "invalid speculation policy");
-    }
-    if let Some(root) = &config.job_state_dir {
-        anyhow::ensure!(root.is_absolute(), "absolute job state directory required");
-        let store = Arc::new(mesh_core::lazy_jobs::Store::open(root)?);
-        store.recover_unreconciled(job_now_ms())?;
-        let (changed, _) = watch::channel(0);
-        config.lazy = Some(Arc::new(LazyRuntime { store, slots:Arc::new(Semaphore::new(8)), attempts:Arc::new(Semaphore::new(8)), changed }));
+    #[cfg(unix)]
+    {
+        for (class,width) in &config.job_speculation {
+            let policy=config.job_policies.get(class).context("speculation requires an operation policy")?;
+            anyhow::ensure!(*width >= 1 && *width <= policy.max_attempts && *width <= 8 && policy.side_effect_free && !policy.streaming, "invalid speculation policy");
+        }
+        if let Some(root) = &config.job_state_dir {
+            anyhow::ensure!(root.is_absolute(), "absolute job state directory required");
+            let store = Arc::new(mesh_core::lazy_jobs::Store::open(root)?);
+            store.recover_unreconciled(job_now_ms())?;
+            let (changed, _) = watch::channel(0);
+            config.lazy = Some(Arc::new(LazyRuntime { store, slots:Arc::new(Semaphore::new(8)), attempts:Arc::new(Semaphore::new(8)), changed }));
+        }
     }
     let config = Arc::new(config);
     if config.task_first_response_ms == 0 {
@@ -882,22 +887,27 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
     let sticky: Arc<Sticky> = Arc::default();
     let request_budget = Duration::from_secs(config.task_max_deadline_s.max(25) + 5);
     let local_id = Arc::new(std::env::var("MESH_NODE_ID").unwrap_or_else(|_| "local".into()));
-    let parent = socket.parent().ok_or_else(|| anyhow!("private parent required"))?;
-    let metadata = std::fs::symlink_metadata(parent)?;
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 || parent.canonicalize()? != parent {
-        return Err(anyhow!("canonical private directory required"));
+    #[cfg(windows)]
+    {
+        local::Listener::check(&socket)?;
+        // A pipe has no directory; keep the restart note beside the node key.
+        if let Some(note) = mesh.as_ref().and_then(|mesh| mesh.key_path.as_ref()) {
+            service_watch::remember_restarts_beside(note);
+        }
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
-        let listener = bind_core_socket(&socket, parent)?;
-        let owned = std::fs::symlink_metadata(&socket)?;
-        let generation = OwnedSocket { path: socket.clone(), dev: owned.dev(), inode: owned.ino(), uid: owned.uid() };
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-        if owned.uid() != metadata.uid() { return Err(anyhow!("private directory owner mismatch")); }
+        #[cfg(unix)]
+        let (mut listener, generation) = local::Listener::bind(&socket)?;
+        #[cfg(unix)]
+        service_watch::remember_restarts_beside(&socket);
         let view = Arc::new(Mutex::new(Value::Null));
-        let limit = mesh.as_ref().map_or(mesh_core::service_stream::MAX_STREAMS, |m| m.max_streams);
-        anyhow::ensure!((1..=mesh_core::service_stream::MAX_STREAMS).contains(&limit), "invalid max_streams");
-        let streams = Arc::new(Semaphore::new(limit));
+        #[cfg(unix)]
+        let streams = {
+            let limit = mesh.as_ref().map_or(mesh_core::service_stream::MAX_STREAMS, |m| m.max_streams);
+            anyhow::ensure!((1..=mesh_core::service_stream::MAX_STREAMS).contains(&limit), "invalid max_streams");
+            Arc::new(Semaphore::new(limit))
+        };
         let transport = Arc::new(match mesh {
             Some(mut mesh_config) => {
                 mesh_config.max_request_bytes = config.max_request_bytes;
@@ -906,8 +916,11 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
                 eprintln!("node_id={}", transport.node_id());
                 for address in transport.bound_sockets() { eprintln!("listen={address}"); }
                 if leader {
-                    if let Some(entry) = config.https_entry.clone() {
-                        entry.start(transport.clone(), view.clone(), streams.clone(), &config.entry_status)?;
+                    #[cfg(unix)]
+                    {
+                        if let Some(entry) = config.https_entry.clone() {
+                            entry.start(transport.clone(), view.clone(), streams.clone(), &config.entry_status)?;
+                        }
                     }
                     let mesh = transport.clone();
                     let view = view.clone();
@@ -921,32 +934,33 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
             }
             None => None,
         });
-        service_watch::remember_restarts_beside(&socket);
+        #[cfg(windows)]
+        let (mut listener, generation) = local::Listener::bind(&socket)?;
+        let owner = listener.owner();
         let slots = Arc::new(Semaphore::new(8));
         let sends = Sends::default();
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let serving = async {
             loop {
                 let permit = slots.clone().acquire_owned().await?;
                 // Out of descriptors, the daemon keeps its streams and tries again.
                 let stream = match listener.accept().await {
-                    Ok((stream, _)) => stream,
+                    Ok(stream) => stream,
                     Err(_) => { tokio::time::sleep(ACCEPT_RETRY).await; continue; }
                 };
-                let uid = owned.uid();
                 let config = config.clone();
                 let local_id = local_id.clone();
                 let transport = transport.clone();
                 let health = health.clone();
                 let view = view.clone();
                 let sticky = sticky.clone();
+                #[cfg(unix)]
                 let streams = streams.clone();
                 let sends = sends.clone();
                 tokio::spawn(async move {
-                    let handled = timeout(request_budget, handle(stream, uid, config, local_id, transport.clone(), health, view, sticky)).await;
+                    let handled = timeout(request_budget, handle(stream, owner, config, local_id, transport.clone(), health, view, sticky)).await;
                     drop(permit);
                     let _ = match handled {
+                        #[cfg(unix)]
                         Ok(Ok(Some(Remote::Stream(up)))) => run_stream(up, transport, streams).await,
                         // A caller that stays but does not read its answer must not keep the slot.
                         Ok(Ok(Some(Remote::Send(forward)))) => timeout(request_budget, run_send(forward, transport, sends)).await.unwrap_or(Ok(())),
@@ -959,8 +973,8 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
         };
         let result = tokio::select! {
             result = serving => result,
-            _ = terminate.recv() => Ok(()),
-            _ = interrupt.recv() => Ok(()),
+            _ = local::stopped() => Ok(()),
+            _ = service_watch::leaving() => Ok(()),
         };
         drop(listener);
         if let Some(transport) = &*transport {
@@ -975,20 +989,6 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn only_a_refused_connection_to_the_same_socket_authorizes_removal() {
-        use std::io::ErrorKind::*;
-        for (probe, same, expected) in [
-            (Ok(()), true, ExistingSocket::Live),
-            (Err(ConnectionRefused), true, ExistingSocket::Remove),
-            (Err(ConnectionRefused), false, ExistingSocket::Keep),
-            (Err(PermissionDenied), true, ExistingSocket::Keep),
-            (Err(NotFound), true, ExistingSocket::Keep),
-            (Err(WouldBlock), true, ExistingSocket::Keep),
-        ] {
-            assert_eq!(existing_socket(probe, same), expected, "{probe:?}, same={same}");
-        }
-    }
     #[tokio::test]
     async fn scheduler_requires_fresh_capability_for_embeddings() -> anyhow::Result<()> {
         use mesh_core::iroh_transport::{Config, MeshTransport, Peer};
@@ -1071,10 +1071,11 @@ mod tests {
         assert!(allowed_peer(1000,0));
         assert!(!allowed_peer(1000,1001));
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreign_socket_credential_rejected_before_reading_headers() {
-        let (stream, _client) = UnixStream::pair().unwrap();
-        let caller = stream.peer_cred().unwrap().uid();
+        let (stream, _client) = Stream::pair().unwrap();
+        let caller = local::peer(&stream).unwrap().owner;
         if caller == 0 { return; } // Root is explicitly allowed for every owner.
         let result = handle(stream, caller ^ 1, Arc::default(), Arc::default(),
             Arc::new(None), Arc::default(), Arc::default(), Arc::default()).await;
