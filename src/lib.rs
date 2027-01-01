@@ -59,4 +59,6 @@ pub mod named_service;
 pub mod service_stream;
 
 #[cfg(feature = "transport-iroh")]
+mod connections;
+#[cfg(feature = "transport-iroh")]
 mod pairing;

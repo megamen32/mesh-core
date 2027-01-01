@@ -185,31 +185,41 @@ pub async fn send(mesh: &MeshTransport, peer: EndpointId, mut req: Request) -> R
         Some(mesh.pairs.claim(peer, &req.body, Direction::Outbound)?)
     } else { None };
     let external = !mesh.peer_ids().contains(&peer);
-    tokio::time::timeout(DEADLINE, async {
-        let conn = if let Some(pair) = &matched {
-            mesh.connect_pair(peer, &pair.route.addrs_hint).await?
-        } else if external {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    if matched.is_none() && !external {
+        let conn = mesh.answering(peer, deadline).await?;
+        let reply = tokio::time::timeout_at(deadline, ask(&conn, &bytes)).await.map_err(Into::into).and_then(|r| r);
+        match &reply {
+            Ok(_) => mesh.calls.heard(peer, &conn),
+            // The peer may have accepted it before its roster named this node,
+            // and it treats a connection for good as it did at the start.
+            Err(_) => mesh.calls.forget(peer, &conn),
+        }
+        return reply;
+    }
+    tokio::time::timeout_at(deadline, async {
+        let Some(pair) = matched else {
             let route = mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
-            mesh.connect_pair(peer, &route.addrs_hint).await?
-        } else {
-            mesh.connect(peer, &[]).await?
+            let conn = mesh.connect_pair(peer, &route.addrs_hint).await?;
+            mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
+            let reply = ask(&conn, &bytes).await?;
+            mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
+            return Ok(reply);
         };
-        let (mut tx, mut rx) = conn.open_bi().await?;
-        if let Some(pair) = &matched {
-            mesh.pairs.active(pair)?;
-        } else if external {
-            mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
-        }
-        tx.write_u8(RPC).await?;
-        tx.write_all(&bytes).await?;
-        tx.finish()?;
-        let reply = serde_json::from_slice(&rx.read_to_end(LIMIT).await?)?;
-        if let Some(pair) = matched {
-            mesh.pairs.finish(pair, &reply)?;
-        } else if external {
-            mesh.pairs.route(peer, &req.service, Direction::Outbound)?;
-        }
+        let conn = mesh.connect_pair(peer, &pair.route.addrs_hint).await?;
+        mesh.pairs.active(&pair)?;
+        let reply = ask(&conn, &bytes).await?;
+        mesh.pairs.finish(pair, &reply)?;
         Ok(reply)
     })
     .await?
+}
+
+/// One call over a stream of its own. An error leaves its outcome unknown.
+async fn ask(conn: &iroh::endpoint::Connection, request: &[u8]) -> Result<Value> {
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    tx.write_u8(RPC).await?;
+    tx.write_all(request).await?;
+    tx.finish()?;
+    Ok(serde_json::from_slice(&rx.read_to_end(LIMIT).await?)?)
 }

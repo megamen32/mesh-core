@@ -13,7 +13,7 @@ use iroh::{
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -49,37 +49,6 @@ pub struct ServicePath {
     pub kind: &'static str,
     pub remote: String,
     pub rtt_ms: u64,
-}
-
-/// The latest connection to each peer. Streams keep their own handle, so a
-/// replaced connection closes when its last stream ends.
-#[derive(Default)]
-pub(crate) struct Connections {
-    latest: Mutex<BTreeMap<EndpointId, Connection>>,
-    /// One dial at a time per peer: simultaneous streams wait and share it.
-    dialing: Mutex<BTreeMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>,
-    #[cfg(test)]
-    dialed: std::sync::atomic::AtomicUsize,
-}
-
-impl Connections {
-    fn get(&self, peer: EndpointId) -> Option<Connection> {
-        self.latest.lock().unwrap().get(&peer).filter(|c| c.close_reason().is_none()).cloned()
-    }
-    fn put(&self, peer: EndpointId, conn: Connection) {
-        self.latest.lock().unwrap().insert(peer, conn);
-        #[cfg(test)]
-        self.dialed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    fn forget(&self, peer: EndpointId, conn: &Connection) {
-        let mut latest = self.latest.lock().unwrap();
-        if latest.get(&peer).is_some_and(|c| c.stable_id() == conn.stable_id()) {
-            latest.remove(&peer);
-        }
-    }
-    fn dial(&self, peer: EndpointId) -> Arc<tokio::sync::Mutex<()>> {
-        self.dialing.lock().unwrap().entry(peer).or_default().clone()
-    }
 }
 
 fn valid_name(name: &str) -> bool {
@@ -129,7 +98,7 @@ impl MeshTransport {
         ensure!(peer != self.node_id() && self.peer_ids().contains(&peer), "unlisted service peer");
         ensure!(self.writer_allowed(self.node_id()), "new service caller in limited mode");
         let deadline = Instant::now() + budget;
-        let cached = self.service_connections.get(peer);
+        let cached = self.streams.get(peer);
         if let Some(conn) = &cached {
             // A quiet connection may belong to a peer that has restarted.
             // A probe waits for the application too, so it gets the whole budget;
@@ -139,30 +108,17 @@ impl MeshTransport {
             match timeout_at(until, offer(conn, service, entry)).await {
                 Ok(Ok(Some(stream))) => return Ok(stream),
                 Ok(Ok(None)) => anyhow::bail!("peer refused the service"),
-                _ if probe => self.service_connections.forget(peer, conn),
+                _ if probe => self.streams.forget(peer, conn),
                 _ => {}
             }
         }
-        let dial = self.service_connections.dial(peer);
-        let dialing = timeout_at(deadline, dial.lock()).await?;
-        // Another request may have replaced the connection during the wait.
-        let replaced = self.service_connections.get(peer)
-            .filter(|conn| cached.as_ref().is_none_or(|old| old.stable_id() != conn.stable_id()));
-        let conn = match replaced {
-            Some(conn) => conn,
-            None => {
-                let conn = timeout_at(deadline, self.connect(peer, &[])).await??;
-                self.service_connections.put(peer, conn.clone());
-                conn
-            }
-        };
-        drop(dialing);
+        let conn = self.redial(&self.streams, peer, cached.as_ref(), deadline).await?;
         timeout_at(deadline, offer(&conn, service, entry)).await??.context("peer refused the service")
     }
 
     /// Reports the selected path without opening anything.
     pub fn service_path(&self, peer: EndpointId) -> Option<ServicePath> {
-        describe(&self.service_connections.get(peer)?)
+        describe(&self.streams.get(peer)?)
     }
 }
 
@@ -262,7 +218,7 @@ mod tests {
         }).collect();
         let mut streams = vec![];
         for stream in opening { streams.push(stream.await??); }
-        assert_eq!(client.service_connections.dialed.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(client.streams.dialed.load(std::sync::atomic::Ordering::Relaxed), 1);
         Ok(())
     }
 
@@ -299,7 +255,7 @@ mod tests {
         let entry = Entry { site: "probe.test".into(), client: None };
         client.open_with_entry(server.node_id(), "hub", Duration::from_secs(2), Some(&entry)).await?;
         application.await??;
-        assert_eq!(client.service_connections.dialed.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(client.streams.dialed.load(std::sync::atomic::Ordering::Relaxed), 1);
         Ok(())
     }
 
@@ -339,9 +295,9 @@ mod tests {
         first.shutdown_timeout(Duration::from_secs(5)); // kills its tasks before any goodbye
         drop(server);
         let _back = second.block_on(MeshTransport::start(served(dir.path(), key.public(), &addresses[0].to_string())))?;
-        assert!(client.service_connections.get(peer).is_some(), "the old connection is still cached");
+        assert!(client.streams.get(peer).is_some(), "the old connection is still cached");
         here.block_on(client.open_service(peer, "hub", Duration::from_secs(3)))?;
-        assert_eq!(client.service_connections.dialed.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(client.streams.dialed.load(std::sync::atomic::Ordering::Relaxed), 2);
         Ok(())
     }
 }
