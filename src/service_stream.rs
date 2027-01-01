@@ -39,7 +39,7 @@ pub struct Entry {
 const REUSE: Duration = Duration::from_millis(1200);
 /// Readiness probes a daemon answers at once, as many as one entry may send.
 /// They have slots of their own: a node full of clients is still ready.
-const MAX_PROBES: usize = 64;
+pub(crate) const MAX_PROBES: usize = 64;
 
 pub type ServiceStream = Join<RecvStream, SendStream>;
 
