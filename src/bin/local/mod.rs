@@ -40,20 +40,83 @@ mod unix {
         }
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum ExistingSocket {
+        Live,
+        Remove,
+        Keep,
+    }
+
+    fn existing_socket(probe: Result<(), std::io::ErrorKind>, same_socket: bool) -> ExistingSocket {
+        match probe {
+            Ok(()) => ExistingSocket::Live,
+            Err(std::io::ErrorKind::ConnectionRefused) if same_socket => ExistingSocket::Remove,
+            Err(_) => ExistingSocket::Keep,
+        }
+    }
+
+    fn recover_stale_socket(path: &Path) -> Result<()> {
+        use std::io::ErrorKind;
+
+        match std::fs::symlink_metadata(path) {
+            Ok(old) => {
+                anyhow::ensure!(old.file_type().is_socket(), "socket already exists: not a Unix socket");
+                let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+                // A full accept backlog must neither block startup nor authorize unlink.
+                probe.set_nonblocking(true)?;
+                let address = socket2::SockAddr::unix(path)?;
+                let connected = probe.connect(&address);
+                let same_socket = match std::fs::symlink_metadata(path) {
+                    Ok(now) => now.file_type().is_socket()
+                        && (now.dev(), now.ino(), now.uid()) == (old.dev(), old.ino(), old.uid()),
+                    Err(error) if error.kind() == ErrorKind::NotFound => false,
+                    Err(error) => return Err(error).context("recheck core socket"),
+                };
+                match existing_socket(connected.as_ref().map_err(|error| error.kind()).copied(), same_socket) {
+                    ExistingSocket::Live => anyhow::bail!("socket already exists: another daemon is serving this socket"),
+                    ExistingSocket::Remove => std::fs::remove_file(path).context("remove stale core socket")?,
+                    ExistingSocket::Keep => anyhow::bail!(
+                        "socket already exists: refusing to remove core socket ({})",
+                        connected.unwrap_err()
+                    ),
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect core socket"),
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn only_a_refused_connection_to_the_same_socket_authorizes_removal() {
+            use std::io::ErrorKind::*;
+            for (probe, same, expected) in [
+                (Ok(()), true, ExistingSocket::Live),
+                (Err(ConnectionRefused), true, ExistingSocket::Remove),
+                (Err(ConnectionRefused), false, ExistingSocket::Keep),
+                (Err(PermissionDenied), true, ExistingSocket::Keep),
+                (Err(NotFound), true, ExistingSocket::Keep),
+                (Err(WouldBlock), true, ExistingSocket::Keep),
+            ] {
+                assert_eq!(existing_socket(probe, same), expected, "{probe:?}, same={same}");
+            }
+        }
+    }
+
     pub struct Listener { inner: UnixListener, owner: u32 }
 
     impl Listener {
-        /// Refuses a path that is not a new socket in a canonical directory of mode 0700.
-        pub fn check(socket: &Path) -> Result<()> {
-            if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
-            directory(socket)?;
-            // Refuse any existing socket/file; never adopt or unlink another generation.
-            if std::fs::symlink_metadata(socket).is_ok() { return Err(anyhow!("socket already exists")); }
-            Ok(())
-        }
-
         pub fn bind(socket: &Path) -> Result<(Self, Generation)> {
+            if !socket.is_absolute() { return Err(anyhow!("exact absolute socket required")); }
             let directory = directory(socket)?;
+            // Serialize the short probe/unlink/bind section for daemons sharing
+            // this directory, without leaving a lock file after a crash.
+            let lock = std::fs::File::open(socket.parent().context("private parent required")?)?;
+            lock.lock().context("claim core socket directory")?;
+            recover_stale_socket(socket)?;
             let inner = UnixListener::bind(socket).context("bind private core socket")?;
             let owned = std::fs::symlink_metadata(socket)?;
             // From here on a failed check removes the socket again.

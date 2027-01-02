@@ -423,12 +423,17 @@ fn embedding_scheduler_admits_and_reserves_selected_worker() -> anyhow::Result<(
         }
         let config=root.join(format!("mesh{i}.json")); std::fs::write(&config,serde_json::to_vec(&mesh)?)?;
         let socket=root.join(format!("node{i}.sock"));
-        daemons.push(Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).args(["--socket",socket.to_str().unwrap(),"--config",executor.to_str().unwrap(),"--mesh-config",config.to_str().unwrap()]).env("MESH_DOCKER",&fake).stderr(Stdio::null()).spawn()?));
+        daemons.push(Daemon(Command::new(env!("CARGO_BIN_EXE_mesh-core-service")).args(["--socket",socket.to_str().unwrap(),"--config",executor.to_str().unwrap(),"--mesh-config",config.to_str().unwrap()]).env("MESH_DOCKER",&fake).spawn()?));
     }
     let scheduler=root.join("node0.sock");
     let until=Instant::now()+Duration::from_secs(15);
     loop {
-        anyhow::ensure!(Instant::now()<until && daemons.iter_mut().all(|d|d.0.try_wait().ok().flatten().is_none()),"isolated scheduler startup or gossip failed");
+        for (i, daemon) in daemons.iter_mut().enumerate() {
+            if let Some(status) = daemon.0.try_wait()? {
+                anyhow::bail!("isolated scheduler fixture node{i} exited with {status}");
+            }
+        }
+        anyhow::ensure!(Instant::now()<until,"isolated scheduler gossip did not converge");
         if let Ok(mut stream)=std::os::unix::net::UnixStream::connect(&scheduler) {
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             stream.write_all(b"GET /v1/loads HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;

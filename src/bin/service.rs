@@ -887,16 +887,20 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
     let sticky: Arc<Sticky> = Arc::default();
     let request_budget = Duration::from_secs(config.task_max_deadline_s.max(25) + 5);
     let local_id = Arc::new(std::env::var("MESH_NODE_ID").unwrap_or_else(|_| "local".into()));
-    local::Listener::check(&socket)?;
-    // The time of the last restart is the age of a file beside the socket. A pipe
-    // has no directory: there the file goes beside the node key.
-    #[cfg(unix)]
-    let note = Some(socket.clone());
     #[cfg(windows)]
-    let note = mesh.as_ref().and_then(|mesh| mesh.key_path.clone());
-    if let Some(note) = note { service_watch::remember_restarts_beside(&note); }
+    {
+        local::Listener::check(&socket)?;
+        // A pipe has no directory; keep the restart note beside the node key.
+        if let Some(note) = mesh.as_ref().and_then(|mesh| mesh.key_path.as_ref()) {
+            service_watch::remember_restarts_beside(note);
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
+        #[cfg(unix)]
+        let (mut listener, generation) = local::Listener::bind(&socket)?;
+        #[cfg(unix)]
+        service_watch::remember_restarts_beside(&socket);
         let view = Arc::new(Mutex::new(Value::Null));
         #[cfg(unix)]
         let streams = {
@@ -930,6 +934,7 @@ fn serve(socket:PathBuf, mut config:ExecutorConfig, mesh:Option<mesh_core::iroh_
             }
             None => None,
         });
+        #[cfg(windows)]
         let (mut listener, generation) = local::Listener::bind(&socket)?;
         let owner = listener.owner();
         let slots = Arc::new(Semaphore::new(8));
