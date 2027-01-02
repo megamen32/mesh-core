@@ -1,0 +1,11 @@
+[Unit]
+Description=Fleet iroh relay allowlist follows the signed rosters
+After=mesh-iroh-relay.service
+
+[Service]
+Type=oneshot
+StateDirectory=mesh-iroh-relay
+ExecStart=/usr/bin/python3 /opt/mesh/relay_allowlist.py sync --config /etc/mesh/iroh-relay.toml --sources /etc/mesh/relay-allowlist-sources.json --state /var/lib/mesh-iroh-relay/allowlist-state.json --mesh-roster /opt/mesh/mesh-roster
+CPUWeight=20
+MemoryMax=96M
+TasksMax=16

@@ -1,5 +1,5 @@
 #!/bin/sh
 set -eu
-if [ "${RENEWED_LINEAGE:-}" = /etc/letsencrypt/live/vusa.bezrabotnyi.com ]; then
+if [ "${RENEWED_LINEAGE:-}" = /etc/letsencrypt/live/relay.example.com ]; then
     systemctl try-restart mesh-iroh-relay.service
 fi

@@ -40,6 +40,8 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
         run: MESH_CORE_TEST_BINARY="$GITHUB_WORKSPACE/target/debug/mesh-core-service" go test -p 1 -count=1 ./...
+      - name: Relay allowlist deploy script
+        run: python3 tests/relay-allowlist.test.py
   native:
     strategy:
       fail-fast: false
